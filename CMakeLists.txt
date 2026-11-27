@@ -1,0 +1,48 @@
+cmake_minimum_required(VERSION 3.16)
+project(dss_multilang_shm LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_VISIBILITY_PRESET hidden)
+set(CMAKE_VISIBILITY_INLINES_HIDDEN ON)
+
+if(MSVC)
+    add_compile_options(/utf-8 /O2 /W3 /EHsc)
+else()
+    add_compile_options(-O3 -Wall -Wextra)
+endif()
+
+# Boost headers are ONLY required to compile src/DssShmDataStore.cpp inside dss_core.
+# User applications linking against dss_core do NOT require Boost headers!
+find_package(Boost QUIET)
+
+add_library(dss_core SHARED
+    src/CShmRobustMutex.cpp
+    src/CShmEventBus.cpp
+    src/CTypeRegistry.cpp
+    src/CDynamicInstance.cpp
+    src/DssShmDataStore.cpp
+    src/DssUdpIpcAndAgent.cpp
+    src/dss_c_api.cpp
+)
+target_compile_definitions(dss_core PRIVATE DSS_CORE_EXPORTS)
+target_include_directories(dss_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+if(Boost_FOUND)
+    target_include_directories(dss_core PRIVATE ${Boost_INCLUDE_DIRS})
+endif()
+if(WIN32)
+    target_compile_definitions(dss_core PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_link_libraries(dss_core PRIVATE ws2_32)
+else()
+    find_package(Threads REQUIRED)
+    target_link_libraries(dss_core PRIVATE Threads::Threads rt)
+endif()
+
+add_executable(verify_all_rules verify_all_rules.cpp)
+target_link_libraries(verify_all_rules PRIVATE dss_core)
+
+add_executable(dss_cli main.cpp)
+target_link_libraries(dss_cli PRIVATE dss_core)
+
+add_executable(dss_bench bench.cpp)
+target_link_libraries(dss_bench PRIVATE dss_core)

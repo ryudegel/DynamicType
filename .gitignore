@@ -1,0 +1,40 @@
+# Build outputs (CMake / Linux / MSVC)
+build/
+out/
+*.o
+*.obj
+*.a
+*.so
+*.so.*
+*.dll
+*.lib
+*.exp
+*.pdb
+*.ilk
+*.exe
+verify_all_rules
+dss_cli
+dss_bench
+
+# Visual Studio / IDE
+.vs/
+*.vcxproj.user
+*.suo
+*.sln.docstates
+.vscode/
+.idea/
+
+# DSS runtime & benchmark artifacts
+.dds_type_registry.cache
+*.cache
+*.cache.*.tmp
+bench_umaa_xml/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+
+# C# / .NET
+bin/
+obj/

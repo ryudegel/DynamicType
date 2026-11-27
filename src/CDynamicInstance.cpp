@@ -1,0 +1,3351 @@
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#endif
+
+#include "CDynamicInstance.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <cmath>
+#include <cstring>
+#include <iomanip>
+#include <iostream>
+#include <limits>
+#include <sstream>
+#include <unordered_map>
+#include <unordered_set>
+
+#ifdef max
+#undef max
+#endif
+#ifdef min
+#undef min
+#endif
+
+namespace DSS {
+
+void CdrStream::write_header(std::vector<uint8_t>& buf) {
+    buf.push_back(0x00);
+    buf.push_back(0x01); // CDR_LE
+    buf.push_back(0x00);
+    buf.push_back(0x00);
+}
+
+bool CdrStream::verify_and_skip_header(const uint8_t* data, size_t size, size_t& offset) {
+    if (!data || size < ENCAPSULATION_HEADER_SIZE) {
+        std::cerr << "  [DSS ERROR] Invalid CDR buffer: smaller than 4-byte encapsulation header\n";
+        return false;
+    }
+    if (data[0] != 0x00 || data[1] != 0x01) {
+        std::cerr << "  [DSS ERROR] Unsupported CDR encapsulation id: 0x"
+                  << std::hex << std::setw(2) << std::setfill('0') << static_cast<int>(data[0])
+                  << std::setw(2) << std::setfill('0') << static_cast<int>(data[1])
+                  << std::setfill(' ') << std::dec << "\n";
+        return false;
+    }
+    offset = ENCAPSULATION_HEADER_SIZE;
+    return true;
+}
+
+void CdrStream::align_write(std::vector<uint8_t>& buf, size_t alignment, size_t base_offset) {
+    if (alignment <= 1) return;
+    size_t current_data_offset = buf.size() - base_offset;
+    size_t rem = current_data_offset % alignment;
+    if (rem != 0) {
+        buf.insert(buf.end(), alignment - rem, 0x00);
+    }
+}
+
+void CdrStream::align_read(size_t& offset, size_t alignment, size_t base_offset) {
+    if (alignment <= 1) return;
+    size_t current_data_offset = offset - base_offset;
+    size_t rem = current_data_offset % alignment;
+    if (rem != 0) {
+        offset += (alignment - rem);
+    }
+}
+
+struct CDynamicInstance::Impl {
+    const CTypeRegistry* registry = nullptr;
+    const TypeDescriptor* schema = nullptr;
+    std::unordered_map<std::string, FieldValue> values;
+    std::unordered_set<std::string> present_optional_fields; // Tracks @optional fields that have been explicitly set
+    int32_t union_discriminator_value = 0;                   // Currently active discriminator (_d) value when type is UNION
+    std::vector<FieldValue*> member_slots_;                  // [Optimization] Direct member index -> FieldValue* slot cache
+
+    Impl() = default;
+    Impl(const Impl& other)
+        : registry(other.registry),
+          schema(other.schema),
+          values(other.values),
+          present_optional_fields(other.present_optional_fields),
+          union_discriminator_value(other.union_discriminator_value) {
+        rebind_member_slots();
+    }
+    Impl& operator=(const Impl& other) {
+        if (this != &other) {
+            registry = other.registry;
+            schema = other.schema;
+            values = other.values;
+            present_optional_fields = other.present_optional_fields;
+            union_discriminator_value = other.union_discriminator_value;
+            rebind_member_slots();
+        }
+        return *this;
+    }
+    Impl(Impl&&) noexcept = default;
+    Impl& operator=(Impl&&) noexcept = default;
+
+    void rebind_member_slots() {
+        if (!schema) return;
+        member_slots_.resize(schema->members.size(), nullptr);
+        for (size_t i = 0; i < schema->members.size(); ++i) {
+            auto it = values.find(schema->members[i].name);
+            if (it != values.end()) member_slots_[i] = &it->second;
+        }
+    }
+
+    inline const MemberDescriptor& get_resolved_member(size_t idx) const {
+        if (idx < schema->resolved_members.size()) return schema->resolved_members[idx];
+        return schema->members[idx];
+    }
+
+
+    // @optional field presence check and reset API
+    bool is_optional_present(const std::string& field_name) const {
+        return present_optional_fields.count(field_name) > 0;
+    }
+
+    void reset_optional(const std::string& field_name) {
+        present_optional_fields.erase(field_name);
+    }
+
+    // Reset all field values in-place for zero-allocation instance reuse (0 create() calls)
+    void clear() {
+        if (!schema) return;
+        present_optional_fields.clear();
+
+        if (schema->category == TypeDescriptor::Category::UNION) {
+            union_discriminator_value = 0;
+            if (!schema->members.empty() && !schema->members[0].case_discriminators.empty()) {
+                union_discriminator_value = schema->members[0].case_discriminators[0];
+            }
+            values["_d"] = union_discriminator_value;
+        }
+
+        for (size_t i = 0; i < schema->members.size(); ++i) {
+            const MemberDescriptor& resolved = get_resolved_member(i);
+            FieldValue* fv = (i < member_slots_.size() && member_slots_[i])
+                                 ? member_slots_[i]
+                                 : [&]() -> FieldValue* {
+                                       auto it = values.find(schema->members[i].name);
+                                       return (it != values.end()) ? &it->second : nullptr;
+                                   }();
+            if (!fv) continue;
+
+            std::visit([&](auto& arg) {
+                using T = std::decay_t<decltype(arg)>;
+                if constexpr (std::is_same_v<T, bool>) {
+                    arg = false;
+                } else if constexpr (std::is_arithmetic_v<T>) {
+                    arg = T(0);
+                } else if constexpr (std::is_same_v<T, std::string>) {
+                    arg.clear();
+                } else if constexpr (std::is_same_v<T, std::vector<uint8_t>>) {
+                    if (resolved.is_sequence()) {
+                        arg.clear();
+                    } else {
+                        std::fill(arg.begin(), arg.end(), uint8_t(0));
+                    }
+                } else if constexpr (std::is_same_v<T, std::shared_ptr<CDynamicInstance>>) {
+                    if (arg) arg->clear();
+                } else if constexpr (std::is_same_v<T, std::vector<std::shared_ptr<CDynamicInstance>>>) {
+                    if (resolved.is_sequence()) {
+                        arg.clear();
+                    } else {
+                        for (auto& elem : arg) {
+                            if (elem) elem->clear();
+                        }
+                    }
+                }
+            }, *fv);
+        }
+    }
+
+    void reset() { clear(); }
+
+    static size_t primitive_byte_size(FieldKind k) {
+        switch (k) {
+            case FieldKind::BOOLEAN:
+            case FieldKind::BYTE:
+            case FieldKind::CHAR8:   return 1;
+            case FieldKind::INT16:
+            case FieldKind::UINT16:  return 2;
+            case FieldKind::INT32:
+            case FieldKind::UINT32:
+            case FieldKind::FLOAT32:
+            case FieldKind::ENUM:    return 4;
+            case FieldKind::INT64:
+            case FieldKind::UINT64:
+            case FieldKind::FLOAT64: return 8;
+            default:                 return 1;
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Range-checked numeric assignment helpers (reject silent truncation/overflow)
+    // ------------------------------------------------------------------------
+    template <typename Target, typename V>
+    static bool fits_in(V v) noexcept {
+        if constexpr (std::is_enum_v<V>) {
+            return fits_in<Target>(static_cast<std::underlying_type_t<V>>(v));
+        } else if constexpr (std::is_same_v<Target, bool> || std::is_same_v<V, bool>) {
+            return true;
+        } else if constexpr (std::is_floating_point_v<Target>) {
+            return true;
+        } else if constexpr (std::is_floating_point_v<V>) {
+            if (!std::isfinite(v)) return false; // NaN / Inf
+            // Exact IEEE-754 power-of-two bounds (identical on x86 long double, MSVC and ARM64):
+            //   signed   : [-2^digits, 2^digits)   unsigned : [0, 2^digits)
+            // Fractions are truncated toward zero first, so -0.5 is accepted for unsigned targets.
+            const double x = std::trunc(static_cast<double>(v));
+            const double hi_excl = std::ldexp(1.0, std::numeric_limits<Target>::digits);
+            const double lo_incl = std::is_signed_v<Target> ? -hi_excl : 0.0;
+            return x >= lo_incl && x < hi_excl;
+        } else {
+            if constexpr (std::is_signed_v<V>) {
+                const int64_t sv = static_cast<int64_t>(v);
+                if (sv < 0) {
+                    if constexpr (std::is_signed_v<Target>) {
+                        return sv >= static_cast<int64_t>(std::numeric_limits<Target>::lowest());
+                    } else {
+                        return false;
+                    }
+                }
+                return static_cast<uint64_t>(sv) <= static_cast<uint64_t>(std::numeric_limits<Target>::max());
+            } else {
+                return static_cast<uint64_t>(v) <= static_cast<uint64_t>(std::numeric_limits<Target>::max());
+            }
+        }
+    }
+
+    template <typename V>
+    static bool value_fits_kind(FieldKind kind, const V& v) noexcept {
+        switch (kind) {
+            case FieldKind::BYTE:    return fits_in<uint8_t>(v);
+            case FieldKind::CHAR8:   return fits_in<uint8_t>(v) || fits_in<int8_t>(v);
+            case FieldKind::INT16:   return fits_in<int16_t>(v);
+            case FieldKind::UINT16:  return fits_in<uint16_t>(v);
+            case FieldKind::INT32:
+            case FieldKind::ENUM:    return fits_in<int32_t>(v);
+            case FieldKind::UINT32:  return fits_in<uint32_t>(v);
+            case FieldKind::INT64:   return fits_in<int64_t>(v);
+            case FieldKind::UINT64:  return fits_in<uint64_t>(v);
+            default:                 return true;
+        }
+    }
+
+    // std::stoull("-1") wraps to UINT64_MAX instead of throwing: reject a leading '-' for unsigned parsing.
+    static bool has_leading_minus(const std::string& token) noexcept {
+        const size_t first = token.find_first_not_of(" \t\r\n");
+        return first != std::string::npos && token[first] == '-';
+    }
+
+    static void log_range_error(const std::string& path, FieldKind kind) {
+        std::cerr << "  [DSS ERROR] Value out of range for " << to_string(kind)
+                  << " field '" << path << "'\n";
+    }
+
+    template <typename ValT>
+    static void encode_primitive_element(FieldKind kind, uint8_t* dst, const ValT& val) {
+        switch (kind) {
+            case FieldKind::BOOLEAN: {
+                uint8_t v = 0;
+                if constexpr (std::is_enum_v<ValT>) {
+                    v = (static_cast<std::underlying_type_t<ValT>>(val) != 0) ? 1 : 0;
+                } else {
+                    v = (val != ValT(0)) ? 1 : 0;
+                }
+                std::memcpy(dst, &v, 1);
+                break;
+            }
+            case FieldKind::BYTE:
+            case FieldKind::CHAR8: {
+                uint8_t v = static_cast<uint8_t>(val);
+                std::memcpy(dst, &v, 1);
+                break;
+            }
+            case FieldKind::INT16: {
+                int16_t v = static_cast<int16_t>(val);
+                std::memcpy(dst, &v, sizeof(v));
+                break;
+            }
+            case FieldKind::UINT16: {
+                uint16_t v = static_cast<uint16_t>(val);
+                std::memcpy(dst, &v, sizeof(v));
+                break;
+            }
+            case FieldKind::INT32:
+            case FieldKind::ENUM: {
+                int32_t v = static_cast<int32_t>(val);
+                std::memcpy(dst, &v, sizeof(v));
+                break;
+            }
+            case FieldKind::UINT32: {
+                uint32_t v = static_cast<uint32_t>(val);
+                std::memcpy(dst, &v, sizeof(v));
+                break;
+            }
+            case FieldKind::INT64: {
+                int64_t v = static_cast<int64_t>(val);
+                std::memcpy(dst, &v, sizeof(v));
+                break;
+            }
+            case FieldKind::UINT64: {
+                uint64_t v = static_cast<uint64_t>(val);
+                std::memcpy(dst, &v, sizeof(v));
+                break;
+            }
+            case FieldKind::FLOAT32: {
+                float v = static_cast<float>(val);
+                std::memcpy(dst, &v, sizeof(v));
+                break;
+            }
+            case FieldKind::FLOAT64: {
+                double v = static_cast<double>(val);
+                std::memcpy(dst, &v, sizeof(v));
+                break;
+            }
+            default: {
+                uint8_t v = static_cast<uint8_t>(val);
+                std::memcpy(dst, &v, 1);
+                break;
+            }
+        }
+    }
+
+    template <typename OutT>
+    static OutT decode_primitive_element(FieldKind kind, const uint8_t* src) {
+        switch (kind) {
+            case FieldKind::BOOLEAN: { uint8_t v = 0; std::memcpy(&v, src, 1); return static_cast<OutT>(v != 0); }
+            case FieldKind::BYTE:
+            case FieldKind::CHAR8:   { uint8_t v = 0; std::memcpy(&v, src, 1); return static_cast<OutT>(v); }
+            case FieldKind::INT16:   { int16_t v = 0; std::memcpy(&v, src, sizeof(v)); return static_cast<OutT>(v); }
+            case FieldKind::UINT16:  { uint16_t v = 0; std::memcpy(&v, src, sizeof(v)); return static_cast<OutT>(v); }
+            case FieldKind::INT32:
+            case FieldKind::ENUM:    { int32_t v = 0; std::memcpy(&v, src, sizeof(v)); return static_cast<OutT>(v); }
+            case FieldKind::UINT32:  { uint32_t v = 0; std::memcpy(&v, src, sizeof(v)); return static_cast<OutT>(v); }
+            case FieldKind::INT64:   { int64_t v = 0; std::memcpy(&v, src, sizeof(v)); return static_cast<OutT>(v); }
+            case FieldKind::UINT64:  { uint64_t v = 0; std::memcpy(&v, src, sizeof(v)); return static_cast<OutT>(v); }
+            case FieldKind::FLOAT32: { float v = 0.0f; std::memcpy(&v, src, sizeof(v)); return static_cast<OutT>(v); }
+            case FieldKind::FLOAT64: { double v = 0.0; std::memcpy(&v, src, sizeof(v)); return static_cast<OutT>(v); }
+            default:                 { uint8_t v = 0; std::memcpy(&v, src, 1); return static_cast<OutT>(v); }
+        }
+    }
+
+    static FieldValue decode_primitive_element_to_variant(FieldKind kind, const uint8_t* src) {
+        switch (kind) {
+            case FieldKind::BOOLEAN: return decode_primitive_element<bool>(kind, src);
+            case FieldKind::BYTE:
+            case FieldKind::CHAR8:   return decode_primitive_element<uint8_t>(kind, src);
+            case FieldKind::INT16:   return decode_primitive_element<int16_t>(kind, src);
+            case FieldKind::UINT16:  return decode_primitive_element<uint16_t>(kind, src);
+            case FieldKind::INT32:
+            case FieldKind::ENUM:    return decode_primitive_element<int32_t>(kind, src);
+            case FieldKind::UINT32:  return decode_primitive_element<uint32_t>(kind, src);
+            case FieldKind::INT64:   return decode_primitive_element<int64_t>(kind, src);
+            case FieldKind::UINT64:  return decode_primitive_element<uint64_t>(kind, src);
+            case FieldKind::FLOAT32: return decode_primitive_element<float>(kind, src);
+            case FieldKind::FLOAT64: return decode_primitive_element<double>(kind, src);
+            default:                 return decode_primitive_element<uint8_t>(kind, src);
+        }
+    }
+
+    static bool parse_primitive_element_from_string(const CTypeRegistry* reg,
+                                                    const MemberDescriptor& resolved,
+                                                    const std::string& token,
+                                                    uint8_t* dst)
+    {
+        try {
+            switch (resolved.kind) {
+                case FieldKind::BOOLEAN: {
+                    uint8_t v = (token == "true" || token == "TRUE" || token == "1" || token == "yes") ? 1 : 0;
+                    std::memcpy(dst, &v, 1);
+                    return true;
+                }
+                case FieldKind::BYTE:
+                case FieldKind::CHAR8: {
+                    uint8_t v = 0;
+                    if (!token.empty()) {
+                        if (resolved.kind == FieldKind::CHAR8 && token.size() == 1 &&
+                            !std::isdigit(static_cast<unsigned char>(token[0]))) {
+                            // Single non-digit character literal for CHAR8 (e.g. "A", "-", "+")
+                            v = static_cast<uint8_t>(token[0]);
+                        } else {
+                            if (has_leading_minus(token)) return false;
+                            try {
+                                const unsigned long ul = std::stoul(token, nullptr, 0);
+                                if (ul > 0xFFUL) return false;
+                                v = static_cast<uint8_t>(ul);
+                            } catch (const std::out_of_range&) {
+                                return false;                   // huge numeric literal: never reinterpret as a character
+                            } catch (const std::invalid_argument&) {
+                                return false;
+                            }
+                        }
+                    }
+                    std::memcpy(dst, &v, 1);
+                    return true;
+                }
+                case FieldKind::INT16:   { const long long raw = std::stoll(token, nullptr, 0); if (!fits_in<int16_t>(raw)) return false; int16_t v = static_cast<int16_t>(raw); std::memcpy(dst, &v, sizeof(v)); return true; }
+                case FieldKind::UINT16:  { if (has_leading_minus(token)) return false; const unsigned long long raw = std::stoull(token, nullptr, 0); if (!fits_in<uint16_t>(raw)) return false; uint16_t v = static_cast<uint16_t>(raw); std::memcpy(dst, &v, sizeof(v)); return true; }
+                case FieldKind::INT32:
+                case FieldKind::ENUM: {
+                    int32_t v = 0;
+                    bool matched_enum = false;
+                    if (resolved.kind == FieldKind::ENUM && reg) {
+                        const TypeDescriptor* enum_td = reg->get_type(resolved.non_basic_type_name);
+                        std::string short_in = token;
+                        if (auto colon = short_in.rfind("::"); colon != std::string::npos) short_in = short_in.substr(colon + 2);
+                        if (enum_td) {
+                            for (const auto& e : enum_td->enumerators) {
+                                if (e.name == token || e.name == short_in) { v = e.value; matched_enum = true; break; }
+                            }
+                        }
+                    }
+                    if (!matched_enum) { const long long raw = std::stoll(token, nullptr, 0); if (!fits_in<int32_t>(raw)) return false; v = static_cast<int32_t>(raw); }
+                    std::memcpy(dst, &v, sizeof(v));
+                    return true;
+                }
+                case FieldKind::UINT32:  { if (has_leading_minus(token)) return false; const unsigned long long raw = std::stoull(token, nullptr, 0); if (!fits_in<uint32_t>(raw)) return false; uint32_t v = static_cast<uint32_t>(raw); std::memcpy(dst, &v, sizeof(v)); return true; }
+                case FieldKind::INT64:   { int64_t v = static_cast<int64_t>(std::stoll(token, nullptr, 0)); std::memcpy(dst, &v, sizeof(v)); return true; }
+                case FieldKind::UINT64:  { if (has_leading_minus(token)) return false; uint64_t v = static_cast<uint64_t>(std::stoull(token, nullptr, 0)); std::memcpy(dst, &v, sizeof(v)); return true; }
+                case FieldKind::FLOAT32: { float v = std::stof(token); std::memcpy(dst, &v, sizeof(v)); return true; }
+                case FieldKind::FLOAT64: { double v = std::stod(token); std::memcpy(dst, &v, sizeof(v)); return true; }
+                default: {
+                    if (has_leading_minus(token)) return false;
+                    unsigned long dul = token.empty() ? 0UL : std::stoul(token, nullptr, 0);
+                    if (dul > 0xFFUL) return false;
+                    uint8_t v = static_cast<uint8_t>(dul);
+                    std::memcpy(dst, &v, 1);
+                    return true;
+                }
+            }
+        } catch (...) {
+            return false;
+        }
+    }
+
+    static inline std::atomic<size_t>& create_counter_ref() noexcept {
+        static std::atomic<size_t> counter{0};
+        return counter;
+    }
+    static size_t get_create_call_count() noexcept {
+        return create_counter_ref().load(std::memory_order_relaxed);
+    }
+    static void reset_create_call_count() noexcept {
+        create_counter_ref().store(0, std::memory_order_relaxed);
+    }
+
+    static std::shared_ptr<CDynamicInstance> create(
+        const CTypeRegistry& reg,
+        const std::string& fq_type_name,
+        int depth = 0)
+    {
+        create_counter_ref().fetch_add(1, std::memory_order_relaxed);
+        if (depth > 32) {
+            std::cerr << "  [DSS ERROR] Max struct/union nesting depth exceeded for: " << fq_type_name << "\n";
+            return nullptr;
+        }
+        const TypeDescriptor* td = reg.get_type(fq_type_name);
+        if (!td || (td->category != TypeDescriptor::Category::STRUCT &&
+                    td->category != TypeDescriptor::Category::UNION)) {
+            std::cerr << "  [DSS ERROR] Struct/Union type not found in registry: " << fq_type_name << "\n";
+            return nullptr;
+        }
+
+        auto inst = std::make_shared<CDynamicInstance>();
+        inst->schema = td;
+        Impl& dst = *inst->impl_;
+        dst.registry = &reg;
+        dst.schema = td;
+
+        if (td->category == TypeDescriptor::Category::UNION) {
+            if (!td->members.empty() && !td->members[0].case_discriminators.empty()) {
+                dst.union_discriminator_value = td->members[0].case_discriminators[0];
+            }
+            dst.values["_d"] = dst.union_discriminator_value;
+        }
+
+        for (const auto& raw_mem : td->members) {
+            MemberDescriptor resolved = reg.resolve_typedef(raw_mem);
+
+            if (resolved.kind == FieldKind::UNKNOWN &&
+                (resolved.non_basic_type_name.find("NumericGUID") != std::string::npos)) {
+                resolved.kind = FieldKind::BYTE;
+                if (resolved.array_dimensions.empty()) resolved.array_dimensions.push_back(16);
+            }
+
+            if (resolved.is_sequence()) {
+                if ((resolved.kind == FieldKind::STRUCT || resolved.kind == FieldKind::UNION) &&
+                    reg.get_type(resolved.non_basic_type_name)) {
+                    dst.values[raw_mem.name] = std::vector<std::shared_ptr<CDynamicInstance>>{};
+                } else {
+                    dst.values[raw_mem.name] = std::vector<uint8_t>{};
+                }
+                continue;
+            }
+
+            if (resolved.is_array()) {
+                if ((resolved.kind == FieldKind::STRUCT || resolved.kind == FieldKind::UNION) &&
+                    reg.get_type(resolved.non_basic_type_name)) {
+                    std::vector<std::shared_ptr<CDynamicInstance>> arr_structs;
+                    uint32_t cnt = resolved.total_array_elements();
+                    for (uint32_t i = 0; i < cnt; ++i) {
+                        arr_structs.push_back(create(reg, resolved.non_basic_type_name, depth + 1));
+                    }
+                    dst.values[raw_mem.name] = std::move(arr_structs);
+                } else {
+                    size_t total_bytes = resolved.total_array_elements() * primitive_byte_size(resolved.kind);
+                    dst.values[raw_mem.name] = std::vector<uint8_t>(total_bytes, 0);
+                }
+                continue;
+            }
+
+            switch (resolved.kind) {
+                case FieldKind::BOOLEAN: dst.values[raw_mem.name] = false; break;
+                case FieldKind::BYTE:
+                case FieldKind::CHAR8:   dst.values[raw_mem.name] = uint8_t(0); break;
+                case FieldKind::INT16:   dst.values[raw_mem.name] = int16_t(0); break;
+                case FieldKind::UINT16:  dst.values[raw_mem.name] = uint16_t(0); break;
+                case FieldKind::INT32:
+                case FieldKind::ENUM:    dst.values[raw_mem.name] = int32_t(0); break;
+                case FieldKind::UINT32:  dst.values[raw_mem.name] = uint32_t(0); break;
+                case FieldKind::INT64:   dst.values[raw_mem.name] = int64_t(0); break;
+                case FieldKind::UINT64:  dst.values[raw_mem.name] = uint64_t(0); break;
+                case FieldKind::FLOAT32: dst.values[raw_mem.name] = 0.0f; break;
+                case FieldKind::FLOAT64: dst.values[raw_mem.name] = 0.0; break;
+                case FieldKind::STRING:  dst.values[raw_mem.name] = std::string{}; break;
+                case FieldKind::STRUCT:
+                case FieldKind::UNION:
+                    if (reg.get_type(resolved.non_basic_type_name)) {
+                        dst.values[raw_mem.name] = create(reg, resolved.non_basic_type_name, depth + 1);
+                    } else {
+                        std::cerr << "  [DSS WARN] Missing struct/union definition for '" << resolved.non_basic_type_name
+                                  << "' (field '" << raw_mem.name << "')\n";
+                        dst.values[raw_mem.name] = std::shared_ptr<CDynamicInstance>(nullptr);
+                    }
+                    break;
+                default:
+                    dst.values[raw_mem.name] = int32_t(0);
+                    break;
+            }
+        }
+        dst.rebind_member_slots();
+        return inst;
+    }
+
+    struct ParsedPathSegment {
+        std::string field_name;      // Field name before '[' or '.'
+        std::string tail;            // Remaining path after first '.' (empty if none)
+        std::vector<size_t> indices; // All [i][j][k]... indices in row-major order
+
+        bool has_index() const noexcept { return !indices.empty(); }
+    };
+
+    struct ResolvedIndexSlice {
+        size_t flat_elem_idx = 0;      // Starting element offset in flattened storage (units of base elements)
+        size_t slice_elem_count = 1;   // Number of base elements covered by this slice
+        size_t required_seq_elems = 0; // Minimum total base elements required if sequence auto-grows (0 for fixed arrays)
+        size_t outer_dim_size = 1;     // Next unindexed dimension size if !is_single_element, else 1
+        size_t consumed_arr_dims = 0;  // Number of array_dimensions consumed by indices
+        bool   is_single_element = false;
+        bool   is_sequence_dim = false;
+    };
+
+    static bool parse_strict_index(std::string_view token, size_t& out_idx) noexcept {
+        if (token.empty()) return false;
+        size_t val = 0;
+        constexpr size_t max_v = std::numeric_limits<size_t>::max();
+        for (char c : token) {
+            if (c < '0' || c > '9') return false;
+            const size_t d = static_cast<size_t>(c - '0');
+            if (val > (max_v - d) / 10) return false;
+            val = val * 10 + d;
+        }
+        out_idx = val;
+        return true;
+    }
+
+    static bool parse_path_segment(const std::string& path, ParsedPathSegment& out, bool log_error = true) {
+        out = ParsedPathSegment{};
+        if (path.empty()) {
+            if (log_error) std::cerr << "  [DSS ERROR] Empty field path.\n";
+            return false;
+        }
+
+        const size_t dot_pos = path.find('.');
+        std::string_view head = (dot_pos == std::string::npos)
+                                    ? std::string_view(path)
+                                    : std::string_view(path).substr(0, dot_pos);
+        if (dot_pos != std::string::npos) {
+            if (dot_pos + 1 >= path.size()) {
+                if (log_error) std::cerr << "  [DSS ERROR] Trailing dot in path: '" << path << "'\n";
+                return false;
+            }
+            out.tail = path.substr(dot_pos + 1);
+        }
+
+        const size_t b_start = head.find('[');
+        if (b_start == std::string_view::npos) {
+            if (head.empty() || head.find(']') != std::string_view::npos) {
+                if (log_error) std::cerr << "  [DSS ERROR] Invalid field segment in path: '" << path << "'\n";
+                return false;
+            }
+            out.field_name = std::string(head);
+            return true;
+        }
+
+        if (b_start == 0) {
+            if (log_error) std::cerr << "  [DSS ERROR] Missing field name before '[' in path: '" << path << "'\n";
+            return false;
+        }
+        out.field_name = std::string(head.substr(0, b_start));
+
+        size_t pos = b_start;
+        while (pos < head.size()) {
+            if (head[pos] != '[') {
+                if (log_error) std::cerr << "  [DSS ERROR] Unexpected characters after ']' in path: '" << path << "'\n";
+                return false;
+            }
+            const size_t b_end = head.find(']', pos + 1);
+            if (b_end == std::string_view::npos || b_end <= pos + 1) {
+                if (log_error) std::cerr << "  [DSS ERROR] Invalid array/sequence index syntax in path: '" << path << "'\n";
+                return false;
+            }
+            size_t idx = 0;
+            if (!parse_strict_index(head.substr(pos + 1, b_end - pos - 1), idx)) {
+                if (log_error) std::cerr << "  [DSS ERROR] Invalid non-negative integer index in path: '" << path << "'\n";
+                return false;
+            }
+            if (out.indices.size() >= 16) {
+                if (log_error) std::cerr << "  [DSS ERROR] Exceeded max index nesting depth (16) in path: '" << path << "'\n";
+                return false;
+            }
+            out.indices.push_back(idx);
+            pos = b_end + 1;
+        }
+        return true;
+    }
+
+    static bool resolve_nd_slice(const MemberDescriptor& resolved,
+                                 const std::vector<size_t>& indices,
+                                 const std::string& path_for_err,
+                                 ResolvedIndexSlice& out,
+                                 bool log_error = true)
+    {
+        out = ResolvedIndexSlice{};
+        if (indices.empty()) return false;
+
+        const bool is_seq = resolved.is_sequence();
+        const auto& dims = resolved.array_dimensions;
+        const size_t total_dims = (is_seq ? 1 : 0) + dims.size();
+
+        if (total_dims == 0) {
+            if (log_error) {
+                std::cerr << "  [DSS ERROR] Field in path '" << path_for_err << "' is neither an array nor a sequence.\n";
+            }
+            return false;
+        }
+        if (indices.size() > total_dims) {
+            if (log_error) {
+                std::cerr << "  [DSS ERROR] Too many index dimensions (" << indices.size()
+                          << " > " << total_dims << ") in path: '" << path_for_err << "'\n";
+            }
+            return false;
+        }
+
+        out.is_sequence_dim = is_seq;
+
+        size_t seq_idx = 0;
+        size_t arr_idx_offset = 0;
+        if (is_seq) {
+            seq_idx = indices[0];
+            arr_idx_offset = 1;
+            if (resolved.sequence_max_length > 0 &&
+                seq_idx >= static_cast<size_t>(resolved.sequence_max_length)) {
+                if (log_error) {
+                    std::cerr << "  [DSS ERROR] Sequence index out of range in '" << path_for_err
+                              << "' (idx=" << seq_idx << ", max=" << resolved.sequence_max_length << ")\n";
+                }
+                return false;
+            }
+        }
+
+        const size_t k_arr = indices.size() - arr_idx_offset;
+        const size_t d_arr = dims.size();
+
+        size_t arr_total = 1;
+        for (uint32_t d : dims) {
+            if (d == 0) return false;
+            if (arr_total > std::numeric_limits<size_t>::max() / static_cast<size_t>(d)) return false;
+            arr_total *= static_cast<size_t>(d);
+        }
+
+        size_t sub_prefix = 0;
+        for (size_t d = 0; d < k_arr; ++d) {
+            const size_t dim_len = static_cast<size_t>(dims[d]);
+            const size_t idx_val = indices[arr_idx_offset + d];
+            if (idx_val >= dim_len) {
+                if (log_error) {
+                    std::cerr << "  [DSS ERROR] Array index out of range in '" << path_for_err
+                              << "' (dim " << d << ": idx=" << idx_val << ", size=" << dim_len << ")\n";
+                }
+                return false;
+            }
+            sub_prefix = sub_prefix * dim_len + idx_val;
+        }
+
+        size_t sub_stride = 1;
+        for (size_t d = k_arr; d < d_arr; ++d) {
+            sub_stride *= static_cast<size_t>(dims[d]);
+        }
+
+        if (is_seq) {
+            if (seq_idx == std::numeric_limits<size_t>::max() ||
+                (seq_idx + 1) > std::numeric_limits<size_t>::max() / arr_total) {
+                if (log_error) {
+                    std::cerr << "  [DSS ERROR] Sequence index overflow in path: '" << path_for_err << "'\n";
+                }
+                return false;
+            }
+            out.required_seq_elems = (seq_idx + 1) * arr_total;
+            out.flat_elem_idx = seq_idx * arr_total + sub_prefix * sub_stride;
+        } else {
+            out.required_seq_elems = 0;
+            out.flat_elem_idx = sub_prefix * sub_stride;
+        }
+
+        out.slice_elem_count = sub_stride;
+        out.consumed_arr_dims = k_arr;
+        out.is_single_element = (k_arr == d_arr);
+        out.outer_dim_size = (k_arr < d_arr) ? static_cast<size_t>(dims[k_arr]) : 1;
+        return true;
+    }
+
+    bool get_field_info(const std::string& path, MemberDescriptor& out_resolved, MemberDescriptor* out_raw = nullptr) const {
+        if (!schema || !registry) return false;
+
+        ParsedPathSegment seg;
+        if (!parse_path_segment(path, seg, false)) return false;
+
+        if (schema->category == TypeDescriptor::Category::UNION &&
+            seg.field_name == "_d" && !seg.has_index() && seg.tail.empty()) {
+            out_resolved = registry->resolve_typedef(schema->union_discriminator);
+            if (out_raw) *out_raw = schema->union_discriminator;
+            return true;
+        }
+
+        for (const auto& raw_mem : schema->members) {
+            if (raw_mem.name == seg.field_name) {
+                MemberDescriptor resolved = registry->resolve_typedef(raw_mem);
+                if (resolved.kind == FieldKind::UNKNOWN &&
+                    (resolved.non_basic_type_name.find("NumericGUID") != std::string::npos)) {
+                    resolved.kind = FieldKind::BYTE;
+                    if (resolved.array_dimensions.empty()) resolved.array_dimensions.push_back(16);
+                }
+
+                ResolvedIndexSlice slice;
+                if (seg.has_index()) {
+                    if (!resolve_nd_slice(resolved, seg.indices, path, slice, false)) return false;
+                }
+
+                if (seg.tail.empty()) {
+                    if (seg.has_index()) {
+                        resolved.sequence_max_length = 0;
+                        if (slice.consumed_arr_dims >= resolved.array_dimensions.size()) {
+                            resolved.array_dimensions.clear();
+                        } else if (slice.consumed_arr_dims > 0) {
+                            resolved.array_dimensions.erase(
+                                resolved.array_dimensions.begin(),
+                                resolved.array_dimensions.begin() + static_cast<std::ptrdiff_t>(slice.consumed_arr_dims));
+                        }
+                    }
+                    out_resolved = resolved;
+                    if (out_raw) *out_raw = raw_mem;
+                    return true;
+                }
+                if (resolved.kind == FieldKind::STRUCT || resolved.kind == FieldKind::UNION) {
+                    if (seg.has_index()) {
+                        if (!slice.is_single_element) return false;
+                    } else if (resolved.is_sequence() || resolved.is_array()) {
+                        return false;
+                    }
+
+                    auto propagate_flags = [&](bool ok) {
+                        if (ok && out_raw) {
+                            if (raw_mem.is_key) out_raw->is_key = true;
+                            if (raw_mem.is_cond) out_raw->is_cond = true;
+                            if (raw_mem.is_optional) out_raw->is_optional = true;
+                        }
+                        return ok;
+                    };
+
+                    auto it = values.find(seg.field_name);
+                    if (it != values.end()) {
+                        if (!seg.has_index()) {
+                            if (auto* sub_ptr = std::get_if<std::shared_ptr<CDynamicInstance>>(&it->second)) {
+                                if (*sub_ptr) {
+                                    return propagate_flags((*sub_ptr)->get_field_info(seg.tail, out_resolved, out_raw));
+                                }
+                            }
+                        } else {
+                            if (auto* seq_vec = std::get_if<std::vector<std::shared_ptr<CDynamicInstance>>>(&it->second)) {
+                                if (slice.flat_elem_idx < seq_vec->size() && (*seq_vec)[slice.flat_elem_idx]) {
+                                    return propagate_flags((*seq_vec)[slice.flat_elem_idx]->get_field_info(seg.tail, out_resolved, out_raw));
+                                }
+                            }
+                        }
+                    }
+                    auto temp_sub = CDynamicInstance::create(*registry, resolved.non_basic_type_name);
+                    if (!temp_sub) return false;
+                    return propagate_flags(temp_sub->get_field_info(seg.tail, out_resolved, out_raw));
+                }
+                return false;
+            }
+        }
+        return false;
+    }
+
+    FieldKind get_field_kind(const std::string& path) const {
+        MemberDescriptor resolved;
+        if (!get_field_info(path, resolved)) return FieldKind::UNKNOWN;
+        return resolved.kind;
+    }
+
+    std::string get_field_type_name(const std::string& path) const {
+        MemberDescriptor resolved;
+        if (!get_field_info(path, resolved)) return "unknown";
+
+        std::string desc = to_string(resolved.kind);
+        if (resolved.is_sequence()) {
+            std::string inner = resolved.non_basic_type_name.empty() ? desc : resolved.non_basic_type_name;
+            if (resolved.is_array()) {
+                for (uint32_t d : resolved.array_dimensions) { inner.push_back('['); inner += std::to_string(d); inner.push_back(']'); }
+            }
+            desc = "sequence<" + inner + ">";
+        } else if (resolved.is_array()) {
+            for (uint32_t d : resolved.array_dimensions) {
+                desc.push_back('['); desc += std::to_string(d); desc.push_back(']');
+            }
+        } else if (resolved.kind == FieldKind::STRUCT || resolved.kind == FieldKind::UNION || resolved.kind == FieldKind::ENUM) {
+            desc += " (" + resolved.non_basic_type_name + ")";
+        }
+        return desc;
+    }
+
+    MemberDescriptor get_field_type(const std::string& path) const {
+        MemberDescriptor resolved, raw;
+        if (!get_field_info(path, resolved, &raw)) {
+            std::cerr << "  [DSS ERROR] Field '" << path << "' not found in type '"
+                      << (schema ? schema->fq_name : "unknown") << "'\n";
+            return resolved;
+        }
+        resolved.is_key = raw.is_key;
+        resolved.is_cond = raw.is_cond;
+        resolved.is_optional = raw.is_optional;
+        return resolved;
+    }
+
+    bool print_field_type_info(const std::string& path, std::ostream& os = std::cout) const {
+        MemberDescriptor resolved, raw;
+        if (!get_field_info(path, resolved, &raw)) {
+            os << "  [DSS ERROR] Field '" << path << "' not found in type '"
+               << (schema ? schema->fq_name : "unknown") << "'.\n";
+            return false;
+        }
+
+        os << "  +---------------------------------------------------------------------\n";
+        os << "  | [Field Type Info] Path: " << path << "\n";
+        os << "  +---------------------------------------------------------------------\n";
+        os << "  | * Base Kind            : " << to_string(resolved.kind) << "\n";
+        if (!resolved.non_basic_type_name.empty()) {
+            os << "  | * Referenced FQN       : " << resolved.non_basic_type_name << "\n";
+        }
+        os << "  | * Attributes           : "
+           << (raw.is_key ? "[@key] " : "")
+           << (raw.is_cond ? "[@cond] " : "")
+           << (raw.is_optional ? "[@optional] " : "")
+           << (!raw.is_key && !raw.is_cond && !raw.is_optional ? "Normal Field" : "") << "\n";
+
+        if (resolved.is_array()) {
+            os << "  | * Fixed Array Size     : " << resolved.total_array_elements() << " elements\n";
+        }
+        if (resolved.is_sequence()) {
+            os << "  | * Sequence Max Length  : " << (resolved.sequence_max_length < 0 ? "Unbounded" : std::to_string(resolved.sequence_max_length)) << "\n";
+        }
+        if (resolved.kind == FieldKind::STRING && resolved.string_max_length > 0) {
+            os << "  | * String Max Length    : " << resolved.string_max_length << "\n";
+        }
+        if (resolved.kind == FieldKind::ENUM && registry) {
+            const TypeDescriptor* enum_td = registry->get_type(resolved.non_basic_type_name);
+            if (enum_td) {
+                os << "  | * Enum Values          : ";
+                for (size_t i = 0; i < enum_td->enumerators.size(); ++i) {
+                    os << enum_td->enumerators[i].name << "(" << enum_td->enumerators[i].value << ")"
+                       << (i + 1 < enum_td->enumerators.size() ? ", " : "");
+                }
+                os << "\n";
+            }
+        }
+        os << "  +---------------------------------------------------------------------\n";
+        return true;
+    }
+
+    // Activate @optional flag and auto-switch UNION discriminator on field assignment
+    void mark_field_active(const std::string& member_name) {
+        present_optional_fields.insert(member_name);
+        if (schema && schema->category == TypeDescriptor::Category::UNION) {
+            if (member_name == "_d") {
+                if (auto* p = std::get_if<int32_t>(&values["_d"])) {
+                    union_discriminator_value = *p;
+                }
+            } else {
+                for (const auto& m : schema->members) {
+                    if (m.name == member_name && !m.case_discriminators.empty()) {
+                        union_discriminator_value = m.case_discriminators[0];
+                        values["_d"] = union_discriminator_value;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    bool set_from_string(const std::string& path, const std::string& str_val) {
+        if (!schema || !registry) {
+            std::cerr << "  [DSS ERROR] Instance schema is not initialized.\n";
+            return false;
+        }
+
+        ParsedPathSegment seg;
+        if (!parse_path_segment(path, seg, true)) return false;
+
+        // Support direct assignment to UNION discriminator ("_d")
+        if (schema->category == TypeDescriptor::Category::UNION &&
+            seg.field_name == "_d" && !seg.has_index() && seg.tail.empty()) {
+            {
+                const size_t first = str_val.find_first_not_of(" \t\r\n");
+                if (first != std::string::npos &&
+                    (std::isdigit(static_cast<unsigned char>(str_val[first])) ||
+                     str_val[first] == '-' || str_val[first] == '+')) {
+                    long long raw = 0;
+                    try {
+                        raw = std::stoll(str_val, nullptr, 0);
+                    } catch (...) {
+                        std::cerr << "  [DSS ERROR] Invalid union discriminator value '" << str_val << "'\n";
+                        return false;
+                    }
+                    if (!fits_in<int32_t>(raw)) {
+                        std::cerr << "  [DSS ERROR] Union discriminator out of int32 range: '" << str_val << "'\n";
+                        return false;
+                    }
+                    union_discriminator_value = static_cast<int32_t>(raw);
+                } else {
+                    union_discriminator_value = registry->resolve_enum_or_int(str_val, schema->fq_name);
+                }
+            }
+            values["_d"] = union_discriminator_value;
+            return true;
+        }
+
+        if (seg.has_index()) {
+            const std::string& arr_name = seg.field_name;
+            auto it = values.find(arr_name);
+            if (it == values.end()) {
+                std::cerr << "  [DSS ERROR] Field '" << arr_name << "' not found in '" << schema->fq_name << "'\n";
+                return false;
+            }
+
+            MemberDescriptor resolved;
+            get_field_info(arr_name, resolved);
+
+            ResolvedIndexSlice slice;
+            if (!resolve_nd_slice(resolved, seg.indices, path, slice, true)) return false;
+
+            if (auto* byte_vec = std::get_if<std::vector<uint8_t>>(&it->second)) {
+                if (!seg.tail.empty()) {
+                    std::cerr << "  [DSS ERROR] Primitive array '" << arr_name << "' cannot have sub-field '" << seg.tail << "'\n";
+                    return false;
+                }
+                size_t prim_size = primitive_byte_size(resolved.kind);
+                if (prim_size == 0) prim_size = 1;
+                const size_t byte_off = slice.flat_elem_idx * prim_size;
+                const size_t slice_bytes = slice.slice_elem_count * prim_size;
+
+                if (slice.is_single_element) {
+                    if (!slice.is_sequence_dim && byte_off + prim_size > byte_vec->size()) {
+                        std::cerr << "  [DSS ERROR] Array index out of range in path: '" << path << "'\n";
+                        return false;
+                    }
+                    uint8_t encoded[8]{};
+                    if (!parse_primitive_element_from_string(registry, resolved, str_val, encoded)) {
+                        std::cerr << "  [DSS ERROR] Failed to convert value '" << str_val << "' for field '" << path << "'\n";
+                        return false;
+                    }
+                    if (slice.is_sequence_dim && byte_vec->size() < slice.required_seq_elems * prim_size) {
+                        byte_vec->resize(slice.required_seq_elems * prim_size, 0);
+                    }
+                    std::memcpy(byte_vec->data() + byte_off, encoded, prim_size);
+                    mark_field_active(arr_name);
+                    return true;
+                }
+
+                // Partial-dimension slice (e.g. row m[1] of short[2][3] or childObjectiveIDs[i]):
+                if (!slice.is_sequence_dim && byte_off + slice_bytes > byte_vec->size()) {
+                    std::cerr << "  [DSS ERROR] Array slice out of range in path: '" << path << "'\n";
+                    return false;
+                }
+                FieldValue temp_elem = std::vector<uint8_t>(slice_bytes, 0);
+                MemberDescriptor elem_desc = resolved;
+                elem_desc.sequence_max_length = 0;
+                elem_desc.array_dimensions.assign(
+                    resolved.array_dimensions.begin() + static_cast<std::ptrdiff_t>(slice.consumed_arr_dims),
+                    resolved.array_dimensions.end());
+                if (!assign_string_to_existing_variant(temp_elem, elem_desc, str_val, path)) {
+                    return false;
+                }
+                if (slice.is_sequence_dim && byte_vec->size() < slice.required_seq_elems * prim_size) {
+                    byte_vec->resize(slice.required_seq_elems * prim_size, 0);
+                }
+                const auto& elem_bytes = std::get<std::vector<uint8_t>>(temp_elem);
+                std::memcpy(byte_vec->data() + byte_off, elem_bytes.data(), slice_bytes);
+                mark_field_active(arr_name);
+                return true;
+            }
+
+            if (auto* seq_vec = std::get_if<std::vector<std::shared_ptr<CDynamicInstance>>>(&it->second)) {
+                if (!slice.is_single_element) {
+                    std::cerr << "  [DSS ERROR] Full index required to access struct array/sequence element: '" << path << "'\n";
+                    return false;
+                }
+                if (seg.tail.empty()) {
+                    std::cerr << "  [DSS ERROR] Sub-field path required for struct array/sequence element: '" << path << "'\n";
+                    return false;
+                }
+                if (!slice.is_sequence_dim) {
+                    if (slice.flat_elem_idx >= seq_vec->size() || !(*seq_vec)[slice.flat_elem_idx]) {
+                        std::cerr << "  [DSS ERROR] Struct array index out of range in path: '" << path << "'\n";
+                        return false;
+                    }
+                } else {
+                    while (seq_vec->size() < slice.required_seq_elems) {
+                        auto elem = CDynamicInstance::create(*registry, resolved.non_basic_type_name);
+                        if (!elem) return false;
+                        seq_vec->push_back(std::move(elem));
+                    }
+                }
+                bool ok = (*seq_vec)[slice.flat_elem_idx]->set_from_string(seg.tail, str_val);
+                if (ok) mark_field_active(arr_name);
+                return ok;
+            }
+
+            std::cerr << "  [DSS ERROR] Field '" << arr_name << "' is neither an array nor a sequence.\n";
+            return false;
+        }
+
+        if (!seg.tail.empty()) {
+            auto it = values.find(seg.field_name);
+            if (it == values.end()) {
+                std::cerr << "  [DSS ERROR] Field '" << seg.field_name << "' not found in '" << schema->fq_name << "' (path: " << path << ")\n";
+                return false;
+            }
+            if (auto* nested = std::get_if<std::shared_ptr<CDynamicInstance>>(&it->second)) {
+                if (*nested) {
+                    bool ok = (*nested)->set_from_string(seg.tail, str_val);
+                    if (ok) mark_field_active(seg.field_name);
+                    return ok;
+                }
+            }
+            std::cerr << "  [DSS ERROR] Field '" << seg.field_name << "' is not a nested struct/union (path: " << path << ")\n";
+            return false;
+        }
+
+        auto it = values.find(seg.field_name);
+        MemberDescriptor resolved;
+        if (it == values.end() || !get_field_info(seg.field_name, resolved)) {
+            std::cerr << "  [DSS ERROR] Field '" << seg.field_name << "' not found in '" << schema->fq_name << "'\n";
+            return false;
+        }
+
+        bool ok = assign_string_to_existing_variant(it->second, resolved, str_val, path);
+        if (ok) mark_field_active(seg.field_name);
+        return ok;
+    }
+
+    static bool validate_and_apply_byte_buffer(std::vector<uint8_t>& target_val,
+                                               const MemberDescriptor& resolved,
+                                               std::vector<uint8_t>&& new_bytes,
+                                               const std::string& path_for_err)
+    {
+        size_t prim_size = primitive_byte_size(resolved.kind);
+        if (prim_size == 0) prim_size = 1;
+
+        if (resolved.is_sequence()) {
+            size_t elem_size = resolved.is_array()
+                                   ? (resolved.total_array_elements() * prim_size)
+                                   : prim_size;
+            if (elem_size == 0) elem_size = 1;
+            if (elem_size > 1 && (new_bytes.size() % elem_size) != 0) {
+                std::cerr << "  [DSS ERROR] Raw byte length (" << new_bytes.size()
+                          << ") is not a multiple of element size (" << elem_size
+                          << " bytes) for sequence field '" << path_for_err << "'\n";
+                return false;
+            }
+            size_t elem_count = new_bytes.size() / elem_size;
+            if (resolved.sequence_max_length > 0 &&
+                elem_count > static_cast<size_t>(resolved.sequence_max_length)) {
+                std::cerr << "  [DSS ERROR] Sequence length (" << elem_count
+                          << ") exceeds max length (" << resolved.sequence_max_length
+                          << ") for field '" << path_for_err << "'\n";
+                return false;
+            }
+            target_val = std::move(new_bytes);
+            return true;
+        }
+
+        size_t fixed_len = target_val.size();
+        if (fixed_len == 0 && resolved.is_array()) {
+            fixed_len = resolved.total_array_elements() * prim_size;
+        }
+        if (prim_size > 1 && (new_bytes.size() % prim_size) != 0) {
+            std::cerr << "  [DSS ERROR] Raw byte length (" << new_bytes.size()
+                      << ") is not a multiple of element size (" << prim_size
+                      << " bytes) for array field '" << path_for_err << "'\n";
+            return false;
+        }
+        if (fixed_len > 0 && new_bytes.size() > fixed_len) {
+            std::cerr << "  [DSS ERROR] Array input size (" << new_bytes.size()
+                      << " bytes) exceeds fixed array size (" << fixed_len
+                      << " bytes) for field '" << path_for_err << "'\n";
+            return false;
+        }
+        if (fixed_len > 0) {
+            new_bytes.resize(fixed_len, 0);
+        }
+        target_val = std::move(new_bytes);
+        return true;
+    }
+
+    // Explicit raw-byte assignment API for array/sequence fields (supports nested & indexed paths).
+    // For multi-byte primitive types (int16/int32/int64/float/double/enum), byte length must be
+    // an exact multiple of the element byte size; unaligned lengths are rejected without zero-padding.
+    bool set_raw_bytes(const std::string& path, const uint8_t* data, size_t len) {
+        if (!schema || !registry) {
+            std::cerr << "  [DSS ERROR] Instance schema is not initialized.\n";
+            return false;
+        }
+        if (len > 0 && !data) {
+            std::cerr << "  [DSS ERROR] Null data pointer with non-zero length for field '" << path << "'\n";
+            return false;
+        }
+
+        ParsedPathSegment seg;
+        if (!parse_path_segment(path, seg, true)) return false;
+
+        if (seg.has_index()) {
+            const std::string& arr_name = seg.field_name;
+            auto it = values.find(arr_name);
+            if (it == values.end()) {
+                std::cerr << "  [DSS ERROR] Field '" << arr_name << "' not found in '" << schema->fq_name << "'\n";
+                return false;
+            }
+
+            MemberDescriptor resolved;
+            get_field_info(arr_name, resolved);
+
+            ResolvedIndexSlice slice;
+            if (!resolve_nd_slice(resolved, seg.indices, path, slice, true)) return false;
+
+            if (auto* seq_vec = std::get_if<std::vector<std::shared_ptr<CDynamicInstance>>>(&it->second)) {
+                if (!slice.is_single_element) {
+                    std::cerr << "  [DSS ERROR] Full index required to access struct array/sequence element: '" << path << "'\n";
+                    return false;
+                }
+                if (seg.tail.empty()) {
+                    std::cerr << "  [DSS ERROR] Sub-field path required for struct array/sequence element: '" << path << "'\n";
+                    return false;
+                }
+                if (!slice.is_sequence_dim) {
+                    if (slice.flat_elem_idx >= seq_vec->size() || !(*seq_vec)[slice.flat_elem_idx]) {
+                        std::cerr << "  [DSS ERROR] Struct array index out of range in path: '" << path << "'\n";
+                        return false;
+                    }
+                } else {
+                    while (seq_vec->size() < slice.required_seq_elems) {
+                        auto elem = CDynamicInstance::create(*registry, resolved.non_basic_type_name);
+                        if (!elem) return false;
+                        seq_vec->push_back(std::move(elem));
+                    }
+                }
+                bool ok = (*seq_vec)[slice.flat_elem_idx]->set_raw_bytes(seg.tail, data, len);
+                if (ok) mark_field_active(arr_name);
+                return ok;
+            }
+
+            if (auto* byte_vec = std::get_if<std::vector<uint8_t>>(&it->second)) {
+                if (!seg.tail.empty()) {
+                    std::cerr << "  [DSS ERROR] Primitive array '" << arr_name << "' cannot have sub-field '" << seg.tail << "'\n";
+                    return false;
+                }
+                size_t prim_size = primitive_byte_size(resolved.kind);
+                if (prim_size == 0) prim_size = 1;
+                const size_t byte_off = slice.flat_elem_idx * prim_size;
+                const size_t slice_bytes = slice.slice_elem_count * prim_size;
+
+                if (slice.is_single_element) {
+                    if (!slice.is_sequence_dim && byte_off + prim_size > byte_vec->size()) {
+                        std::cerr << "  [DSS ERROR] Array index out of range in path: '" << path << "'\n";
+                        return false;
+                    }
+                    if (len != prim_size) {
+                        std::cerr << "  [DSS ERROR] Raw byte length (" << len
+                                  << ") does not match element size (" << prim_size
+                                  << " bytes) for field '" << path << "'\n";
+                        return false;
+                    }
+                    if (slice.is_sequence_dim && byte_vec->size() < slice.required_seq_elems * prim_size) {
+                        byte_vec->resize(slice.required_seq_elems * prim_size, 0);
+                    }
+                    std::memcpy(byte_vec->data() + byte_off, data, prim_size);
+                    mark_field_active(arr_name);
+                    return true;
+                }
+
+                // Partial-dimension slice (e.g., m[1], childObjectiveIDs[i], mats[1][0])
+                if (!slice.is_sequence_dim && byte_off + slice_bytes > byte_vec->size()) {
+                    std::cerr << "  [DSS ERROR] Array slice out of range in path: '" << path << "'\n";
+                    return false;
+                }
+                if (prim_size > 1 && (len % prim_size) != 0) {
+                    std::cerr << "  [DSS ERROR] Raw byte length (" << len
+                              << ") is not a multiple of element size (" << prim_size
+                              << " bytes) for field '" << path << "'\n";
+                    return false;
+                }
+                if (len > slice_bytes) {
+                    std::cerr << "  [DSS ERROR] Array input size (" << len
+                              << " bytes) exceeds slice size (" << slice_bytes
+                              << " bytes) for field '" << path << "'\n";
+                    return false;
+                }
+                if (slice.is_sequence_dim && byte_vec->size() < slice.required_seq_elems * prim_size) {
+                    byte_vec->resize(slice.required_seq_elems * prim_size, 0);
+                }
+                uint8_t* slice_ptr = byte_vec->data() + byte_off;
+                std::memset(slice_ptr, 0, slice_bytes);
+                if (len > 0) std::memcpy(slice_ptr, data, len);
+                mark_field_active(arr_name);
+                return true;
+            }
+            return false;
+        }
+
+        if (!seg.tail.empty()) {
+            auto it = values.find(seg.field_name);
+            if (it == values.end()) {
+                std::cerr << "  [DSS ERROR] Field '" << seg.field_name << "' not found in '" << schema->fq_name << "' (path: " << path << ")\n";
+                return false;
+            }
+            if (auto* nested = std::get_if<std::shared_ptr<CDynamicInstance>>(&it->second)) {
+                if (*nested) {
+                    bool ok = (*nested)->set_raw_bytes(seg.tail, data, len);
+                    if (ok) mark_field_active(seg.field_name);
+                    return ok;
+                }
+            }
+            std::cerr << "  [DSS ERROR] Field '" << seg.field_name << "' is not a struct/union (path: " << path << ")\n";
+            return false;
+        }
+
+        auto it = values.find(seg.field_name);
+        if (it == values.end()) {
+            std::cerr << "  [DSS ERROR] Field '" << seg.field_name << "' not found in '" << schema->fq_name << "'\n";
+            return false;
+        }
+        if (auto* target_vec = std::get_if<std::vector<uint8_t>>(&it->second)) {
+            MemberDescriptor resolved;
+            get_field_info(seg.field_name, resolved);
+            std::vector<uint8_t> copy_bytes;
+            if (len > 0) copy_bytes.assign(data, data + len);
+            if (!validate_and_apply_byte_buffer(*target_vec, resolved, std::move(copy_bytes), path)) {
+                return false;
+            }
+            mark_field_active(seg.field_name);
+            return true;
+        }
+        std::cerr << "  [DSS ERROR] Field '" << path << "' is not a primitive array/sequence.\n";
+        return false;
+    }
+
+    bool set_raw_bytes(const std::string& path, const std::vector<uint8_t>& bytes) {
+        return set_raw_bytes(path, bytes.data(), bytes.size());
+    }
+
+    static bool assign_string_to_variant_static(const CTypeRegistry* reg,
+                                                FieldValue& target_var,
+                                                const MemberDescriptor& resolved,
+                                                const std::string& str_val,
+                                                const std::string& path_for_err)
+    {
+        bool ok = true;
+        bool already_logged = false;
+        std::visit([&](auto& target_val) {
+            using TargetT = std::decay_t<decltype(target_val)>;
+            try {
+                if constexpr (std::is_same_v<TargetT, std::vector<uint8_t>>) {
+                    // Fixed/sequence char buffers (char[N], char[M][N], sequence<char>):
+                    // treat string assignment as literal bytes up to N (0-padded), while binary APIs
+                    // (set_raw_bytes / std::vector<uint8_t> / bytes()) remain intact.
+                    if (resolved.kind == FieldKind::CHAR8) {
+                        std::vector<uint8_t> bytes(str_val.begin(), str_val.end());
+                        if (!validate_and_apply_byte_buffer(target_val, resolved, std::move(bytes), path_for_err)) {
+                            ok = false;
+                            already_logged = true;
+                        }
+                        return;
+                    }
+                    size_t prim_size = primitive_byte_size(resolved.kind);
+                    if (prim_size == 0) prim_size = 1;
+                    size_t fixed_len = resolved.is_sequence() ? 0 : target_val.size();
+                    if (fixed_len == 0 && !resolved.is_sequence() && resolved.is_array()) {
+                        fixed_len = resolved.total_array_elements() * prim_size;
+                    }
+                    bool had_braces = (str_val.find('{') != std::string::npos || str_val.find('[') != std::string::npos);
+                    std::string clean_str = str_val;
+                    for (char& ch : clean_str) {
+                        if (ch == '{' || ch == '}' || ch == '[' || ch == ']') ch = ' ';
+                    }
+                    if (clean_str.find(',') != std::string::npos || had_braces) {
+                        std::vector<uint8_t> bytes;
+                        std::stringstream ss(clean_str);
+                        std::string token;
+                        uint8_t elem_buf[8]{};
+                        while (std::getline(ss, token, ',')) {
+                            size_t first = token.find_first_not_of(" \t\r\n");
+                            if (first == std::string::npos) continue;
+                            size_t last = token.find_last_not_of(" \t\r\n");
+                            std::string trimmed = token.substr(first, last - first + 1);
+                            if (!parse_primitive_element_from_string(reg, resolved, trimmed, elem_buf)) {
+                                ok = false;
+                                return;
+                            }
+                            bytes.insert(bytes.end(), elem_buf, elem_buf + prim_size);
+                        }
+                        if (!validate_and_apply_byte_buffer(target_val, resolved, std::move(bytes), path_for_err)) {
+                            ok = false;
+                            already_logged = true;
+                        }
+                    } else {
+                        size_t first = clean_str.find_first_not_of(" \t\r\n");
+                        uint8_t elem_buf[8]{};
+                        if (first != std::string::npos) {
+                            size_t last = clean_str.find_last_not_of(" \t\r\n");
+                            std::string trimmed = clean_str.substr(first, last - first + 1);
+                            if (!parse_primitive_element_from_string(reg, resolved, trimmed, elem_buf)) {
+                                ok = false;
+                                return;
+                            }
+                        }
+                        size_t elem_count = (fixed_len > 0) ? (fixed_len / prim_size) : 1;
+                        if (elem_count == 0) elem_count = 1;
+                        target_val.resize(elem_count * prim_size);
+                        for (size_t k = 0; k < elem_count; ++k) {
+                            std::memcpy(target_val.data() + k * prim_size, elem_buf, prim_size);
+                        }
+                    }
+                } else if constexpr (std::is_same_v<TargetT, bool>) {
+                    target_val = (str_val == "true" || str_val == "TRUE" || str_val == "1" || str_val == "yes");
+                } else if constexpr (std::is_same_v<TargetT, int32_t>) {
+                    if (resolved.kind == FieldKind::ENUM && reg) {
+                        const TypeDescriptor* enum_td = reg->get_type(resolved.non_basic_type_name);
+                        std::string short_input = str_val;
+                        if (auto colon = short_input.rfind("::"); colon != std::string::npos) {
+                            short_input = short_input.substr(colon + 2);
+                        }
+                        if (enum_td) {
+                            for (const auto& e : enum_td->enumerators) {
+                                if (e.name == str_val || e.name == short_input) {
+                                    target_val = e.value;
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    {
+                        const long long raw = std::stoll(str_val, nullptr, 0);
+                        if (!fits_in<int32_t>(raw)) { ok = false; return; }
+                        target_val = static_cast<int32_t>(raw);
+                    }
+                } else if constexpr (std::is_integral_v<TargetT> && std::is_signed_v<TargetT>) {
+                    {
+                        const long long raw = std::stoll(str_val, nullptr, 0);
+                        if (!fits_in<TargetT>(raw)) { ok = false; return; }
+                        target_val = static_cast<TargetT>(raw);
+                    }
+                } else if constexpr (std::is_integral_v<TargetT> && std::is_unsigned_v<TargetT>) {
+                    {
+                        unsigned long long raw = 0;
+                        bool parsed = false;
+                        if constexpr (std::is_same_v<TargetT, uint8_t>) {
+                            if (resolved.kind == FieldKind::CHAR8 && str_val.size() == 1 &&
+                                !std::isdigit(static_cast<unsigned char>(str_val[0]))) {
+                                raw = static_cast<unsigned char>(str_val[0]);
+                                parsed = true;
+                            }
+                        }
+                        if (!parsed) {
+                            if (has_leading_minus(str_val)) { ok = false; return; }
+                            try {
+                                raw = std::stoull(str_val, nullptr, 0);
+                                parsed = true;
+                            } catch (const std::invalid_argument&) {
+                                parsed = false;
+                            } catch (const std::out_of_range&) {
+                                parsed = false;
+                            }
+                        }
+                        if (!parsed || !fits_in<TargetT>(raw)) { ok = false; return; }
+                        target_val = static_cast<TargetT>(raw);
+                    }
+                } else if constexpr (std::is_floating_point_v<TargetT>) {
+                    target_val = static_cast<TargetT>(std::stod(str_val));
+                } else if constexpr (std::is_same_v<TargetT, std::string>) {
+                    if (resolved.string_max_length > 0 &&
+                        str_val.size() > static_cast<size_t>(resolved.string_max_length)) {
+                        std::cerr << "  [DSS ERROR] String length (" << str_val.size()
+                                  << ") exceeds max length (" << resolved.string_max_length
+                                  << ") for field '" << path_for_err << "'\n";
+                        ok = false;
+                        already_logged = true;
+                        return;
+                    }
+                    target_val = str_val;
+                } else {
+                    ok = false;
+                }
+            } catch (...) {
+                ok = false;
+            }
+        }, target_var);
+
+        if (!ok && !already_logged) {
+            std::cerr << "  [DSS ERROR] Failed to convert value '" << str_val << "' for field '" << path_for_err << "'\n";
+        }
+        return ok;
+    }
+
+    bool assign_string_to_existing_variant(FieldValue& target_var,
+                                           const MemberDescriptor& resolved,
+                                           const std::string& str_val,
+                                           const std::string& path_for_err) const
+    {
+        return assign_string_to_variant_static(registry, target_var, resolved, str_val, path_for_err);
+    }
+
+    template <typename T>
+    bool set(const std::string& path, T&& val) {
+        if (!schema || !registry) {
+            std::cerr << "  [DSS ERROR] Instance schema is not initialized.\n";
+            return false;
+        }
+
+        using DecayedT = std::decay_t<T>;
+
+        if constexpr (std::is_convertible_v<DecayedT, std::string_view>) {
+            return set_from_string(path, std::string(std::string_view(val)));
+        }
+
+        ParsedPathSegment seg;
+        if (!parse_path_segment(path, seg, true)) return false;
+
+        const std::string& head = seg.field_name;
+        const std::string& tail = seg.tail;
+
+        if (schema->category == TypeDescriptor::Category::UNION &&
+            head == "_d" && !seg.has_index() && tail.empty()) {
+            if constexpr (std::is_arithmetic_v<DecayedT>) {
+                if (!fits_in<int32_t>(val)) {
+                    std::cerr << "  [DSS ERROR] Union discriminator out of int32 range for '" << path << "'\n";
+                    return false;
+                }
+                union_discriminator_value = static_cast<int32_t>(val);
+                values["_d"] = union_discriminator_value;
+                return true;
+            }
+            return false;
+        }
+
+        if (seg.has_index()) {
+            const std::string& arr_name = seg.field_name;
+            auto it = values.find(arr_name);
+            if (it == values.end()) {
+                std::cerr << "  [DSS ERROR] Field '" << arr_name << "' not found in '" << schema->fq_name << "'\n";
+                return false;
+            }
+
+            MemberDescriptor resolved;
+            get_field_info(arr_name, resolved);
+
+            ResolvedIndexSlice slice;
+            if (!resolve_nd_slice(resolved, seg.indices, path, slice, true)) return false;
+
+            if (auto* byte_vec = std::get_if<std::vector<uint8_t>>(&it->second)) {
+                if (!tail.empty()) {
+                    std::cerr << "  [DSS ERROR] Primitive array '" << arr_name << "' cannot have sub-field '" << tail << "'\n";
+                    return false;
+                }
+
+                size_t prim_size = primitive_byte_size(resolved.kind);
+                if (prim_size == 0) prim_size = 1;
+                const size_t byte_off = slice.flat_elem_idx * prim_size;
+                const size_t slice_bytes = slice.slice_elem_count * prim_size;
+
+                if (slice.is_single_element) {
+                    if (!slice.is_sequence_dim && byte_off + prim_size > byte_vec->size()) {
+                        std::cerr << "  [DSS ERROR] Array index out of range in path: '" << path << "'\n";
+                        return false;
+                    }
+                    if constexpr (std::is_arithmetic_v<DecayedT> || std::is_enum_v<DecayedT>) {
+                        if (!value_fits_kind(resolved.kind, val)) {
+                            log_range_error(path, resolved.kind);
+                            return false;
+                        }
+                        if (slice.is_sequence_dim && byte_vec->size() < slice.required_seq_elems * prim_size) {
+                            byte_vec->resize(slice.required_seq_elems * prim_size, 0);
+                        }
+                        encode_primitive_element(resolved.kind, byte_vec->data() + byte_off, val);
+                        mark_field_active(arr_name);
+                        return true;
+                    } else {
+                        std::cerr << "  [DSS ERROR] Cannot assign non-numeric value to array/sequence element '" << path << "'\n";
+                        return false;
+                    }
+                }
+
+                // Partial-dimension slice (e.g., row m[1] of short[2][3], cube[1], childObjectiveIDs[i], mats[i])
+                if (!slice.is_sequence_dim && byte_off + slice_bytes > byte_vec->size()) {
+                    std::cerr << "  [DSS ERROR] Array slice out of range in path: '" << path << "'\n";
+                    return false;
+                }
+                const size_t prev_vec_size = byte_vec->size();
+                if (slice.is_sequence_dim && byte_vec->size() < slice.required_seq_elems * prim_size) {
+                    byte_vec->resize(slice.required_seq_elems * prim_size, 0);
+                }
+                uint8_t* slice_ptr = byte_vec->data() + byte_off;
+
+                if constexpr (std::is_arithmetic_v<DecayedT> || std::is_enum_v<DecayedT>) {
+                    if (!value_fits_kind(resolved.kind, val)) {
+                        byte_vec->resize(prev_vec_size);
+                        log_range_error(path, resolved.kind);
+                        return false;
+                    }
+                    for (size_t k = 0; k < slice.slice_elem_count; ++k) {
+                        encode_primitive_element(resolved.kind, slice_ptr + k * prim_size, val);
+                    }
+                    mark_field_active(arr_name);
+                    return true;
+                } else if constexpr (std::is_same_v<DecayedT, std::vector<uint8_t>>) {
+                    if (prim_size > 1) {
+                        byte_vec->resize(prev_vec_size);
+                        std::cerr << "  [DSS ERROR] Ambiguous std::vector<uint8_t> for multi-byte field '" << path
+                                  << "' (kind=" << to_string(resolved.kind)
+                                  << "): use set_raw_bytes() for raw bytes or a typed container (e.g. std::vector<int32_t>)\n";
+                        return false;
+                    }
+                    if (val.size() > slice_bytes) {
+                        byte_vec->resize(prev_vec_size);
+                        std::cerr << "  [DSS ERROR] Array input size (" << val.size()
+                                  << " bytes) exceeds slice size (" << slice_bytes
+                                  << " bytes) for field '" << path << "'\n";
+                        return false;
+                    }
+                    std::memset(slice_ptr, 0, slice_bytes);
+                    if (!val.empty()) std::memcpy(slice_ptr, val.data(), val.size());
+                    mark_field_active(arr_name);
+                    return true;
+                } else if constexpr (detail::is_arithmetic_container_v<DecayedT>) {
+                    if (val.size() > slice.slice_elem_count) {
+                        byte_vec->resize(prev_vec_size);
+                        std::cerr << "  [DSS ERROR] Array input count (" << val.size()
+                                  << ") exceeds slice element count (" << slice.slice_elem_count
+                                  << ") for field '" << path << "'\n";
+                        return false;
+                    }
+                    for (const auto& item : val) {
+                        if (!value_fits_kind(resolved.kind, item)) {
+                            byte_vec->resize(prev_vec_size);
+                            log_range_error(path, resolved.kind);
+                            return false;
+                        }
+                    }
+                    std::memset(slice_ptr, 0, slice_bytes);
+                    size_t k = 0;
+                    for (const auto& item : val) {
+                        encode_primitive_element(resolved.kind, slice_ptr + (k++) * prim_size, item);
+                    }
+                    mark_field_active(arr_name);
+                    return true;
+                } else if constexpr (std::is_array_v<std::remove_cv_t<std::remove_reference_t<T>>>) {
+                    using RawArrayT = std::remove_cv_t<std::remove_reference_t<T>>;
+                    using BaseElemT = std::remove_cv_t<std::remove_all_extents_t<RawArrayT>>;
+                    if constexpr (std::is_arithmetic_v<BaseElemT>) {
+                        constexpr size_t total_elems = sizeof(RawArrayT) / sizeof(BaseElemT);
+                        if (total_elems > slice.slice_elem_count) {
+                            byte_vec->resize(prev_vec_size);
+                            std::cerr << "  [DSS ERROR] Array input count (" << total_elems
+                                      << ") exceeds slice element count (" << slice.slice_elem_count
+                                      << ") for field '" << path << "'\n";
+                            return false;
+                        }
+                        const BaseElemT* flat_ptr = reinterpret_cast<const BaseElemT*>(std::addressof(val));
+                        for (size_t k = 0; k < total_elems; ++k) {
+                            if (!value_fits_kind(resolved.kind, flat_ptr[k])) {
+                                byte_vec->resize(prev_vec_size);
+                                log_range_error(path, resolved.kind);
+                                return false;
+                            }
+                        }
+                        std::memset(slice_ptr, 0, slice_bytes);
+                        for (size_t k = 0; k < total_elems; ++k) {
+                            encode_primitive_element(resolved.kind, slice_ptr + k * prim_size, flat_ptr[k]);
+                        }
+                        mark_field_active(arr_name);
+                        return true;
+                    }
+                } else if constexpr (std::is_pointer_v<DecayedT> &&
+                                     std::is_same_v<std::remove_cv_t<std::remove_pointer_t<DecayedT>>, uint8_t>) {
+                    if (!val || prim_size > 1) {
+                        byte_vec->resize(prev_vec_size);
+                        return false;
+                    }
+                    std::memcpy(slice_ptr, val, slice_bytes);
+                    mark_field_active(arr_name);
+                    return true;
+                }
+                byte_vec->resize(prev_vec_size);
+                std::cerr << "  [DSS ERROR] Unsupported value type for array/sequence slice '" << path << "'\n";
+                return false;
+            }
+
+            if (auto* seq_vec = std::get_if<std::vector<std::shared_ptr<CDynamicInstance>>>(&it->second)) {
+                if (!slice.is_single_element) {
+                    std::cerr << "  [DSS ERROR] Full index required to access struct array/sequence element: '" << path << "'\n";
+                    return false;
+                }
+                if (tail.empty()) {
+                    std::cerr << "  [DSS ERROR] Sub-field path required for struct array/sequence element: '" << path << "'\n";
+                    return false;
+                }
+                if (!slice.is_sequence_dim) {
+                    if (slice.flat_elem_idx >= seq_vec->size() || !(*seq_vec)[slice.flat_elem_idx]) {
+                        std::cerr << "  [DSS ERROR] Struct array index out of range in path: '" << path << "'\n";
+                        return false;
+                    }
+                } else {
+                    while (seq_vec->size() < slice.required_seq_elems) {
+                        auto elem = CDynamicInstance::create(*registry, resolved.non_basic_type_name);
+                        if (!elem) return false;
+                        seq_vec->push_back(std::move(elem));
+                    }
+                }
+                bool ok = (*seq_vec)[slice.flat_elem_idx]->impl_->set(tail, std::forward<T>(val));
+                if (ok) mark_field_active(arr_name);
+                return ok;
+            }
+
+            std::cerr << "  [DSS ERROR] Field '" << arr_name << "' is not indexable.\n";
+            return false;
+        }
+
+        if (!tail.empty()) {
+            auto it = values.find(head);
+            if (it == values.end()) {
+                std::cerr << "  [DSS ERROR] Field '" << head << "' not found in '" << schema->fq_name << "' (path: " << path << ")\n";
+                return false;
+            }
+            if (auto* nested = std::get_if<std::shared_ptr<CDynamicInstance>>(&it->second)) {
+                if (*nested) {
+                    bool ok = (*nested)->impl_->set(tail, std::forward<T>(val));
+                    if (ok) mark_field_active(head);
+                    return ok;
+                }
+            }
+            std::cerr << "  [DSS ERROR] Field '" << head << "' is not a struct/union (path: " << path << ")\n";
+            return false;
+        }
+
+        auto it = values.find(head);
+        if (it == values.end()) {
+            std::cerr << "  [DSS ERROR] Field '" << head << "' not found in '" << schema->fq_name << "'\n";
+            return false;
+        }
+
+        if constexpr (std::is_arithmetic_v<DecayedT> || std::is_enum_v<DecayedT>) {
+            bool arith_ok = true;
+            std::visit([&](auto& target_val) {
+                using TargetT = std::decay_t<decltype(target_val)>;
+                if constexpr (std::is_arithmetic_v<TargetT>) {
+                    bool fits = fits_in<TargetT>(val);
+                    if constexpr (std::is_same_v<TargetT, uint8_t>) {
+                        MemberDescriptor kind_probe;
+                        if (get_field_info(head, kind_probe) && kind_probe.kind == FieldKind::CHAR8) {
+                            fits = value_fits_kind(FieldKind::CHAR8, val);   // same rule as char arrays
+                        }
+                    }
+                    if (!fits) {
+                        std::cerr << "  [DSS ERROR] Value out of range for field '" << path << "'\n";
+                        arith_ok = false;
+                        return;
+                    }
+                    target_val = static_cast<TargetT>(val);
+                } else if constexpr (std::is_same_v<TargetT, std::vector<uint8_t>>) {
+                    MemberDescriptor resolved;
+                    get_field_info(head, resolved);
+                    if (!value_fits_kind(resolved.kind, val)) {
+                        log_range_error(path, resolved.kind);
+                        arith_ok = false;
+                        return;
+                    }
+                    size_t prim_size = primitive_byte_size(resolved.kind);
+                    if (prim_size == 0) prim_size = 1;
+                    size_t elem_count = target_val.size() / prim_size;
+                    for (size_t k = 0; k < elem_count; ++k) {
+                        encode_primitive_element(resolved.kind, target_val.data() + k * prim_size, val);
+                    }
+                } else if constexpr (std::is_same_v<TargetT, std::string>) {
+                    if constexpr (std::is_arithmetic_v<DecayedT>) {
+                        std::string s = std::to_string(val);
+                        MemberDescriptor resolved;
+                        get_field_info(head, resolved);
+                        if (resolved.string_max_length > 0 &&
+                            s.size() > static_cast<size_t>(resolved.string_max_length)) {
+                            std::cerr << "  [DSS ERROR] String length (" << s.size()
+                                      << ") exceeds max length (" << resolved.string_max_length
+                                      << ") for field '" << path << "'\n";
+                            arith_ok = false;
+                            return;
+                        }
+                        target_val = std::move(s);
+                    }
+                }
+            }, it->second);
+            if (arith_ok) mark_field_active(head);
+            return arith_ok;
+        } else if constexpr (std::is_same_v<DecayedT, std::vector<uint8_t>>) {
+            // std::vector<uint8_t> is accepted in set() only for 1-byte primitive arrays/sequences
+            // (octet/byte/char8/bool/NumericGUID). For multi-byte types, call set_raw_bytes() or pass a typed vector.
+            if (auto* target_vec = std::get_if<std::vector<uint8_t>>(&it->second)) {
+                MemberDescriptor resolved;
+                get_field_info(head, resolved);
+                if (primitive_byte_size(resolved.kind) > 1) {
+                    std::cerr << "  [DSS ERROR] Ambiguous std::vector<uint8_t> for multi-byte field '" << path
+                              << "' (kind=" << to_string(resolved.kind)
+                              << "): use set_raw_bytes() for raw bytes or a typed container (e.g. std::vector<int32_t>)\n";
+                    return false;
+                }
+                std::vector<uint8_t> copy_bytes(val.begin(), val.end());
+                if (!validate_and_apply_byte_buffer(*target_vec, resolved, std::move(copy_bytes), path)) {
+                    return false;
+                }
+                mark_field_active(head);
+                return true;
+            }
+            return false;
+        } else if constexpr (detail::is_arithmetic_container_v<DecayedT>) {
+            if (auto* target_vec = std::get_if<std::vector<uint8_t>>(&it->second)) {
+                MemberDescriptor resolved;
+                get_field_info(head, resolved);
+                size_t prim_size = primitive_byte_size(resolved.kind);
+                if (prim_size == 0) prim_size = 1;
+                for (const auto& elem : val) {
+                    if (!value_fits_kind(resolved.kind, elem)) {
+                        log_range_error(path, resolved.kind);
+                        return false;
+                    }
+                }
+                std::vector<uint8_t> new_bytes(val.size() * prim_size);
+                size_t idx_k = 0;
+                for (const auto& elem : val) {
+                    encode_primitive_element(resolved.kind, new_bytes.data() + (idx_k++) * prim_size, elem);
+                }
+                if (!validate_and_apply_byte_buffer(*target_vec, resolved, std::move(new_bytes), path)) {
+                    return false;
+                }
+                mark_field_active(head);
+                return true;
+            }
+            return false;
+        } else if constexpr (std::is_array_v<std::remove_cv_t<std::remove_reference_t<T>>>) {
+            using RawArrayT = std::remove_cv_t<std::remove_reference_t<T>>;
+            using BaseElemT = std::remove_cv_t<std::remove_all_extents_t<RawArrayT>>;
+            constexpr size_t N = sizeof(RawArrayT) / sizeof(BaseElemT);
+
+            if constexpr (std::is_arithmetic_v<BaseElemT>) {
+                if (auto* target_vec = std::get_if<std::vector<uint8_t>>(&it->second)) {
+                    MemberDescriptor resolved;
+                    get_field_info(head, resolved);
+                    size_t prim_size = primitive_byte_size(resolved.kind);
+                    if (prim_size == 0) prim_size = 1;
+                    const BaseElemT* flat_ptr = reinterpret_cast<const BaseElemT*>(std::addressof(val));
+                    for (size_t i = 0; i < N; ++i) {
+                        if (!value_fits_kind(resolved.kind, flat_ptr[i])) {
+                            log_range_error(path, resolved.kind);
+                            return false;
+                        }
+                    }
+                    std::vector<uint8_t> new_bytes(N * prim_size);
+                    for (size_t i = 0; i < N; ++i) {
+                        encode_primitive_element(resolved.kind, new_bytes.data() + i * prim_size, flat_ptr[i]);
+                    }
+                    if (!validate_and_apply_byte_buffer(*target_vec, resolved, std::move(new_bytes), path)) {
+                        return false;
+                    }
+                    mark_field_active(head);
+                    return true;
+                }
+            }
+            return false;
+        } else if constexpr (std::is_pointer_v<DecayedT> &&
+                             std::is_same_v<std::remove_cv_t<std::remove_pointer_t<DecayedT>>, uint8_t>) {
+            if (!val) return false;
+            if (auto* target_vec = std::get_if<std::vector<uint8_t>>(&it->second)) {
+                MemberDescriptor resolved;
+                get_field_info(head, resolved);
+                size_t fixed_len = (!resolved.is_sequence() && !target_vec->empty()) ? target_vec->size() : 0;
+                if (fixed_len == 0 && !resolved.is_sequence() && resolved.is_array()) {
+                    fixed_len = resolved.total_array_elements();
+                }
+                if (fixed_len > 0) {
+                    target_vec->resize(fixed_len);
+                    std::memcpy(target_vec->data(), val, fixed_len);
+                    mark_field_active(head);
+                    return true;
+                }
+            }
+            return false;
+        } else if constexpr (std::is_same_v<DecayedT, std::shared_ptr<CDynamicInstance>>) {
+            if (auto* target_struct = std::get_if<std::shared_ptr<CDynamicInstance>>(&it->second)) {
+                *target_struct = val;
+                mark_field_active(head);
+                return true;
+            }
+            return false;
+        } else if constexpr (std::is_same_v<DecayedT, std::vector<std::shared_ptr<CDynamicInstance>>>) {
+            if (auto* target_seq = std::get_if<std::vector<std::shared_ptr<CDynamicInstance>>>(&it->second)) {
+                MemberDescriptor resolved;
+                get_field_info(head, resolved);
+                if (resolved.sequence_max_length > 0 &&
+                    val.size() > static_cast<size_t>(resolved.sequence_max_length)) {
+                    std::cerr << "  [DSS ERROR] Sequence length (" << val.size()
+                              << ") exceeds max length (" << resolved.sequence_max_length
+                              << ") for field '" << path << "'\n";
+                    return false;
+                }
+                *target_seq = val;
+                mark_field_active(head);
+                return true;
+            }
+            return false;
+        } else {
+            std::ostringstream oss;
+            oss << val;
+            return set_from_string(path, oss.str());
+        }
+    }
+
+    template <typename ElemT, typename = std::enable_if_t<std::is_arithmetic_v<ElemT>>>
+    bool set(const std::string& path, std::initializer_list<ElemT> list) {
+        // Preserve full element type so multi-byte arrays/sequences (e.g. sequence<long>, double[3])
+        // encode each element at its native FieldKind width instead of truncating to uint8_t
+        if constexpr (std::is_same_v<ElemT, uint8_t>) {
+            std::vector<int> promoted(list.begin(), list.end());
+            return set(path, promoted);
+        } else {
+            std::vector<ElemT> vec(list.begin(), list.end());
+            return set(path, vec);
+        }
+    }
+
+    size_t get_element_count(const std::string& path) const {
+        if (!schema || !registry) return 0;
+
+        ParsedPathSegment seg;
+        if (!parse_path_segment(path, seg, false)) return 0;
+
+        auto it = values.find(seg.field_name);
+        if (it == values.end()) return 0;
+
+        MemberDescriptor resolved;
+        if (!get_field_info(seg.field_name, resolved)) return 0;
+
+        if (!seg.tail.empty()) {
+            if (seg.has_index()) {
+                ResolvedIndexSlice slice;
+                if (!resolve_nd_slice(resolved, seg.indices, path, slice, false) || !slice.is_single_element) {
+                    return 0;
+                }
+                if (auto* seq_vec = std::get_if<std::vector<std::shared_ptr<CDynamicInstance>>>(&it->second)) {
+                    if (slice.flat_elem_idx < seq_vec->size() && (*seq_vec)[slice.flat_elem_idx]) {
+                        return (*seq_vec)[slice.flat_elem_idx]->get_element_count(seg.tail);
+                    }
+                }
+                return 0;
+            }
+            if (auto* nested = std::get_if<std::shared_ptr<CDynamicInstance>>(&it->second)) {
+                return (*nested) ? (*nested)->get_element_count(seg.tail) : 0;
+            }
+            return 0;
+        }
+
+        if (seg.has_index()) {
+            ResolvedIndexSlice slice;
+            if (!resolve_nd_slice(resolved, seg.indices, path, slice, false)) return 0;
+            if (auto* byte_vec = std::get_if<std::vector<uint8_t>>(&it->second)) {
+                size_t prim_size = primitive_byte_size(resolved.kind);
+                if (prim_size == 0) prim_size = 1;
+                if ((slice.flat_elem_idx + slice.slice_elem_count) * prim_size > byte_vec->size()) return 0;
+                return slice.outer_dim_size;
+            }
+            if (auto* seq_vec = std::get_if<std::vector<std::shared_ptr<CDynamicInstance>>>(&it->second)) {
+                if (slice.flat_elem_idx + slice.slice_elem_count > seq_vec->size()) return 0;
+                return slice.outer_dim_size;
+            }
+            return 0;
+        }
+
+        if (resolved.is_sequence()) {
+            size_t sub_count = resolved.is_array() ? resolved.total_array_elements() : 1;
+            if (sub_count == 0) sub_count = 1;
+            if (auto* seq_vec = std::get_if<std::vector<std::shared_ptr<CDynamicInstance>>>(&it->second)) {
+                return seq_vec->size() / sub_count;
+            }
+            if (auto* byte_vec = std::get_if<std::vector<uint8_t>>(&it->second)) {
+                size_t prim_size = primitive_byte_size(resolved.kind);
+                if (prim_size == 0) prim_size = 1;
+                size_t elem_size = sub_count * prim_size;
+                return (elem_size > 0) ? (byte_vec->size() / elem_size) : byte_vec->size();
+            }
+            return 0;
+        }
+        if (resolved.is_array()) {
+            return static_cast<size_t>(resolved.array_dimensions.front());
+        }
+        return 1;
+    }
+
+    void clear_sequence(const std::string& path) {
+        resize_sequence(path, 0);
+    }
+
+    bool resize_sequence(const std::string& path, size_t count) {
+        if (!schema || !registry) return false;
+
+        ParsedPathSegment seg;
+        if (!parse_path_segment(path, seg, true)) return false;
+
+        if (!seg.tail.empty()) {
+            auto it = values.find(seg.field_name);
+            if (it == values.end()) return false;
+            if (seg.has_index()) {
+                MemberDescriptor resolved;
+                if (!get_field_info(seg.field_name, resolved)) return false;
+                ResolvedIndexSlice slice;
+                if (!resolve_nd_slice(resolved, seg.indices, path, slice, true) || !slice.is_single_element) {
+                    return false;
+                }
+                if (auto* seq_vec = std::get_if<std::vector<std::shared_ptr<CDynamicInstance>>>(&it->second)) {
+                    if (!slice.is_sequence_dim) {
+                        if (slice.flat_elem_idx >= seq_vec->size() || !(*seq_vec)[slice.flat_elem_idx]) return false;
+                    } else {
+                        if (count == 0 && slice.flat_elem_idx >= seq_vec->size()) return false;
+                        while (seq_vec->size() < slice.required_seq_elems) {
+                            auto elem = CDynamicInstance::create(*registry, resolved.non_basic_type_name);
+                            if (!elem) return false;
+                            seq_vec->push_back(std::move(elem));
+                        }
+                    }
+                    if (!(*seq_vec)[slice.flat_elem_idx]) return false;
+                    bool ok = (*seq_vec)[slice.flat_elem_idx]->resize_sequence(seg.tail, count);
+                    if (ok) mark_field_active(seg.field_name);
+                    return ok;
+                }
+                return false;
+            }
+            if (auto* nested = std::get_if<std::shared_ptr<CDynamicInstance>>(&it->second)) {
+                if (*nested) {
+                    bool ok = (*nested)->resize_sequence(seg.tail, count);
+                    if (ok) mark_field_active(seg.field_name);
+                    return ok;
+                }
+            }
+            return false;
+        }
+
+        if (seg.has_index()) {
+            std::cerr << "  [DSS ERROR] Cannot resize indexed element: '" << path << "'\n";
+            return false;
+        }
+
+        auto it = values.find(seg.field_name);
+        if (it == values.end()) return false;
+        MemberDescriptor resolved;
+        if (!get_field_info(seg.field_name, resolved) || !resolved.is_sequence()) return false;
+        if (resolved.sequence_max_length > 0 && count > static_cast<size_t>(resolved.sequence_max_length)) {
+            std::cerr << "  [DSS ERROR] resize_sequence count (" << count << ") exceeds max ("
+                      << resolved.sequence_max_length << ") for '" << path << "'\n";
+            return false;
+        }
+
+        size_t sub_count = resolved.is_array() ? resolved.total_array_elements() : 1;
+        if (sub_count == 0) sub_count = 1;
+
+        if (auto* seq_vec = std::get_if<std::vector<std::shared_ptr<CDynamicInstance>>>(&it->second)) {
+            size_t total_structs = count * sub_count;
+            if (total_structs < seq_vec->size()) {
+                seq_vec->resize(total_structs);
+            } else {
+                while (seq_vec->size() < total_structs) {
+                    auto elem = CDynamicInstance::create(*registry, resolved.non_basic_type_name);
+                    if (!elem) return false;
+                    seq_vec->push_back(std::move(elem));
+                }
+            }
+            mark_field_active(seg.field_name);
+            return true;
+        }
+
+        if (auto* byte_vec = std::get_if<std::vector<uint8_t>>(&it->second)) {
+            size_t prim_size = primitive_byte_size(resolved.kind);
+            if (prim_size == 0) prim_size = 1;
+            byte_vec->resize(count * sub_count * prim_size, 0);
+            mark_field_active(seg.field_name);
+            return true;
+        }
+        return false;
+    }
+
+    bool copy_from_proxy(const std::string& dst_path, const CDynamicInstance& src_inst, const std::string& src_path) {
+        const FieldValue* fv = nullptr;
+        int byte_idx = -1;
+        int slice_len = -1;
+        if (!src_inst.try_get_raw_value(src_path, fv, &byte_idx, &slice_len) || !fv) return false;
+        if (byte_idx >= 0 && slice_len > 0) {
+            if (auto* b = std::get_if<std::vector<uint8_t>>(fv)) {
+                MemberDescriptor src_res;
+                size_t prim_size = src_inst.get_field_info(src_path, src_res)
+                                       ? primitive_byte_size(src_res.kind)
+                                       : 1;
+                if (prim_size == 0) prim_size = 1;
+                if (!src_res.is_array() &&
+                    static_cast<size_t>(slice_len) == prim_size &&
+                    static_cast<size_t>(byte_idx) + prim_size <= b->size()) {
+                    const uint8_t* ptr = b->data() + byte_idx;
+                    switch (src_res.kind) {
+                        case FieldKind::BOOLEAN: return set(dst_path, decode_primitive_element<bool>(src_res.kind, ptr));
+                        case FieldKind::BYTE:
+                        case FieldKind::CHAR8:   return set(dst_path, decode_primitive_element<uint8_t>(src_res.kind, ptr));
+                        case FieldKind::INT16:   return set(dst_path, decode_primitive_element<int16_t>(src_res.kind, ptr));
+                        case FieldKind::UINT16:  return set(dst_path, decode_primitive_element<uint16_t>(src_res.kind, ptr));
+                        case FieldKind::INT32:
+                        case FieldKind::ENUM:    return set(dst_path, decode_primitive_element<int32_t>(src_res.kind, ptr));
+                        case FieldKind::UINT32:  return set(dst_path, decode_primitive_element<uint32_t>(src_res.kind, ptr));
+                        case FieldKind::INT64:   return set(dst_path, decode_primitive_element<int64_t>(src_res.kind, ptr));
+                        case FieldKind::UINT64:  return set(dst_path, decode_primitive_element<uint64_t>(src_res.kind, ptr));
+                        case FieldKind::FLOAT32: return set(dst_path, decode_primitive_element<float>(src_res.kind, ptr));
+                        case FieldKind::FLOAT64: return set(dst_path, decode_primitive_element<double>(src_res.kind, ptr));
+                        default:                 return set(dst_path, (*b)[static_cast<size_t>(byte_idx)]);
+                    }
+                }
+            }
+        }
+        if (std::holds_alternative<std::vector<uint8_t>>(*fv)) {
+            return set_raw_bytes(dst_path, src_inst.get_as_bytes(src_path));
+        }
+        return set_from_string(dst_path, src_inst.get_as_string(src_path));
+    }
+
+    bool try_get_raw_value(const std::string& path,
+                           const FieldValue*& out_fv,
+                           int* out_byte_index = nullptr,
+                           int* out_slice_len = nullptr) const
+    {
+        if (out_byte_index) *out_byte_index = -1;
+        if (out_slice_len) *out_slice_len = -1;
+        if (!schema || !registry) return false;
+
+        ParsedPathSegment seg;
+        if (!parse_path_segment(path, seg, true)) return false;
+
+        if (seg.has_index()) {
+            const std::string& arr_name = seg.field_name;
+            auto it = values.find(arr_name);
+            if (it == values.end()) {
+                std::cerr << "  [DSS ERROR] Field '" << arr_name << "' not found in '" << schema->fq_name << "'\n";
+                return false;
+            }
+
+            MemberDescriptor resolved;
+            get_field_info(arr_name, resolved);
+
+            ResolvedIndexSlice slice;
+            if (!resolve_nd_slice(resolved, seg.indices, path, slice, true)) return false;
+
+            if (auto* byte_vec = std::get_if<std::vector<uint8_t>>(&it->second)) {
+                if (!seg.tail.empty()) {
+                    std::cerr << "  [DSS ERROR] Array/sequence '" << arr_name << "' cannot have sub-field '" << seg.tail << "'\n";
+                    return false;
+                }
+                size_t prim_size = primitive_byte_size(resolved.kind);
+                if (prim_size == 0) prim_size = 1;
+                const size_t byte_off = slice.flat_elem_idx * prim_size;
+                const size_t slice_bytes = slice.slice_elem_count * prim_size;
+                if (byte_off + slice_bytes > byte_vec->size()) {
+                    std::cerr << "  [DSS ERROR] Array/sequence index out of range: '" << path << "'\n";
+                    return false;
+                }
+                out_fv = &it->second;
+                if (out_byte_index) *out_byte_index = static_cast<int>(byte_off);
+                if (out_slice_len) *out_slice_len = static_cast<int>(slice_bytes);
+                return true;
+            }
+
+            if (auto* seq_vec = std::get_if<std::vector<std::shared_ptr<CDynamicInstance>>>(&it->second)) {
+                if (!slice.is_single_element) {
+                    std::cerr << "  [DSS ERROR] Full index required to access struct array/sequence element: '" << path << "'\n";
+                    return false;
+                }
+                if (slice.flat_elem_idx >= seq_vec->size() || !(*seq_vec)[slice.flat_elem_idx]) {
+                    std::cerr << "  [DSS ERROR] Struct array/sequence index out of range: '" << path
+                              << "' (size=" << seq_vec->size() << ")\n";
+                    return false;
+                }
+                if (seg.tail.empty()) {
+                    return false;
+                }
+                return (*seq_vec)[slice.flat_elem_idx]->try_get_raw_value(seg.tail, out_fv, out_byte_index, out_slice_len);
+            }
+            return false;
+        }
+
+        if (!seg.tail.empty()) {
+            auto it = values.find(seg.field_name);
+            if (it == values.end()) {
+                std::cerr << "  [DSS ERROR] Field '" << seg.field_name << "' not found in '" << schema->fq_name << "'\n";
+                return false;
+            }
+            if (auto* nested = std::get_if<std::shared_ptr<CDynamicInstance>>(&it->second)) {
+                if (*nested) return (*nested)->try_get_raw_value(seg.tail, out_fv, out_byte_index, out_slice_len);
+            }
+            std::cerr << "  [DSS ERROR] Field '" << seg.field_name << "' is not a struct/union.\n";
+            return false;
+        }
+
+        auto it = values.find(seg.field_name);
+        if (it == values.end()) {
+            std::cerr << "  [DSS ERROR] Field '" << seg.field_name << "' not found in '" << schema->fq_name << "'\n";
+            return false;
+        }
+        out_fv = &it->second;
+        return true;
+    }
+
+    template <typename T>
+    T get_as(const std::string& path) const {
+        if (schema && schema->category == TypeDescriptor::Category::UNION && path == "_d") {
+            return static_cast<T>(union_discriminator_value);
+        }
+        const FieldValue* fv = nullptr;
+        int byte_idx = -1;
+        if (!try_get_raw_value(path, fv, &byte_idx) || !fv) return T{};
+
+        T result{};
+        std::visit([&](const auto& arg) {
+            using ArgT = std::decay_t<decltype(arg)>;
+            if constexpr (std::is_arithmetic_v<ArgT>) {
+                result = static_cast<T>(arg);
+            } else if constexpr (std::is_same_v<ArgT, std::string>) {
+                try {
+                    if constexpr (std::is_floating_point_v<T>) result = static_cast<T>(std::stod(arg));
+                    else result = static_cast<T>(std::stoll(arg, nullptr, 0));
+                } catch (...) {}
+            } else if constexpr (std::is_same_v<ArgT, std::vector<uint8_t>>) {
+                MemberDescriptor resolved;
+                bool has_info = get_field_info(path, resolved);
+                size_t prim_size = has_info ? primitive_byte_size(resolved.kind) : 1;
+                if (prim_size == 0) prim_size = 1;
+                size_t off = (byte_idx >= 0) ? static_cast<size_t>(byte_idx) : 0;
+                if (off + prim_size <= arg.size()) {
+                    result = has_info
+                                 ? decode_primitive_element<T>(resolved.kind, arg.data() + off)
+                                 : static_cast<T>(arg[off]);
+                } else {
+                    result = T(0);
+                }
+            }
+        }, *fv);
+        return result;
+    }
+
+    std::string get_as_string(const std::string& path) const {
+        if (schema && schema->category == TypeDescriptor::Category::UNION && path == "_d") {
+            return std::to_string(union_discriminator_value);
+        }
+        const FieldValue* fv = nullptr;
+        int byte_idx = -1;
+        int slice_len = -1;
+        if (!try_get_raw_value(path, fv, &byte_idx, &slice_len) || !fv) return "";
+        if (byte_idx >= 0) {
+            if (auto* b = std::get_if<std::vector<uint8_t>>(fv)) {
+                MemberDescriptor resolved;
+                bool has_info = get_field_info(path, resolved);
+                size_t prim_size = has_info ? primitive_byte_size(resolved.kind) : 1;
+                if (prim_size == 0) prim_size = 1;
+
+                if (!resolved.is_array() &&
+                    slice_len > 0 && static_cast<size_t>(slice_len) == prim_size &&
+                    static_cast<size_t>(byte_idx) + prim_size <= b->size()) {
+                    if (prim_size == 1 &&
+                        (resolved.kind == FieldKind::BYTE || resolved.kind == FieldKind::CHAR8 || !has_info)) {
+                        std::ostringstream ss;
+                        ss << "0x" << std::hex << std::uppercase << std::setw(2)
+                           << std::setfill('0') << static_cast<int>((*b)[static_cast<size_t>(byte_idx)]);
+                        return ss.str();
+                    }
+                    FieldValue elem_fv = decode_primitive_element_to_variant(resolved.kind, b->data() + byte_idx);
+                    return format_scalar_value(elem_fv, resolved);
+                }
+                if (slice_len > 0 && static_cast<size_t>(byte_idx + slice_len) <= b->size()) {
+                    if (has_info && resolved.kind == FieldKind::CHAR8) {
+                        const uint8_t* ptr = b->data() + byte_idx;
+                        const uint8_t* nul = static_cast<const uint8_t*>(
+                            std::memchr(ptr, 0, static_cast<size_t>(slice_len)));
+                        const size_t str_len = nul ? static_cast<size_t>(nul - ptr) : static_cast<size_t>(slice_len);
+                        return std::string(reinterpret_cast<const char*>(ptr), str_len);
+                    }
+                    std::vector<uint8_t> slice(b->begin() + byte_idx, b->begin() + byte_idx + slice_len);
+                    FieldValue slice_fv = std::move(slice);
+                    return format_scalar_value(slice_fv, resolved);
+                }
+            }
+        }
+        MemberDescriptor resolved;
+        get_field_info(path, resolved);
+        if (auto* s = std::get_if<std::string>(fv)) return *s;
+        if (resolved.kind == FieldKind::CHAR8) {
+            if (auto* b = std::get_if<std::vector<uint8_t>>(fv)) {
+                const uint8_t* nul = b->empty() ? nullptr
+                                                : static_cast<const uint8_t*>(std::memchr(b->data(), 0, b->size()));
+                const size_t str_len = nul ? static_cast<size_t>(nul - b->data()) : b->size();
+                return std::string(reinterpret_cast<const char*>(b->data()), str_len);
+            }
+        }
+        return format_scalar_value(*fv, resolved);
+    }
+
+    std::vector<uint8_t> get_as_bytes(const std::string& path) const {
+        const FieldValue* fv = nullptr;
+        int byte_idx = -1;
+        int slice_len = -1;
+        if (!try_get_raw_value(path, fv, &byte_idx, &slice_len) || !fv) return {};
+        if (auto* b = std::get_if<std::vector<uint8_t>>(fv)) {
+            if (byte_idx >= 0 && slice_len > 0 &&
+                static_cast<size_t>(byte_idx + slice_len) <= b->size()) {
+                return std::vector<uint8_t>(b->begin() + byte_idx, b->begin() + byte_idx + slice_len);
+            }
+            return *b;
+        }
+        return {};
+    }
+
+    template <typename T>
+    T get(const std::string& path) const {
+        if constexpr (std::is_same_v<T, std::string>) return get_as_string(path);
+        else if constexpr (std::is_same_v<T, std::vector<uint8_t>>) return get_as_bytes(path);
+        else if constexpr (std::is_arithmetic_v<T>) return get_as<T>(path);
+        else {
+            const FieldValue* fv = nullptr;
+            if (try_get_raw_value(path, fv) && fv) {
+                if (auto* p = std::get_if<T>(fv)) return *p;
+            }
+            return T{};
+        }
+    }
+
+    std::vector<std::string> get_field_names(bool recursive = true, const std::string& prefix = "") const {
+        std::vector<std::string> names;
+        if (!schema || !registry) return names;
+
+        for (const auto& raw_mem : schema->members) {
+            std::string full_name = prefix.empty() ? raw_mem.name : (prefix + "." + raw_mem.name);
+            MemberDescriptor resolved = registry->resolve_typedef(raw_mem);
+
+            if (recursive && (resolved.kind == FieldKind::STRUCT || resolved.kind == FieldKind::UNION) && !resolved.is_sequence()) {
+                auto it = values.find(raw_mem.name);
+                if (it != values.end()) {
+                    if (auto* nested_ptr = std::get_if<std::shared_ptr<CDynamicInstance>>(&it->second)) {
+                        if (*nested_ptr) {
+                            auto sub_names = (*nested_ptr)->get_field_names(true, full_name);
+                            names.insert(names.end(), sub_names.begin(), sub_names.end());
+                            continue;
+                        }
+                    }
+                }
+            }
+            names.push_back(full_name);
+        }
+        return names;
+    }
+
+    void print_field_names(std::ostream& os = std::cout, bool recursive = true) const {
+        if (!schema || !registry) return;
+        os << "  +=====================================================================\n";
+        os << "  | [Schema Field List] Type: " << schema->fq_name << "\n";
+        os << "  +---------------------------------------------------------------------\n";
+        print_field_names_impl(os, recursive, "", false, false);
+        os << "  +=====================================================================\n";
+    }
+
+    void print_all_values(std::ostream& os = std::cout) const {
+        if (!schema || !registry) return;
+        os << "  +=====================================================================\n";
+        os << "  | [Instance Dump] Type: " << schema->fq_name << " | Total CDR Size: " << calculate_cdr_size() << " bytes\n";
+        os << "  +---------------------------------------------------------------------\n";
+        print_all_values_impl(os, "", false, false);
+        os << "  +=====================================================================\n";
+    }
+
+    std::vector<uint8_t> extract_composite_key_bytes() const {
+        std::vector<uint8_t> out;
+        if (!schema || !registry) return out;
+        out.reserve(64);
+        for (size_t idx : schema->key_member_indices) {
+            const MemberDescriptor& resolved = get_resolved_member(idx);
+            const FieldValue* fv = (idx < member_slots_.size() && member_slots_[idx])
+                                       ? member_slots_[idx]
+                                       : [&]() -> const FieldValue* {
+                                             auto it = values.find(schema->members[idx].name);
+                                             return (it != values.end()) ? &it->second : nullptr;
+                                         }();
+            if (fv) {
+                serialize_cdr_field(*fv, resolved, out, 0);
+            }
+        }
+        return out;
+    }
+
+    std::vector<uint8_t> extract_cond_slot_bytes(size_t cond_slot) const {
+        std::vector<uint8_t> out;
+        if (!schema || !registry || cond_slot >= schema->cond_member_indices.size()) return out;
+        out.reserve(32);
+        size_t member_idx = schema->cond_member_indices[cond_slot];
+        const MemberDescriptor& resolved = get_resolved_member(member_idx);
+        const FieldValue* fv = (member_idx < member_slots_.size() && member_slots_[member_idx])
+                                   ? member_slots_[member_idx]
+                                   : [&]() -> const FieldValue* {
+                                         auto it = values.find(schema->members[member_idx].name);
+                                         return (it != values.end()) ? &it->second : nullptr;
+                                     }();
+        if (fv) {
+            serialize_cdr_field(*fv, resolved, out, 0);
+        }
+        return out;
+    }
+
+    std::vector<uint8_t> to_cdr_buffer() const {
+        std::vector<uint8_t> out;
+        if (!schema || !registry) return out;
+        out.reserve(calculate_cdr_size());
+        CdrStream::write_header(out);
+        serialize_struct_body(out, CdrStream::ENCAPSULATION_HEADER_SIZE);
+        return out;
+    }
+
+    std::vector<uint8_t> to_cdr_buffer(size_t& out_byte_size) const {
+        std::vector<uint8_t> out = to_cdr_buffer();
+        out_byte_size = out.size();
+        return out;
+    }
+
+    size_t to_cdr_buffer(std::vector<uint8_t>& out_buf) const {
+        out_buf.clear();
+        if (!schema || !registry) return 0;
+        out_buf.reserve(calculate_cdr_size());
+        CdrStream::write_header(out_buf);
+        serialize_struct_body(out_buf, CdrStream::ENCAPSULATION_HEADER_SIZE);
+        return out_buf.size();
+    }
+
+    size_t calculate_cdr_size() const {
+        if (!schema || !registry) return 0;
+        size_t total_offset = CdrStream::ENCAPSULATION_HEADER_SIZE;
+        calculate_struct_cdr_size(total_offset, CdrStream::ENCAPSULATION_HEADER_SIZE);
+        return total_offset;
+    }
+
+    bool from_cdr_buffer(const uint8_t* data, size_t size) {
+        size_t offset = 0;
+        if (!CdrStream::verify_and_skip_header(data, size, offset)) return false;
+        return deserialize_struct_body(data, size, offset, CdrStream::ENCAPSULATION_HEADER_SIZE);
+    }
+
+    bool from_cdr_buffer(const std::vector<uint8_t>& buf) {
+        return from_cdr_buffer(buf.data(), buf.size());
+    }
+
+    // [Option 1] Zero-CDynamicInstance::create() search key builder for @cond fields
+    static FieldValue create_single_member_default_value_static(const MemberDescriptor& resolved) {
+        if (resolved.is_sequence()) {
+            return std::vector<uint8_t>{};
+        }
+        if (resolved.is_array()) {
+            size_t total_bytes = resolved.total_array_elements() * primitive_byte_size(resolved.kind);
+            return std::vector<uint8_t>(total_bytes, 0);
+        }
+        switch (resolved.kind) {
+            case FieldKind::BOOLEAN: return false;
+            case FieldKind::BYTE:
+            case FieldKind::CHAR8:   return uint8_t(0);
+            case FieldKind::INT16:   return int16_t(0);
+            case FieldKind::UINT16:  return uint16_t(0);
+            case FieldKind::INT32:
+            case FieldKind::ENUM:    return int32_t(0);
+            case FieldKind::UINT32:  return uint32_t(0);
+            case FieldKind::INT64:   return int64_t(0);
+            case FieldKind::UINT64:  return uint64_t(0);
+            case FieldKind::FLOAT32: return 0.0f;
+            case FieldKind::FLOAT64: return 0.0;
+            case FieldKind::STRING:  return std::string{};
+            default:                 return int32_t(0);
+        }
+    }
+
+    template <typename ValType>
+    static std::vector<uint8_t> make_cond_search_key_static(
+        const CTypeRegistry& reg,
+        const TypeDescriptor& td,
+        int cond_slot,
+        const ValType& val)
+    {
+        if (cond_slot < 0 || static_cast<size_t>(cond_slot) >= td.cond_member_indices.size()) {
+            return {};
+        }
+        size_t member_idx = td.cond_member_indices[static_cast<size_t>(cond_slot)];
+        const MemberDescriptor& raw_mem = td.members[member_idx];
+        const MemberDescriptor& resolved = (member_idx < td.resolved_members.size())
+                                               ? td.resolved_members[member_idx]
+                                               : reg.resolve_typedef(raw_mem);
+
+        FieldValue fv = create_single_member_default_value_static(resolved);
+        using DecayedT = std::decay_t<ValType>;
+        bool ok = false;
+
+        if constexpr (std::is_convertible_v<DecayedT, std::string_view>) {
+            ok = assign_string_to_variant_static(&reg, fv, resolved, std::string(std::string_view(val)), raw_mem.name);
+        } else if constexpr (std::is_arithmetic_v<DecayedT> || std::is_enum_v<DecayedT>) {
+            ok = true;
+            std::visit([&](auto& target_val) {
+                using TargetT = std::decay_t<decltype(target_val)>;
+                if constexpr (std::is_arithmetic_v<TargetT>) {
+                    bool fits = fits_in<TargetT>(val);
+                    if constexpr (std::is_same_v<TargetT, uint8_t>) {
+                        if (resolved.kind == FieldKind::CHAR8) fits = value_fits_kind(FieldKind::CHAR8, val);
+                    }
+                    if (!fits) { ok = false; return; }
+                    target_val = static_cast<TargetT>(val);
+                } else if constexpr (std::is_same_v<TargetT, std::vector<uint8_t>>) {
+                    if (!value_fits_kind(resolved.kind, val)) { ok = false; return; }
+                    size_t prim_size = primitive_byte_size(resolved.kind);
+                    if (prim_size == 0) prim_size = 1;
+                    size_t elem_count = target_val.size() / prim_size;
+                    for (size_t k = 0; k < elem_count; ++k) {
+                        encode_primitive_element(resolved.kind, target_val.data() + k * prim_size, val);
+                    }
+                } else if constexpr (std::is_same_v<TargetT, std::string>) {
+                    if constexpr (std::is_arithmetic_v<DecayedT>) {
+                        std::string s = std::to_string(val);
+                        if (resolved.string_max_length > 0 &&
+                            s.size() > static_cast<size_t>(resolved.string_max_length)) {
+                            ok = false;
+                            return;
+                        }
+                        target_val = std::move(s);
+                    }
+                }
+            }, fv);
+        } else if constexpr (std::is_same_v<DecayedT, std::vector<uint8_t>>) {
+            if (auto* target_vec = std::get_if<std::vector<uint8_t>>(&fv)) {
+                if (primitive_byte_size(resolved.kind) > 1) {
+                    std::cerr << "  [DSS ERROR] Ambiguous std::vector<uint8_t> for multi-byte @cond field '" << raw_mem.name
+                              << "' (kind=" << to_string(resolved.kind)
+                              << "): pass a typed container (e.g. std::vector<int32_t>)\n";
+                    ok = false;
+                } else {
+                    std::vector<uint8_t> copy_bytes(val.begin(), val.end());
+                    ok = validate_and_apply_byte_buffer(*target_vec, resolved, std::move(copy_bytes), raw_mem.name);
+                }
+            }
+        } else if constexpr (detail::is_arithmetic_container_v<DecayedT>) {
+            if (auto* target_vec = std::get_if<std::vector<uint8_t>>(&fv)) {
+                size_t prim_size = primitive_byte_size(resolved.kind);
+                if (prim_size == 0) prim_size = 1;
+                bool all_fit = true;
+                for (const auto& elem : val) {
+                    if (!value_fits_kind(resolved.kind, elem)) { all_fit = false; break; }
+                }
+                if (!all_fit) return {};
+                std::vector<uint8_t> new_bytes(val.size() * prim_size);
+                size_t idx_k = 0;
+                for (const auto& elem : val) {
+                    encode_primitive_element(resolved.kind, new_bytes.data() + (idx_k++) * prim_size, elem);
+                }
+                ok = validate_and_apply_byte_buffer(*target_vec, resolved, std::move(new_bytes), raw_mem.name);
+            }
+        } else if constexpr (std::is_array_v<std::remove_cv_t<std::remove_reference_t<ValType>>>) {
+            using RawArrayT = std::remove_cv_t<std::remove_reference_t<ValType>>;
+            using BaseElemT = std::remove_cv_t<std::remove_all_extents_t<RawArrayT>>;
+            constexpr size_t N = sizeof(RawArrayT) / sizeof(BaseElemT);
+            if constexpr (std::is_arithmetic_v<BaseElemT>) {
+                if (auto* target_vec = std::get_if<std::vector<uint8_t>>(&fv)) {
+                    size_t prim_size = primitive_byte_size(resolved.kind);
+                    if (prim_size == 0) prim_size = 1;
+                    const BaseElemT* flat_ptr = reinterpret_cast<const BaseElemT*>(std::addressof(val));
+                    for (size_t i = 0; i < N; ++i) {
+                        if (!value_fits_kind(resolved.kind, flat_ptr[i])) return {};
+                    }
+                    std::vector<uint8_t> new_bytes(N * prim_size);
+                    for (size_t i = 0; i < N; ++i) {
+                        encode_primitive_element(resolved.kind, new_bytes.data() + i * prim_size, flat_ptr[i]);
+                    }
+                    ok = validate_and_apply_byte_buffer(*target_vec, resolved, std::move(new_bytes), raw_mem.name);
+                }
+            }
+        } else {
+            std::ostringstream oss;
+            oss << val;
+            ok = assign_string_to_variant_static(&reg, fv, resolved, oss.str(), raw_mem.name);
+        }
+
+        if (!ok) return {};
+        std::vector<uint8_t> out;
+        out.reserve(32);
+        serialize_cdr_field(fv, resolved, out, 0);
+        return out;
+    }
+
+    template <typename ValType>
+    std::vector<uint8_t> make_field_search_key(const std::string& field_path, const ValType& val) {
+        if (schema && registry) {
+            int slot = schema->get_cond_slot(field_path);
+            if (slot >= 0) {
+                return make_cond_search_key_static(*registry, *schema, slot, val);
+            }
+        }
+        if (!set(field_path, val)) return {};
+        MemberDescriptor resolved;
+        get_field_info(field_path, resolved);
+        const FieldValue* fv = nullptr;
+        if (!try_get_raw_value(field_path, fv) || !fv) return {};
+        std::vector<uint8_t> out;
+        serialize_cdr_field(*fv, resolved, out, 0);
+        return out;
+    }
+
+public:
+    void print_field_names_impl(std::ostream& os, bool recursive, const std::string& prefix, bool parent_key, bool parent_cond) const {
+        for (const auto& raw_mem : schema->members) {
+            std::string full_name = prefix.empty() ? raw_mem.name : (prefix + "." + raw_mem.name);
+            MemberDescriptor resolved = registry->resolve_typedef(raw_mem);
+
+            bool is_k = parent_key || raw_mem.is_key;
+            bool is_c = parent_cond || raw_mem.is_cond;
+
+            std::string tag_str = "       ";
+            if (is_k && is_c) tag_str = "[@k/@c]";
+            else if (is_k)    tag_str = "[@key] ";
+            else if (is_c)    tag_str = "[@cond]";
+            else if (raw_mem.is_optional) tag_str = "[@opt] ";
+
+            std::string type_desc = to_string(resolved.kind);
+            if (resolved.is_sequence()) {
+                std::string inner = resolved.non_basic_type_name.empty() ? type_desc : resolved.non_basic_type_name;
+                if (resolved.is_array()) {
+                    for (uint32_t d : resolved.array_dimensions) { inner.push_back('['); inner += std::to_string(d); inner.push_back(']'); }
+                }
+                type_desc = "sequence<" + inner + ">";
+            } else if (resolved.is_array()) {
+                for (uint32_t d : resolved.array_dimensions) {
+                    type_desc.push_back('['); type_desc += std::to_string(d); type_desc.push_back(']');
+                }
+            } else if (resolved.kind == FieldKind::STRUCT || resolved.kind == FieldKind::UNION || resolved.kind == FieldKind::ENUM) {
+                type_desc += " (" + resolved.non_basic_type_name + ")";
+            }
+
+            os << "  | " << tag_str << " " << std::left << std::setw(28) << full_name << " : " << type_desc << "\n";
+
+            if (recursive && (resolved.kind == FieldKind::STRUCT || resolved.kind == FieldKind::UNION) && !resolved.is_sequence()) {
+                auto it = values.find(raw_mem.name);
+                if (it != values.end()) {
+                    if (auto* nested_ptr = std::get_if<std::shared_ptr<CDynamicInstance>>(&it->second)) {
+                        if (*nested_ptr) (*nested_ptr)->impl_->print_field_names_impl(os, true, full_name, is_k, is_c);
+                    }
+                }
+            }
+        }
+    }
+
+    void print_all_values_impl(std::ostream& os, const std::string& prefix, bool parent_key, bool parent_cond) const {
+        // For UNION types, print only the active discriminator (_d) and the selected case branch
+        if (schema->category == TypeDescriptor::Category::UNION) {
+            std::string d_name = prefix.empty() ? "_d" : (prefix + "._d");
+            MemberDescriptor disc_res = registry->resolve_typedef(schema->union_discriminator);
+            FieldValue disc_fv = union_discriminator_value;
+            os << "  | [union] " << std::left << std::setw(28) << d_name
+               << " = " << format_scalar_value(disc_fv, disc_res) << "\n";
+
+            const MemberDescriptor* active_mem = schema->find_union_member_by_disc(union_discriminator_value);
+            if (active_mem) {
+                std::string full_name = prefix.empty() ? active_mem->name : (prefix + "." + active_mem->name);
+                MemberDescriptor resolved = registry->resolve_typedef(*active_mem);
+                auto it = values.find(active_mem->name);
+                if (it != values.end()) {
+                    if (auto* nested_ptr = std::get_if<std::shared_ptr<CDynamicInstance>>(&it->second)) {
+                        if (*nested_ptr) (*nested_ptr)->impl_->print_all_values_impl(os, full_name, parent_key, parent_cond);
+                    } else {
+                        os << "  | [case]  " << std::left << std::setw(28) << full_name
+                           << " = " << format_scalar_value(it->second, resolved) << "\n";
+                    }
+                }
+            }
+            return;
+        }
+
+        for (const auto& raw_mem : schema->members) {
+            std::string full_name = prefix.empty() ? raw_mem.name : (prefix + "." + raw_mem.name);
+            MemberDescriptor resolved = registry->resolve_typedef(raw_mem);
+
+            bool is_k = parent_key || raw_mem.is_key;
+            bool is_c = parent_cond || raw_mem.is_cond;
+
+            std::string tag_str = "       ";
+            if (is_k && is_c) tag_str = "[@k/@c]";
+            else if (is_k)    tag_str = "[@key] ";
+            else if (is_c)    tag_str = "[@cond]";
+            else if (raw_mem.is_optional) tag_str = "[@opt] ";
+
+            // Print <null (unset)> if an @optional field is not currently set
+            if (raw_mem.is_optional && present_optional_fields.count(raw_mem.name) == 0) {
+                os << "  | " << tag_str << " " << std::left << std::setw(28) << full_name << " = <null (unset)>\n";
+                continue;
+            }
+
+            auto it = values.find(raw_mem.name);
+            if (it == values.end()) continue;
+            const auto& val_var = it->second;
+
+            if (auto* nested_ptr = std::get_if<std::shared_ptr<CDynamicInstance>>(&val_var)) {
+                if (*nested_ptr) (*nested_ptr)->impl_->print_all_values_impl(os, full_name, is_k, is_c);
+                continue;
+            }
+
+            if (auto* seq_ptr = std::get_if<std::vector<std::shared_ptr<CDynamicInstance>>>(&val_var)) {
+                os << "  | " << tag_str << " " << std::left << std::setw(28) << full_name
+                   << " = <" << (resolved.is_sequence() ? "Sequence" : "Array")
+                   << " count=" << seq_ptr->size() << ">\n";
+                for (size_t i = 0; i < seq_ptr->size(); ++i) {
+                    if ((*seq_ptr)[i]) {
+                        std::string indexed_prefix = full_name + "[" + std::to_string(i) + "]";
+                        (*seq_ptr)[i]->impl_->print_all_values_impl(os, indexed_prefix, is_k, is_c);
+                    }
+                }
+                continue;
+            }
+
+            if (resolved.is_sequence() && resolved.is_array()) {
+                if (auto* byte_vec = std::get_if<std::vector<uint8_t>>(&val_var)) {
+                    size_t elem_size = resolved.total_array_elements() * primitive_byte_size(resolved.kind);
+                    if (elem_size == 0) elem_size = 1;
+                    size_t count = byte_vec->size() / elem_size;
+                    os << "  | " << tag_str << " " << std::left << std::setw(28) << full_name
+                       << " = <Sequence count=" << count << ">\n";
+                    for (size_t i = 0; i < count; ++i) {
+                        std::vector<uint8_t> slice(byte_vec->begin() + i * elem_size,
+                                                   byte_vec->begin() + (i + 1) * elem_size);
+                        FieldValue slice_fv = std::move(slice);
+                        std::string indexed_name = full_name + "[" + std::to_string(i) + "]";
+                        os << "  | " << tag_str << " " << std::left << std::setw(28) << indexed_name
+                           << " = " << format_scalar_value(slice_fv, resolved) << "\n";
+                    }
+                    continue;
+                }
+            }
+
+            os << "  | " << tag_str << " " << std::left << std::setw(28) << full_name
+               << " = " << format_scalar_value(val_var, resolved) << "\n";
+        }
+    }
+
+    std::string format_scalar_value(const FieldValue& v, const MemberDescriptor& resolved) const {
+        std::ostringstream ss;
+        std::visit([&](const auto& arg) {
+            using T = std::decay_t<decltype(arg)>;
+            if constexpr (std::is_same_v<T, bool>) {
+                ss << (arg ? "true" : "false");
+            } else if constexpr (std::is_same_v<T, uint8_t>) {
+                ss << static_cast<int>(arg);
+            } else if constexpr (std::is_same_v<T, int32_t>) {
+                if (resolved.kind == FieldKind::ENUM && registry) {
+                    const TypeDescriptor* enum_td = registry->get_type(resolved.non_basic_type_name);
+                    if (enum_td && enum_td->category == TypeDescriptor::Category::ENUM) {
+                        for (const auto& e : enum_td->enumerators) {
+                            if (e.value == arg) {
+                                ss << e.name << "(" << arg << ")";
+                                return;
+                            }
+                        }
+                    }
+                }
+                ss << arg;
+            } else if constexpr (std::is_arithmetic_v<T>) {
+                ss << arg;
+            } else if constexpr (std::is_same_v<T, std::string>) {
+                ss << "\"" << arg << "\"";
+            } else if constexpr (std::is_same_v<T, std::vector<uint8_t>>) {
+                size_t prim_size = primitive_byte_size(resolved.kind);
+                if (prim_size > 1 && (arg.size() % prim_size) == 0) {
+                    size_t elem_cnt = arg.size() / prim_size;
+                    ss << to_string(resolved.kind) << "[" << elem_cnt << "] { ";
+                    size_t show_cnt = std::min<size_t>(elem_cnt, 8);
+                    for (size_t i = 0; i < show_cnt; ++i) {
+                        FieldValue efv = decode_primitive_element_to_variant(resolved.kind, arg.data() + i * prim_size);
+                        ss << format_scalar_value(efv, resolved);
+                        if (i + 1 < show_cnt) ss << ", ";
+                    }
+                    if (elem_cnt > show_cnt) ss << ", ...";
+                    ss << " }";
+                } else {
+                    ss << "bytes[" << arg.size() << "] { ";
+                    size_t show_cnt = std::min<size_t>(arg.size(), 8);
+                    for (size_t i = 0; i < show_cnt; ++i) {
+                        ss << "0x" << std::hex << std::uppercase << std::setw(2)
+                           << std::setfill('0') << static_cast<int>(arg[i]) << std::dec << " ";
+                    }
+                    if (arg.size() > show_cnt) ss << "... ";
+                    ss << "}";
+                }
+            }
+        }, v);
+        return ss.str();
+    }
+
+    // ========================================================================
+    // CDR serialization engine supporting UNION (discriminator + active case) and @optional (1B flag)
+    // ========================================================================
+    void calculate_struct_cdr_size(size_t& offset, size_t base_offset) const {
+        if (schema->category == TypeDescriptor::Category::UNION) {
+            // 1) UNION discriminator (4B)
+            CdrStream::align_read(offset, sizeof(int32_t), base_offset);
+            offset += sizeof(int32_t);
+            // 2) Currently active single case member
+            const MemberDescriptor* active_mem = schema->find_union_member_by_disc(union_discriminator_value);
+            if (active_mem) {
+                MemberDescriptor resolved = registry->resolve_typedef(*active_mem);
+                auto it = values.find(active_mem->name);
+                if (it != values.end()) {
+                    calculate_field_cdr_size(it->second, resolved, offset, base_offset);
+                }
+            }
+            return;
+        }
+
+        for (size_t i = 0; i < schema->members.size(); ++i) {
+            const auto& raw_mem = schema->members[i];
+            if (raw_mem.is_optional) {
+                offset += 1; // 1-byte Presence Flag (0x00 or 0x01)
+                if (present_optional_fields.count(raw_mem.name) == 0) {
+                    continue; // 0 body bytes when @optional value is unset
+                }
+            }
+            const MemberDescriptor& resolved = get_resolved_member(i);
+            const FieldValue* fv = (i < member_slots_.size() && member_slots_[i])
+                                       ? member_slots_[i]
+                                       : [&]() -> const FieldValue* {
+                                             auto it = values.find(raw_mem.name);
+                                             return (it != values.end()) ? &it->second : nullptr;
+                                         }();
+            if (fv) {
+                calculate_field_cdr_size(*fv, resolved, offset, base_offset);
+            }
+        }
+    }
+
+    static void calculate_field_cdr_size(const FieldValue& v, const MemberDescriptor& resolved, size_t& offset, size_t base_offset) {
+        std::visit([&](const auto& arg) {
+            using T = std::decay_t<decltype(arg)>;
+            if constexpr (std::is_same_v<T, bool>) {
+                offset += 1;
+            } else if constexpr (std::is_arithmetic_v<T>) {
+                CdrStream::align_read(offset, sizeof(T), base_offset);
+                offset += sizeof(T);
+            } else if constexpr (std::is_same_v<T, std::string>) {
+                CdrStream::align_read(offset, sizeof(uint32_t), base_offset);
+                offset += sizeof(uint32_t) + arg.size() + 1;
+            } else if constexpr (std::is_same_v<T, std::vector<uint8_t>>) {
+                if (resolved.is_sequence()) {
+                    CdrStream::align_read(offset, sizeof(uint32_t), base_offset);
+                    offset += sizeof(uint32_t);
+                    size_t elem_size = resolved.is_array()
+                                           ? (resolved.total_array_elements() * primitive_byte_size(resolved.kind))
+                                           : primitive_byte_size(resolved.kind);
+                    if (elem_size == 0) elem_size = 1;
+                    size_t count = arg.size() / elem_size;
+                    if (count > 0) {
+                        size_t elem_align = primitive_byte_size(resolved.kind);
+                        CdrStream::align_read(offset, elem_align, base_offset);
+                        offset += count * elem_size;
+                    }
+                } else {
+                    size_t elem_align = primitive_byte_size(resolved.kind);
+                    CdrStream::align_read(offset, elem_align, base_offset);
+                    offset += arg.size();
+                }
+            } else if constexpr (std::is_same_v<T, std::shared_ptr<CDynamicInstance>>) {
+                if (arg && arg->schema) arg->impl_->calculate_struct_cdr_size(offset, base_offset);
+            } else if constexpr (std::is_same_v<T, std::vector<std::shared_ptr<CDynamicInstance>>>) {
+                if (resolved.is_sequence()) {
+                    CdrStream::align_read(offset, sizeof(uint32_t), base_offset);
+                    offset += sizeof(uint32_t);
+                    size_t sub_count = resolved.is_array() ? resolved.total_array_elements() : 1;
+                    if (sub_count == 0) sub_count = 1;
+                    size_t total_structs = (arg.size() / sub_count) * sub_count;
+                    for (size_t i = 0; i < total_structs; ++i) {
+                        if (arg[i] && arg[i]->schema) arg[i]->impl_->calculate_struct_cdr_size(offset, base_offset);
+                    }
+                } else {
+                    // Fixed array of structs (1D or N-D): OMG XCDR1 has NO 4-byte length prefix
+                    size_t total_structs = resolved.is_array() ? resolved.total_array_elements() : arg.size();
+                    for (size_t i = 0; i < total_structs && i < arg.size(); ++i) {
+                        if (arg[i] && arg[i]->schema) arg[i]->impl_->calculate_struct_cdr_size(offset, base_offset);
+                    }
+                }
+            }
+        }, v);
+    }
+
+    void serialize_struct_body(std::vector<uint8_t>& buf, size_t base_offset) const {
+        if (schema->category == TypeDescriptor::Category::UNION) {
+            CdrStream::align_write(buf, sizeof(int32_t), base_offset);
+            const uint8_t* p = reinterpret_cast<const uint8_t*>(&union_discriminator_value);
+            buf.insert(buf.end(), p, p + sizeof(int32_t));
+
+            const MemberDescriptor* active_mem = schema->find_union_member_by_disc(union_discriminator_value);
+            if (active_mem) {
+                MemberDescriptor resolved = registry->resolve_typedef(*active_mem);
+                auto it = values.find(active_mem->name);
+                if (it != values.end()) {
+                    serialize_cdr_field(it->second, resolved, buf, base_offset);
+                }
+            }
+            return;
+        }
+
+        for (size_t i = 0; i < schema->members.size(); ++i) {
+            const auto& raw_mem = schema->members[i];
+            if (raw_mem.is_optional) {
+                bool is_present = (present_optional_fields.count(raw_mem.name) > 0);
+                buf.push_back(is_present ? 0x01 : 0x00);
+                if (!is_present) continue;
+            }
+            const MemberDescriptor& resolved = get_resolved_member(i);
+            const FieldValue* fv = (i < member_slots_.size() && member_slots_[i])
+                                       ? member_slots_[i]
+                                       : [&]() -> const FieldValue* {
+                                             auto it = values.find(raw_mem.name);
+                                             return (it != values.end()) ? &it->second : nullptr;
+                                         }();
+            if (fv) {
+                serialize_cdr_field(*fv, resolved, buf, base_offset);
+            }
+        }
+    }
+
+    static void serialize_cdr_field(const FieldValue& v, const MemberDescriptor& resolved, std::vector<uint8_t>& buf, size_t base_offset) {
+        std::visit([&](const auto& arg) {
+            using T = std::decay_t<decltype(arg)>;
+            if constexpr (std::is_same_v<T, bool>) {
+                buf.push_back(arg ? 1 : 0);
+            } else if constexpr (std::is_arithmetic_v<T>) {
+                CdrStream::align_write(buf, sizeof(T), base_offset);
+                const uint8_t* p = reinterpret_cast<const uint8_t*>(&arg);
+                buf.insert(buf.end(), p, p + sizeof(T));
+            } else if constexpr (std::is_same_v<T, std::string>) {
+                CdrStream::align_write(buf, sizeof(uint32_t), base_offset);
+                uint32_t cdr_len = static_cast<uint32_t>(arg.size() + 1);
+                const uint8_t* p = reinterpret_cast<const uint8_t*>(&cdr_len);
+                buf.insert(buf.end(), p, p + sizeof(uint32_t));
+                buf.insert(buf.end(), arg.begin(), arg.end());
+                buf.push_back('\0');
+            } else if constexpr (std::is_same_v<T, std::vector<uint8_t>>) {
+                if (resolved.is_sequence()) {
+                    CdrStream::align_write(buf, sizeof(uint32_t), base_offset);
+                    size_t elem_size = resolved.is_array()
+                                           ? (resolved.total_array_elements() * primitive_byte_size(resolved.kind))
+                                           : primitive_byte_size(resolved.kind);
+                    if (elem_size == 0) elem_size = 1;
+                    uint32_t count = static_cast<uint32_t>(arg.size() / elem_size);
+                    const uint8_t* p = reinterpret_cast<const uint8_t*>(&count);
+                    buf.insert(buf.end(), p, p + sizeof(uint32_t));
+                    if (count > 0) {
+                        size_t elem_align = primitive_byte_size(resolved.kind);
+                        CdrStream::align_write(buf, elem_align, base_offset);
+                        buf.insert(buf.end(), arg.begin(), arg.begin() + static_cast<size_t>(count) * elem_size);
+                    }
+                } else {
+                    size_t elem_align = primitive_byte_size(resolved.kind);
+                    CdrStream::align_write(buf, elem_align, base_offset);
+                    buf.insert(buf.end(), arg.begin(), arg.end());
+                }
+            } else if constexpr (std::is_same_v<T, std::shared_ptr<CDynamicInstance>>) {
+                if (arg && arg->schema) arg->impl_->serialize_struct_body(buf, base_offset);
+            } else if constexpr (std::is_same_v<T, std::vector<std::shared_ptr<CDynamicInstance>>>) {
+                if (resolved.is_sequence()) {
+                    CdrStream::align_write(buf, sizeof(uint32_t), base_offset);
+                    size_t sub_count = resolved.is_array() ? resolved.total_array_elements() : 1;
+                    if (sub_count == 0) sub_count = 1;
+                    uint32_t seq_count = static_cast<uint32_t>(arg.size() / sub_count);
+                    const uint8_t* p = reinterpret_cast<const uint8_t*>(&seq_count);
+                    buf.insert(buf.end(), p, p + sizeof(uint32_t));
+                    size_t total_structs = static_cast<size_t>(seq_count) * sub_count;
+                    for (size_t i = 0; i < total_structs; ++i) {
+                        if (arg[i] && arg[i]->schema) arg[i]->impl_->serialize_struct_body(buf, base_offset);
+                    }
+                } else {
+                    // Fixed array of structs (1D or N-D): OMG XCDR1 has NO 4-byte length prefix
+                    size_t total_structs = resolved.is_array() ? resolved.total_array_elements() : arg.size();
+                    for (size_t i = 0; i < total_structs && i < arg.size(); ++i) {
+                        if (arg[i] && arg[i]->schema) arg[i]->impl_->serialize_struct_body(buf, base_offset);
+                    }
+                }
+            }
+        }, v);
+    }
+
+    bool deserialize_single_member_fast(const MemberDescriptor& raw_mem,
+                                        const MemberDescriptor& resolved,
+                                        FieldValue& val_var,
+                                        const uint8_t* buf,
+                                        size_t size,
+                                        size_t& offset,
+                                        size_t base_offset)
+    {
+        bool ok = true;
+        std::visit([&](auto& arg) {
+            using T = std::decay_t<decltype(arg)>;
+            if constexpr (std::is_same_v<T, bool>) {
+                if (offset >= size) { ok = false; return; }
+                arg = (buf[offset++] != 0);
+            } else if constexpr (std::is_arithmetic_v<T>) {
+                CdrStream::align_read(offset, sizeof(T), base_offset);
+                if (offset > size || sizeof(T) > size - offset) { ok = false; return; }
+                std::memcpy(&arg, buf + offset, sizeof(T));
+                offset += sizeof(T);
+            } else if constexpr (std::is_same_v<T, std::string>) {
+                CdrStream::align_read(offset, sizeof(uint32_t), base_offset);
+                if (offset > size || sizeof(uint32_t) > size - offset) { ok = false; return; }
+                uint32_t cdr_len = 0;
+                std::memcpy(&cdr_len, buf + offset, sizeof(uint32_t));
+                offset += sizeof(uint32_t);
+                if (static_cast<size_t>(cdr_len) > size - offset) { ok = false; return; }
+                size_t str_len = (cdr_len > 0) ? (cdr_len - 1) : 0;
+                if (resolved.string_max_length > 0 &&
+                    str_len > static_cast<size_t>(resolved.string_max_length)) {
+                    std::cerr << "  [DSS ERROR] CDR string length (" << str_len
+                              << ") exceeds max length (" << resolved.string_max_length
+                              << ") for field '" << raw_mem.name << "'\n";
+                    ok = false;
+                    return;
+                }
+                if (cdr_len > 0) {
+                    arg.assign(reinterpret_cast<const char*>(buf + offset), str_len);
+                    offset += cdr_len;
+                } else {
+                    arg.clear();
+                }
+            } else if constexpr (std::is_same_v<T, std::vector<uint8_t>>) {
+                size_t byte_len = 0;
+                if (resolved.is_sequence()) {
+                    CdrStream::align_read(offset, sizeof(uint32_t), base_offset);
+                    if (offset > size || sizeof(uint32_t) > size - offset) { ok = false; return; }
+                    uint32_t count = 0;
+                    std::memcpy(&count, buf + offset, sizeof(uint32_t));
+                    offset += sizeof(uint32_t);
+                    if (resolved.sequence_max_length > 0 &&
+                        count > static_cast<uint32_t>(resolved.sequence_max_length)) {
+                        std::cerr << "  [DSS ERROR] CDR sequence count (" << count
+                                  << ") exceeds max length (" << resolved.sequence_max_length
+                                  << ") for field '" << raw_mem.name << "'\n";
+                        ok = false;
+                        return;
+                    }
+
+                    if (count > 0) {
+                        size_t elem_align = primitive_byte_size(resolved.kind);
+                        CdrStream::align_read(offset, elem_align, base_offset);
+                        if (offset > size) { ok = false; return; }
+                    }
+                    size_t elem_size = resolved.is_array()
+                                           ? (resolved.total_array_elements() * primitive_byte_size(resolved.kind))
+                                           : primitive_byte_size(resolved.kind);
+                    if (elem_size == 0) elem_size = 1;
+                    // Guard against multiplication overflow & oversized count
+                    if (static_cast<size_t>(count) > (size - offset) / elem_size) { ok = false; return; }
+                    byte_len = static_cast<size_t>(count) * elem_size;
+                } else {
+                    size_t elem_align = primitive_byte_size(resolved.kind);
+                    CdrStream::align_read(offset, elem_align, base_offset);
+                    if (offset > size) { ok = false; return; }
+                    byte_len = resolved.total_array_elements() * elem_align;
+                    if (byte_len == 0) byte_len = arg.size();
+                }
+                if (offset > size || byte_len > size - offset) { ok = false; return; }
+                arg.assign(buf + offset, buf + offset + byte_len);
+                offset += byte_len;
+            } else if constexpr (std::is_same_v<T, std::shared_ptr<CDynamicInstance>>) {
+                if (arg) ok = arg->impl_->deserialize_struct_body(buf, size, offset, base_offset);
+            } else if constexpr (std::is_same_v<T, std::vector<std::shared_ptr<CDynamicInstance>>>) {
+                size_t total_structs = 0;
+                if (resolved.is_sequence()) {
+                    CdrStream::align_read(offset, sizeof(uint32_t), base_offset);
+                    if (offset > size || sizeof(uint32_t) > size - offset) { ok = false; return; }
+                    uint32_t seq_count = 0;
+                    std::memcpy(&seq_count, buf + offset, sizeof(uint32_t));
+                    offset += sizeof(uint32_t);
+                    if (resolved.sequence_max_length > 0 &&
+                        seq_count > static_cast<uint32_t>(resolved.sequence_max_length)) {
+                        std::cerr << "  [DSS ERROR] CDR sequence count (" << seq_count
+                                  << ") exceeds max length (" << resolved.sequence_max_length
+                                  << ") for field '" << raw_mem.name << "'\n";
+                        ok = false;
+                        return;
+                    }
+                    size_t sub_count = resolved.is_array() ? resolved.total_array_elements() : 1;
+                    if (sub_count == 0) sub_count = 1;
+                    if (static_cast<size_t>(seq_count) > std::numeric_limits<size_t>::max() / sub_count) {
+                        ok = false;
+                        return;
+                    }
+                    total_structs = static_cast<size_t>(seq_count) * sub_count;
+                    // Zero-allocation hot path: only query registry->get_type() when total_structs exceeds remaining bytes
+                    // (malformed packet or rare 0-byte empty struct type)
+                    if (total_structs > size - offset) {
+                        const TypeDescriptor* elem_td = registry->get_type(resolved.non_basic_type_name);
+                        if (!elem_td ||
+                            elem_td->category == TypeDescriptor::Category::UNION ||
+                            !elem_td->members.empty()) {
+                            ok = false;
+                            return;
+                        }
+                    }
+                } else {
+                    // Fixed array of structs (1D or N-D): OMG XCDR1 has NO 4-byte length prefix
+                    total_structs = resolved.is_array() ? resolved.total_array_elements() : arg.size();
+                }
+
+                // [Option 2] Reuse existing element CDynamicInstances in-place instead of arg.clear() + create()
+                const size_t existing_sz = arg.size();
+                if (total_structs > arg.capacity()) {
+                    arg.reserve(total_structs);
+                }
+                for (size_t i = 0; i < total_structs; ++i) {
+                    if (i < existing_sz && arg[i]) {
+                        if (!arg[i]->impl_->deserialize_struct_body(buf, size, offset, base_offset)) {
+                            ok = false;
+                            return;
+                        }
+                    } else {
+                        auto elem = CDynamicInstance::create(*registry, resolved.non_basic_type_name);
+                        if (!elem || !elem->impl_->deserialize_struct_body(buf, size, offset, base_offset)) {
+                            ok = false;
+                            return;
+                        }
+                        if (i < existing_sz) {
+                            arg[i] = std::move(elem);
+                        } else {
+                            arg.push_back(std::move(elem));
+                        }
+                    }
+                }
+                if (total_structs < existing_sz) {
+                    arg.resize(total_structs);
+                }
+            }
+        }, val_var);
+
+        if (!ok) {
+            std::cerr << "  [DSS ERROR] CDR buffer underflow while deserializing field '" << raw_mem.name
+                      << "' (offset=" << offset << ", total_size=" << size << ")\n";
+        }
+        return ok;
+    }
+
+    bool deserialize_single_member(const MemberDescriptor& raw_mem, const uint8_t* buf, size_t size, size_t& offset, size_t base_offset) {
+        MemberDescriptor resolved = registry->resolve_typedef(raw_mem);
+        auto it = values.find(raw_mem.name);
+        if (it == values.end()) return true;
+        return deserialize_single_member_fast(raw_mem, resolved, it->second, buf, size, offset, base_offset);
+    }
+
+    bool deserialize_struct_body(const uint8_t* buf, size_t size, size_t& offset, size_t base_offset) {
+        if (!schema || !registry) return false;
+
+        if (schema->category == TypeDescriptor::Category::UNION) {
+            CdrStream::align_read(offset, sizeof(int32_t), base_offset);
+            if (offset > size || sizeof(int32_t) > size - offset) return false;
+            std::memcpy(&union_discriminator_value, buf + offset, sizeof(int32_t));
+            values["_d"] = union_discriminator_value;
+            offset += sizeof(int32_t);
+
+            const MemberDescriptor* active_mem = schema->find_union_member_by_disc(union_discriminator_value);
+            if (active_mem) {
+                return deserialize_single_member(*active_mem, buf, size, offset, base_offset);
+            }
+            return true;
+        }
+
+        for (size_t i = 0; i < schema->members.size(); ++i) {
+            const auto& raw_mem = schema->members[i];
+            if (raw_mem.is_optional) {
+                if (offset >= size) {
+                    std::cerr << "  [DSS ERROR] CDR buffer underflow on @optional flag for '" << raw_mem.name << "'\n";
+                    return false;
+                }
+                bool is_present = (buf[offset++] != 0);
+                if (!is_present) {
+                    present_optional_fields.erase(raw_mem.name);
+                    continue;
+                }
+                present_optional_fields.insert(raw_mem.name);
+            }
+            const MemberDescriptor& resolved = get_resolved_member(i);
+            FieldValue* fv = (i < member_slots_.size() && member_slots_[i])
+                                 ? member_slots_[i]
+                                 : [&]() -> FieldValue* {
+                                       auto it = values.find(raw_mem.name);
+                                       return (it != values.end()) ? &it->second : nullptr;
+                                   }();
+            if (fv) {
+                if (!deserialize_single_member_fast(raw_mem, resolved, *fv, buf, size, offset, base_offset)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    template <typename ElemT>
+    bool equals_typed_array(const std::string& path, const ElemT* data, size_t count) const {
+        std::vector<uint8_t> cur = get_as_bytes(path);
+        MemberDescriptor resolved;
+        size_t prim_size = get_field_info(path, resolved)
+                               ? primitive_byte_size(resolved.kind)
+                               : 1;
+        if (prim_size == 0) prim_size = 1;
+        const size_t req_bytes = count * prim_size;
+        if (cur.size() < req_bytes) return false;
+        uint8_t tmp[8]{};
+        for (size_t i = 0; i < count; ++i) {
+            encode_primitive_element(resolved.kind, tmp, data[i]);
+            if (std::memcmp(cur.data() + i * prim_size, tmp, prim_size) != 0) return false;
+        }
+        for (size_t i = req_bytes; i < cur.size(); ++i) {
+            if (cur[i] != 0) return false;
+        }
+        return true;
+    }
+};
+
+CDynamicInstance::CDynamicInstance()
+    : schema(nullptr), impl_(std::make_unique<Impl>()) {}
+
+CDynamicInstance::CDynamicInstance(const CDynamicInstance& other)
+    : schema(other.schema),
+      impl_(other.impl_ ? std::make_unique<Impl>(*other.impl_) : std::make_unique<Impl>()) {}
+
+CDynamicInstance& CDynamicInstance::operator=(const CDynamicInstance& other) {
+    if (this != &other) {
+        schema = other.schema;
+        impl_ = other.impl_ ? std::make_unique<Impl>(*other.impl_) : std::make_unique<Impl>();
+    }
+    return *this;
+}
+
+CDynamicInstance::CDynamicInstance(CDynamicInstance&& other) noexcept = default;
+CDynamicInstance& CDynamicInstance::operator=(CDynamicInstance&& other) noexcept = default;
+CDynamicInstance::~CDynamicInstance() noexcept = default;
+
+std::shared_ptr<CDynamicInstance> CDynamicInstance::create(
+    const CTypeRegistry& reg, const std::string& fq_type_name, int depth)
+{
+    return Impl::create(reg, fq_type_name, depth);
+}
+
+size_t CDynamicInstance::get_create_call_count() noexcept { return Impl::get_create_call_count(); }
+void CDynamicInstance::reset_create_call_count() noexcept { Impl::reset_create_call_count(); }
+size_t CDynamicInstance::primitive_byte_size(FieldKind k) noexcept { return Impl::primitive_byte_size(k); }
+
+bool CDynamicInstance::is_optional_present(const std::string& field_name) const { return impl_ ? impl_->is_optional_present(field_name) : false; }
+void CDynamicInstance::reset_optional(const std::string& field_name) { if (impl_) impl_->reset_optional(field_name); }
+void CDynamicInstance::clear() { if (impl_) impl_->clear(); }
+void CDynamicInstance::reset() { if (impl_) impl_->reset(); }
+
+bool CDynamicInstance::get_field_info(const std::string& path, MemberDescriptor& out_resolved, MemberDescriptor* out_raw) const { return impl_ ? impl_->get_field_info(path, out_resolved, out_raw) : false; }
+FieldKind CDynamicInstance::get_field_kind(const std::string& path) const { return impl_ ? impl_->get_field_kind(path) : FieldKind::UNKNOWN; }
+std::string CDynamicInstance::get_field_type_name(const std::string& path) const { return impl_ ? impl_->get_field_type_name(path) : "unknown"; }
+MemberDescriptor CDynamicInstance::get_field_type(const std::string& path) const { return impl_ ? impl_->get_field_type(path) : MemberDescriptor{}; }
+bool CDynamicInstance::print_field_type_info(const std::string& path, std::ostream& os) const { return impl_ ? impl_->print_field_type_info(path, os) : false; }
+std::vector<std::string> CDynamicInstance::get_field_names(bool recursive, const std::string& prefix) const { return impl_ ? impl_->get_field_names(recursive, prefix) : std::vector<std::string>{}; }
+void CDynamicInstance::print_field_names(std::ostream& os, bool recursive) const { if (impl_) impl_->print_field_names(os, recursive); }
+void CDynamicInstance::print_all_values(std::ostream& os) const { if (impl_) impl_->print_all_values(os); }
+
+bool CDynamicInstance::set_from_string(const std::string& path, const std::string& str_val) { return impl_ ? impl_->set_from_string(path, str_val) : false; }
+bool CDynamicInstance::set_raw_bytes(const std::string& path, const uint8_t* data, size_t len) { return impl_ ? impl_->set_raw_bytes(path, data, len) : false; }
+bool CDynamicInstance::set_raw_bytes(const std::string& path, const std::vector<uint8_t>& bytes) { return impl_ ? impl_->set_raw_bytes(path, bytes) : false; }
+
+bool CDynamicInstance::set_bool(const std::string& path, bool val) { return impl_ ? impl_->set(path, val) : false; }
+bool CDynamicInstance::set_int64(const std::string& path, int64_t val) { return impl_ ? impl_->set(path, val) : false; }
+bool CDynamicInstance::set_uint64(const std::string& path, uint64_t val) { return impl_ ? impl_->set(path, val) : false; }
+bool CDynamicInstance::set_double(const std::string& path, double val) { return impl_ ? impl_->set(path, val) : false; }
+bool CDynamicInstance::set_uint8_vector(const std::string& path, const std::vector<uint8_t>& bytes) { return impl_ ? impl_->set(path, bytes) : false; }
+struct RawBoolArrayView {
+    using value_type = bool;
+    std::unique_ptr<bool[]> buf;
+    size_t sz = 0;
+    RawBoolArrayView(const uint8_t* data, size_t count)
+        : buf(count > 0 ? std::make_unique<bool[]>(count) : nullptr), sz(count) {
+        for (size_t i = 0; i < count; ++i) buf[i] = (data[i] != 0);
+    }
+    const bool* begin() const noexcept { return buf.get(); }
+    const bool* end() const noexcept { return buf.get() + sz; }
+    size_t size() const noexcept { return sz; }
+};
+
+bool CDynamicInstance::set_bool_array(const std::string& path, const uint8_t* data, size_t count) {
+    if (!impl_) return false;
+    RawBoolArrayView view(data, count);
+    return impl_->set(path, view);
+}
+bool CDynamicInstance::set_int64_array(const std::string& path, const int64_t* data, size_t count) {
+    if (!impl_) return false;
+    std::vector<int64_t> vec(data, data + count);
+    return impl_->set(path, vec);
+}
+bool CDynamicInstance::set_uint64_array(const std::string& path, const uint64_t* data, size_t count) {
+    if (!impl_) return false;
+    std::vector<uint64_t> vec(data, data + count);
+    return impl_->set(path, vec);
+}
+bool CDynamicInstance::set_double_array(const std::string& path, const double* data, size_t count) {
+    if (!impl_) return false;
+    std::vector<double> vec(data, data + count);
+    return impl_->set(path, vec);
+}
+bool CDynamicInstance::set_uint8_ptr(const std::string& path, const uint8_t* ptr) { return impl_ ? impl_->set(path, ptr) : false; }
+bool CDynamicInstance::set_nested_instance(const std::string& path, const std::shared_ptr<CDynamicInstance>& val) { return impl_ ? impl_->set(path, val) : false; }
+bool CDynamicInstance::set_instance_sequence(const std::string& path, const std::vector<std::shared_ptr<CDynamicInstance>>& val) { return impl_ ? impl_->set(path, val) : false; }
+
+size_t CDynamicInstance::get_element_count(const std::string& path) const { return impl_ ? impl_->get_element_count(path) : 0; }
+void CDynamicInstance::clear_sequence(const std::string& path) { if (impl_) impl_->clear_sequence(path); }
+bool CDynamicInstance::resize_sequence(const std::string& path, size_t count) { return impl_ ? impl_->resize_sequence(path, count) : false; }
+bool CDynamicInstance::copy_from_proxy(const std::string& dst_path, const CDynamicInstance& src_inst, const std::string& src_path) { return impl_ ? impl_->copy_from_proxy(dst_path, src_inst, src_path) : false; }
+bool CDynamicInstance::try_get_raw_value(const std::string& path, const FieldValue*& out_fv, int* out_byte_index, int* out_slice_len) const { return impl_ ? impl_->try_get_raw_value(path, out_fv, out_byte_index, out_slice_len) : false; }
+
+bool CDynamicInstance::get_as_bool(const std::string& path) const { return impl_ ? impl_->get_as<bool>(path) : false; }
+int64_t CDynamicInstance::get_as_int64(const std::string& path) const { return impl_ ? impl_->get_as<int64_t>(path) : 0; }
+uint64_t CDynamicInstance::get_as_uint64(const std::string& path) const { return impl_ ? impl_->get_as<uint64_t>(path) : 0; }
+double CDynamicInstance::get_as_double(const std::string& path) const { return impl_ ? impl_->get_as<double>(path) : 0.0; }
+std::string CDynamicInstance::get_as_string(const std::string& path) const { return impl_ ? impl_->get_as_string(path) : std::string{}; }
+std::vector<uint8_t> CDynamicInstance::get_as_bytes(const std::string& path) const { return impl_ ? impl_->get_as_bytes(path) : std::vector<uint8_t>{}; }
+
+bool CDynamicInstance::equals_bool_array(const std::string& path, const uint8_t* data, size_t count) const {
+    if (!impl_) return false;
+    std::vector<uint8_t> cur = impl_->get_as_bytes(path);
+    MemberDescriptor resolved;
+    size_t prim_size = impl_->get_field_info(path, resolved) ? Impl::primitive_byte_size(resolved.kind) : 1;
+    if (prim_size == 0) prim_size = 1;
+    const size_t req_bytes = count * prim_size;
+    if (cur.size() < req_bytes) return false;
+    uint8_t tmp[8]{};
+    for (size_t i = 0; i < count; ++i) {
+        Impl::encode_primitive_element(resolved.kind, tmp, data[i] != 0);
+        if (std::memcmp(cur.data() + i * prim_size, tmp, prim_size) != 0) return false;
+    }
+    for (size_t i = req_bytes; i < cur.size(); ++i) {
+        if (cur[i] != 0) return false;
+    }
+    return true;
+}
+bool CDynamicInstance::equals_int64_array(const std::string& path, const int64_t* data, size_t count) const { return impl_ ? impl_->equals_typed_array(path, data, count) : false; }
+bool CDynamicInstance::equals_uint64_array(const std::string& path, const uint64_t* data, size_t count) const { return impl_ ? impl_->equals_typed_array(path, data, count) : false; }
+bool CDynamicInstance::equals_double_array(const std::string& path, const double* data, size_t count) const { return impl_ ? impl_->equals_typed_array(path, data, count) : false; }
+
+std::vector<uint8_t> CDynamicInstance::extract_composite_key_bytes() const { return impl_ ? impl_->extract_composite_key_bytes() : std::vector<uint8_t>{}; }
+std::vector<uint8_t> CDynamicInstance::extract_cond_slot_bytes(size_t cond_slot) const { return impl_ ? impl_->extract_cond_slot_bytes(cond_slot) : std::vector<uint8_t>{}; }
+std::vector<uint8_t> CDynamicInstance::to_cdr_buffer() const { return impl_ ? impl_->to_cdr_buffer() : std::vector<uint8_t>{}; }
+std::vector<uint8_t> CDynamicInstance::to_cdr_buffer(size_t& out_byte_size) const { if (!impl_) { out_byte_size = 0; return {}; } return impl_->to_cdr_buffer(out_byte_size); }
+size_t CDynamicInstance::to_cdr_buffer(std::vector<uint8_t>& out_buf) const { return impl_ ? impl_->to_cdr_buffer(out_buf) : 0; }
+size_t CDynamicInstance::calculate_cdr_size() const { return impl_ ? impl_->calculate_cdr_size() : 0; }
+bool CDynamicInstance::from_cdr_buffer(const uint8_t* data, size_t size) { return impl_ ? impl_->from_cdr_buffer(data, size) : false; }
+bool CDynamicInstance::from_cdr_buffer(const std::vector<uint8_t>& buf) { return impl_ ? impl_->from_cdr_buffer(buf) : false; }
+
+std::vector<uint8_t> CDynamicInstance::make_cond_search_key_string(const CTypeRegistry& reg, const TypeDescriptor& td, int cond_slot, const std::string& val) { return Impl::make_cond_search_key_static(reg, td, cond_slot, val); }
+std::vector<uint8_t> CDynamicInstance::make_cond_search_key_bool(const CTypeRegistry& reg, const TypeDescriptor& td, int cond_slot, bool val) { return Impl::make_cond_search_key_static(reg, td, cond_slot, val); }
+std::vector<uint8_t> CDynamicInstance::make_cond_search_key_int64(const CTypeRegistry& reg, const TypeDescriptor& td, int cond_slot, int64_t val) { return Impl::make_cond_search_key_static(reg, td, cond_slot, val); }
+std::vector<uint8_t> CDynamicInstance::make_cond_search_key_uint64(const CTypeRegistry& reg, const TypeDescriptor& td, int cond_slot, uint64_t val) { return Impl::make_cond_search_key_static(reg, td, cond_slot, val); }
+std::vector<uint8_t> CDynamicInstance::make_cond_search_key_double(const CTypeRegistry& reg, const TypeDescriptor& td, int cond_slot, double val) { return Impl::make_cond_search_key_static(reg, td, cond_slot, val); }
+std::vector<uint8_t> CDynamicInstance::make_cond_search_key_uint8_vector(const CTypeRegistry& reg, const TypeDescriptor& td, int cond_slot, const std::vector<uint8_t>& val) { return Impl::make_cond_search_key_static(reg, td, cond_slot, val); }
+std::vector<uint8_t> CDynamicInstance::make_cond_search_key_bool_array(const CTypeRegistry& reg, const TypeDescriptor& td, int cond_slot, const uint8_t* data, size_t count) {
+    RawBoolArrayView view(data, count);
+    return Impl::make_cond_search_key_static(reg, td, cond_slot, view);
+}
+std::vector<uint8_t> CDynamicInstance::make_cond_search_key_int64_array(const CTypeRegistry& reg, const TypeDescriptor& td, int cond_slot, const int64_t* data, size_t count) {
+    std::vector<int64_t> vec(data, data + count);
+    return Impl::make_cond_search_key_static(reg, td, cond_slot, vec);
+}
+std::vector<uint8_t> CDynamicInstance::make_cond_search_key_uint64_array(const CTypeRegistry& reg, const TypeDescriptor& td, int cond_slot, const uint64_t* data, size_t count) {
+    std::vector<uint64_t> vec(data, data + count);
+    return Impl::make_cond_search_key_static(reg, td, cond_slot, vec);
+}
+std::vector<uint8_t> CDynamicInstance::make_cond_search_key_double_array(const CTypeRegistry& reg, const TypeDescriptor& td, int cond_slot, const double* data, size_t count) {
+    std::vector<double> vec(data, data + count);
+    return Impl::make_cond_search_key_static(reg, td, cond_slot, vec);
+}
+
+const CTypeRegistry* CDynamicInstance::get_registry_ptr() const noexcept { return impl_ ? impl_->registry : nullptr; }
+std::vector<uint8_t> CDynamicInstance::serialize_field_for_search_key(const std::string& field_path) const {
+    if (!impl_) return {};
+    MemberDescriptor resolved;
+    impl_->get_field_info(field_path, resolved);
+    const FieldValue* fv = nullptr;
+    if (!impl_->try_get_raw_value(field_path, fv) || !fv) return {};
+    std::vector<uint8_t> out;
+    Impl::serialize_cdr_field(*fv, resolved, out, 0);
+    return out;
+}
+
+} // namespace DSS

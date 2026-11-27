@@ -1,0 +1,434 @@
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#endif
+
+#include "CShmRobustMutex.h"
+
+#include <atomic>
+#include <cstring>
+#include <stdexcept>
+#include <utility>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <cerrno>
+#include <ctime>
+#include <fcntl.h>
+#include <pthread.h>
+#include <sys/file.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+#ifdef max
+#undef max
+#endif
+#ifdef min
+#undef min
+#endif
+
+namespace DSS {
+
+#ifndef _WIN32
+namespace {
+static constexpr uint64_t SHM_ROBUST_MTX_MAGIC = 0x4453524D54583031ULL; // "DSRMTX01"
+
+struct alignas(64) ShmRobustMutexBlock {
+    uint64_t magic;
+    std::atomic<uint32_t> init_state; // 0 = uninit, 2 = ready
+    uint32_t reserved;
+    std::atomic<int64_t> owner_pid;
+    std::atomic<uint64_t> recovery_count;
+    pthread_mutex_t mtx;
+};
+} // namespace
+#endif
+
+struct CShmRobustMutex::Impl {
+    std::string raw_name;
+    std::string sanitized_name;
+    int64_t self_pid = 0;
+    std::atomic<bool> last_recovered{false};
+    std::atomic<int64_t> last_dead_pid{0};
+    std::atomic<uint64_t> local_recovery_count{0};
+    RecoveryCallback on_recover;
+
+#ifdef _WIN32
+    HANDLE handle = nullptr;
+#else
+    std::string shm_name;
+    int fd = -1;
+    ShmRobustMutexBlock* block = nullptr;
+#endif
+
+    explicit Impl(const std::string& name)
+        : raw_name(name),
+          sanitized_name(CShmRobustMutex::sanitize_name(name)),
+          self_pid(CShmRobustMutex::current_pid())
+    {
+        if (sanitized_name.empty()) {
+            throw std::invalid_argument("CShmRobustMutex: mutex name must not be empty");
+        }
+        open_or_create();
+    }
+
+    ~Impl() noexcept {
+        close_res();
+    }
+
+    void record_normal_lock() noexcept {
+        last_recovered.store(false, std::memory_order_relaxed);
+    }
+
+    void record_recovered_lock(int64_t dead_pid) {
+        last_recovered.store(true, std::memory_order_relaxed);
+        last_dead_pid.store(dead_pid, std::memory_order_relaxed);
+        local_recovery_count.fetch_add(1, std::memory_order_relaxed);
+        if (on_recover) {
+            on_recover(dead_pid);
+        }
+    }
+
+#ifndef _WIN32
+    bool handle_posix_lock_result(int rc, const char* fn_name) {
+        if (rc == 0) {
+            block->owner_pid.store(self_pid, std::memory_order_relaxed);
+            record_normal_lock();
+            return false;
+        }
+        if (rc == EOWNERDEAD) {
+            const int c_rc = ::pthread_mutex_consistent(&block->mtx);
+            if (c_rc != 0) {
+                (void)::pthread_mutex_unlock(&block->mtx);
+                throw std::runtime_error(std::string("CShmRobustMutex: pthread_mutex_consistent failed (errno=") +
+                                         std::to_string(c_rc) + ")");
+            }
+            const int64_t dead_pid = block->owner_pid.exchange(self_pid, std::memory_order_relaxed);
+            block->recovery_count.fetch_add(1, std::memory_order_relaxed);
+            record_recovered_lock(dead_pid);
+            return true;
+        }
+        throw std::runtime_error(std::string("CShmRobustMutex: ") + fn_name +
+                                 " failed (errno=" + std::to_string(rc) + ")");
+    }
+#endif
+
+    void open_or_create() {
+#ifdef _WIN32
+        std::string win_name;
+        if (raw_name.rfind("Global\\", 0) == 0) {
+            win_name = "Global\\dss_rmtx_" + CShmRobustMutex::sanitize_name(raw_name.substr(7));
+        } else if (raw_name.rfind("Local\\", 0) == 0) {
+            win_name = "Local\\dss_rmtx_" + CShmRobustMutex::sanitize_name(raw_name.substr(6));
+        } else {
+            win_name = "Local\\dss_rmtx_" + sanitized_name;
+        }
+        handle = ::CreateMutexA(nullptr, FALSE, win_name.c_str());
+        if (!handle) {
+            throw std::runtime_error("CShmRobustMutex: CreateMutexA failed (err=" +
+                                     std::to_string(::GetLastError()) + ")");
+        }
+#else
+        shm_name = "/dss_rmtx_" + sanitized_name;
+        fd = ::shm_open(shm_name.c_str(), O_CREAT | O_RDWR, 0666);
+        if (fd < 0) {
+            throw std::runtime_error("CShmRobustMutex: shm_open failed for '" + shm_name +
+                                     "' (errno=" + std::to_string(errno) + ")");
+        }
+
+        while (::flock(fd, LOCK_EX) != 0) {
+            if (errno != EINTR) {
+                const int err = errno;
+                ::close(fd);
+                fd = -1;
+                throw std::runtime_error("CShmRobustMutex: flock(LOCK_EX) failed (errno=" +
+                                         std::to_string(err) + ")");
+            }
+        }
+
+        struct stat st{};
+        if (::fstat(fd, &st) != 0) {
+            const int err = errno;
+            (void)::flock(fd, LOCK_UN);
+            ::close(fd);
+            fd = -1;
+            throw std::runtime_error("CShmRobustMutex: fstat failed (errno=" + std::to_string(err) + ")");
+        }
+
+        constexpr size_t map_size = sizeof(ShmRobustMutexBlock);
+        if (static_cast<size_t>(st.st_size) < map_size) {
+            if (::ftruncate(fd, static_cast<off_t>(map_size)) != 0) {
+                const int err = errno;
+                (void)::flock(fd, LOCK_UN);
+                ::close(fd);
+                fd = -1;
+                throw std::runtime_error("CShmRobustMutex: ftruncate failed (errno=" + std::to_string(err) + ")");
+            }
+            (void)::fchmod(fd, 0666);
+        }
+
+        void* mapped = ::mmap(nullptr, map_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (mapped == MAP_FAILED) {
+            const int err = errno;
+            (void)::flock(fd, LOCK_UN);
+            ::close(fd);
+            fd = -1;
+            throw std::runtime_error("CShmRobustMutex: mmap failed (errno=" + std::to_string(err) + ")");
+        }
+        block = static_cast<ShmRobustMutexBlock*>(mapped);
+
+        if (block->magic != SHM_ROBUST_MTX_MAGIC || block->init_state.load(std::memory_order_acquire) != 2u) {
+            std::memset(static_cast<void*>(block), 0, map_size);
+            pthread_mutexattr_t attr;
+            if (::pthread_mutexattr_init(&attr) != 0) {
+                (void)::munmap(block, map_size);
+                block = nullptr;
+                (void)::flock(fd, LOCK_UN);
+                ::close(fd);
+                fd = -1;
+                throw std::runtime_error("CShmRobustMutex: pthread_mutexattr_init failed");
+            }
+            int rc1 = ::pthread_mutexattr_setpshared(&attr, PTHREAD_PROCESS_SHARED);
+            int rc2 = ::pthread_mutexattr_setrobust(&attr, PTHREAD_MUTEX_ROBUST);
+            int rc3 = (rc1 == 0 && rc2 == 0) ? ::pthread_mutex_init(&block->mtx, &attr) : -1;
+            (void)::pthread_mutexattr_destroy(&attr);
+
+            if (rc1 != 0 || rc2 != 0 || rc3 != 0) {
+                (void)::munmap(block, map_size);
+                block = nullptr;
+                (void)::flock(fd, LOCK_UN);
+                ::close(fd);
+                fd = -1;
+                throw std::runtime_error("CShmRobustMutex: failed to initialize robust shared pthread_mutex");
+            }
+            block->owner_pid.store(0, std::memory_order_relaxed);
+            block->recovery_count.store(0, std::memory_order_relaxed);
+            block->magic = SHM_ROBUST_MTX_MAGIC;
+            block->init_state.store(2u, std::memory_order_release);
+        }
+
+        (void)::flock(fd, LOCK_UN);
+#endif
+    }
+
+    void close_res() noexcept {
+#ifdef _WIN32
+        if (handle) {
+            ::CloseHandle(handle);
+            handle = nullptr;
+        }
+#else
+        if (block) {
+            (void)::munmap(block, sizeof(ShmRobustMutexBlock));
+            block = nullptr;
+        }
+        if (fd >= 0) {
+            ::close(fd);
+            fd = -1;
+        }
+#endif
+    }
+};
+
+CShmRobustMutex::CShmRobustMutex(const std::string& name)
+    : impl_(std::make_unique<Impl>(name)) {}
+
+CShmRobustMutex::~CShmRobustMutex() noexcept = default;
+CShmRobustMutex::CShmRobustMutex(CShmRobustMutex&& other) noexcept = default;
+CShmRobustMutex& CShmRobustMutex::operator=(CShmRobustMutex&& other) noexcept = default;
+
+void CShmRobustMutex::set_recovery_callback(RecoveryCallback cb) {
+    if (impl_) impl_->on_recover = std::move(cb);
+}
+
+void CShmRobustMutex::lock() {
+    (void)lock_and_check_recovered();
+}
+
+bool CShmRobustMutex::lock_and_check_recovered() {
+    if (!impl_) throw std::runtime_error("CShmRobustMutex: moved-from mutex");
+#ifdef _WIN32
+    if (!impl_->handle) throw std::runtime_error("CShmRobustMutex: mutex handle is not open");
+    const DWORD rc = ::WaitForSingleObject(impl_->handle, INFINITE);
+    if (rc == WAIT_OBJECT_0) {
+        impl_->record_normal_lock();
+        return false;
+    }
+    if (rc == WAIT_ABANDONED) {
+        impl_->record_recovered_lock(-1);
+        return true;
+    }
+    throw std::runtime_error("CShmRobustMutex: WaitForSingleObject failed");
+#else
+    if (!impl_->block) throw std::runtime_error("CShmRobustMutex: shared mutex is not mapped");
+    const int rc = ::pthread_mutex_lock(&impl_->block->mtx);
+    return impl_->handle_posix_lock_result(rc, "pthread_mutex_lock");
+#endif
+}
+
+bool CShmRobustMutex::try_lock() {
+    bool recovered = false;
+    return try_lock_and_check_recovered(recovered);
+}
+
+bool CShmRobustMutex::try_lock_and_check_recovered(bool& out_recovered) {
+    out_recovered = false;
+    if (!impl_) return false;
+#ifdef _WIN32
+    if (!impl_->handle) return false;
+    const DWORD rc = ::WaitForSingleObject(impl_->handle, 0);
+    if (rc == WAIT_OBJECT_0) {
+        impl_->record_normal_lock();
+        return true;
+    }
+    if (rc == WAIT_ABANDONED) {
+        impl_->record_recovered_lock(-1);
+        out_recovered = true;
+        return true;
+    }
+    return false;
+#else
+    if (!impl_->block) return false;
+    const int rc = ::pthread_mutex_trylock(&impl_->block->mtx);
+    if (rc == EBUSY) return false;
+    out_recovered = impl_->handle_posix_lock_result(rc, "pthread_mutex_trylock");
+    return true;
+#endif
+}
+
+bool CShmRobustMutex::try_lock_for_ns(int64_t timeout_ns) {
+    bool recovered = false;
+    return try_lock_for_ns_and_check_recovered(timeout_ns, recovered);
+}
+
+bool CShmRobustMutex::try_lock_for_ns_and_check_recovered(int64_t timeout_ns, bool& out_recovered) {
+    out_recovered = false;
+    if (!impl_) return false;
+    if (timeout_ns <= 0) {
+        return try_lock_and_check_recovered(out_recovered);
+    }
+#ifdef _WIN32
+    if (!impl_->handle) return false;
+    int64_t ms = timeout_ns / 1000000LL;
+    if (ms <= 0) ms = 1;
+    const DWORD wait_ms = (ms >= static_cast<int64_t>(INFINITE - 1))
+                              ? static_cast<DWORD>(INFINITE - 1)
+                              : static_cast<DWORD>(ms);
+    const DWORD rc = ::WaitForSingleObject(impl_->handle, wait_ms);
+    if (rc == WAIT_OBJECT_0) {
+        impl_->record_normal_lock();
+        return true;
+    }
+    if (rc == WAIT_ABANDONED) {
+        impl_->record_recovered_lock(-1);
+        out_recovered = true;
+        return true;
+    }
+    return false;
+#else
+    if (!impl_->block) return false;
+    struct timespec abs_ts{};
+    if (::clock_gettime(CLOCK_REALTIME, &abs_ts) != 0) {
+        throw std::runtime_error("CShmRobustMutex: clock_gettime failed");
+    }
+    const int64_t add_sec = timeout_ns / 1000000000LL;
+    const int64_t add_nsec = timeout_ns % 1000000000LL;
+    abs_ts.tv_sec += static_cast<time_t>(add_sec);
+    abs_ts.tv_nsec += static_cast<long>(add_nsec);
+    if (abs_ts.tv_nsec >= 1000000000L) {
+        abs_ts.tv_sec += 1;
+        abs_ts.tv_nsec -= 1000000000L;
+    }
+    const int rc = ::pthread_mutex_timedlock(&impl_->block->mtx, &abs_ts);
+    if (rc == ETIMEDOUT) return false;
+    out_recovered = impl_->handle_posix_lock_result(rc, "pthread_mutex_timedlock");
+    return true;
+#endif
+}
+
+void CShmRobustMutex::unlock() noexcept {
+    if (!impl_) return;
+#ifdef _WIN32
+    if (impl_->handle) {
+        ::ReleaseMutex(impl_->handle);
+    }
+#else
+    if (impl_->block) {
+        impl_->block->owner_pid.store(0, std::memory_order_relaxed);
+        (void)::pthread_mutex_unlock(&impl_->block->mtx);
+    }
+#endif
+}
+
+bool CShmRobustMutex::was_recovered() const noexcept {
+    return impl_ ? impl_->last_recovered.load(std::memory_order_relaxed) : false;
+}
+
+int64_t CShmRobustMutex::last_dead_owner_pid() const noexcept {
+    return impl_ ? impl_->last_dead_pid.load(std::memory_order_relaxed) : 0;
+}
+
+uint64_t CShmRobustMutex::recovery_count() const noexcept {
+    if (!impl_) return 0;
+#ifdef _WIN32
+    return impl_->local_recovery_count.load(std::memory_order_relaxed);
+#else
+    return impl_->block ? impl_->block->recovery_count.load(std::memory_order_relaxed)
+                        : impl_->local_recovery_count.load(std::memory_order_relaxed);
+#endif
+}
+
+const std::string& CShmRobustMutex::name() const noexcept {
+    static const std::string kEmpty;
+    return impl_ ? impl_->raw_name : kEmpty;
+}
+
+bool CShmRobustMutex::remove(const std::string& name) noexcept {
+#ifdef _WIN32
+    (void)name;
+    return true;
+#else
+    const std::string san = sanitize_name(name);
+    if (san.empty()) return false;
+    const std::string shm_p = "/dss_rmtx_" + san;
+    return (::shm_unlink(shm_p.c_str()) == 0 || errno == ENOENT);
+#endif
+}
+
+int64_t CShmRobustMutex::current_pid() noexcept {
+#ifdef _WIN32
+    return static_cast<int64_t>(::GetCurrentProcessId());
+#else
+    return static_cast<int64_t>(::getpid());
+#endif
+}
+
+std::string CShmRobustMutex::sanitize_name(const std::string& raw) {
+    std::string out;
+    out.reserve(raw.size());
+    for (unsigned char c : raw) {
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.') {
+            out.push_back(static_cast<char>(c));
+        } else {
+            out.push_back('_');
+        }
+    }
+    if (out.size() > 180) out.resize(180);
+    return out;
+}
+
+} // namespace DSS

@@ -1,0 +1,16 @@
+* text=auto
+
+# C/C++, CMake, Python, C#, IDL/XML use LF consistently across Windows & Linux VM
+*.h            text eol=lf
+*.hpp          text eol=lf
+*.cpp          text eol=lf
+*.c            text eol=lf
+*.py           text eol=lf
+*.cs           text eol=lf
+*.idl          text eol=lf
+*.xml          text eol=lf
+*.md           text eol=lf
+CMakeLists.txt text eol=lf
+
+# Windows batch scripts use CRLF
+*.bat          text eol=crlf
