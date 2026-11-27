@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 # DSS Shared Memory Multi-Language Library
 
 C++17 PIMPL 기반의 공유 라이브러리(`libdss_core.so` / `dss_core.dll`)와 Python · C# 바인딩, IDL/XML 스태틱 코드 생성기를 포함한 DSS 공유메모리 저장소 프로젝트입니다.
@@ -85,3 +86,6 @@ python3 tools/dss_idl_gen.py ./schemas_dir -o generated_types.hpp -v
 ```bash
 git diff <이전_태그>..HEAD -- include/
 ```
+=======
+# DynamicType
+>>>>>>> 1ea450672061f22dbd4adb7b69152138a946deac
