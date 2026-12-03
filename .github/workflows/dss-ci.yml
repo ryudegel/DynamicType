@@ -12,18 +12,18 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - name: Install Boost (Linux)
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libboost-dev
-      - name: Install Boost (Windows)
-        if: runner.os == 'Windows'
-        run: vcpkg install boost-interprocess:x64-windows boost-multi-index:x64-windows
+      - name: Fetch Boost headers
+        shell: bash
+        run: |
+          curl -fL --retry 3 https://archives.boost.io/release/1.88.0/source/boost_1_88_0.tar.gz -o boost.tar.gz
+          mkdir boost-headers
+          tar -xzf boost.tar.gz -C boost-headers --strip-components=1 boost_1_88_0/boost
       - name: Configure Linux
         if: runner.os == 'Linux'
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS=-Werror
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS=-Werror -DDSS_BOOST_INCLUDE_DIR=boost-headers
       - name: Configure Windows
         if: runner.os == 'Windows'
-        run: cmake -S . -B build -A x64 "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake"
+        run: cmake -S . -B build -A x64 -DDSS_BOOST_INCLUDE_DIR=boost-headers
       - name: Build
         run: cmake --build build --config Release --parallel 2
       - name: Test and benchmark
