@@ -46,3 +46,11 @@ target_link_libraries(dss_cli PRIVATE dss_core)
 
 add_executable(dss_bench bench.cpp)
 target_link_libraries(dss_bench PRIVATE dss_core)
+
+add_executable(dss_bench_store tests/bench_store.cpp)
+target_link_libraries(dss_bench_store PRIVATE dss_core)
+
+enable_testing()
+add_test(NAME dss_regression COMMAND verify_all_rules)
+add_test(NAME dss_store_baseline COMMAND dss_bench_store)
+set_tests_properties(dss_regression dss_store_baseline PROPERTIES RUN_SERIAL TRUE TIMEOUT 180)
