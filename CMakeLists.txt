@@ -14,7 +14,17 @@ endif()
 
 # Boost headers are ONLY required to compile src/DssShmDataStore.cpp inside dss_core.
 # User applications linking against dss_core do NOT require Boost headers!
-find_package(Boost QUIET)
+set(DSS_BOOST_INCLUDE_DIR "" CACHE PATH "Directory containing boost/version.hpp")
+if(NOT DSS_BOOST_INCLUDE_DIR)
+    find_path(DSS_BOOST_HEADERS_AUTO NAMES boost/version.hpp)
+    set(DSS_BOOST_INCLUDE_DIR "${DSS_BOOST_HEADERS_AUTO}")
+endif()
+foreach(header boost/version.hpp boost/interprocess/managed_shared_memory.hpp boost/multi_index_container.hpp)
+    if(NOT EXISTS "${DSS_BOOST_INCLUDE_DIR}/${header}")
+        message(FATAL_ERROR "Missing ${header}; set DSS_BOOST_INCLUDE_DIR to the Boost header root")
+    endif()
+endforeach()
+message(STATUS "Boost headers only: ${DSS_BOOST_INCLUDE_DIR}")
 
 add_library(dss_core SHARED
     src/CShmRobustMutex.cpp
@@ -27,9 +37,8 @@ add_library(dss_core SHARED
 )
 target_compile_definitions(dss_core PRIVATE DSS_CORE_EXPORTS)
 target_include_directories(dss_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-if(Boost_FOUND)
-    target_include_directories(dss_core PRIVATE ${Boost_INCLUDE_DIRS})
-endif()
+target_include_directories(dss_core SYSTEM PRIVATE "${DSS_BOOST_INCLUDE_DIR}")
+target_compile_definitions(dss_core PRIVATE BOOST_ALL_NO_LIB)
 if(WIN32)
     target_compile_definitions(dss_core PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
     target_link_libraries(dss_core PRIVATE ws2_32)
