@@ -73,8 +73,14 @@ endif()
 
 add_executable(dss_bench_store_scale tests/bench_store_scale.cpp)
 target_link_libraries(dss_bench_store_scale PRIVATE dss_core)
-add_test(NAME dss_store_scale_100k COMMAND dss_bench_store_scale 100000 256)
-set_tests_properties(dss_store_scale_100k PROPERTIES RUN_SERIAL TRUE TIMEOUT 180)
+foreach(n IN ITEMS 10000 100000 1000000)
+    foreach(cond IN ITEMS 0 1 2 3 4)
+        add_test(NAME dss_store_${n}_cond${cond}
+                 COMMAND dss_bench_store_scale ${n} 256 ${cond})
+        set_tests_properties(dss_store_${n}_cond${cond}
+                             PROPERTIES RUN_SERIAL TRUE TIMEOUT 600)
+    endforeach()
+endforeach()
 
 add_executable(dss_verify_umaa tests/verify_umaa.cpp)
 target_link_libraries(dss_verify_umaa PRIVATE dss_core)
