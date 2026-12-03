@@ -26,10 +26,30 @@ jobs:
         run: cmake -S . -B build -A x64 -DDSS_BOOST_INCLUDE_DIR=boost-headers
       - name: Build
         run: cmake --build build --config Release --parallel 2
+      - name: Verify Linux binary dependencies
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          readelf -d build/libdss_core.so | tee dependencies.txt
+          if grep -iE 'NEEDED.*boost' dependencies.txt; then exit 1; fi
+          ldd build/libdss_core.so
+      - name: Verify Windows binary dependencies
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $dump = Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          if (!$dump) { throw "dumpbin not found" }
+          $deps = & $dump.FullName /DEPENDENTS build/Release/dss_core.dll
+          if ($LASTEXITCODE -ne 0) { throw "dumpbin failed" }
+          $deps | Tee-Object -FilePath dependencies.txt
+          if ($deps -match '(?i)boost.*\.dll') { throw "Boost DLL dependency found" }
       - name: Test and benchmark
         run: ctest --test-dir build -C Release -V --output-on-failure
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: test-log-${{ matrix.os }}
-          path: build/Testing/Temporary/LastTest.log
+          path: |
+            build/Testing/Temporary/LastTest.log
+            dependencies.txt
