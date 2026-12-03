@@ -470,6 +470,10 @@ struct CDynamicInstance::Impl {
             return nullptr;
         }
 
+        if (depth == 0) {
+            reg.freeze_type(td->fq_name);
+        }
+
         auto inst = std::make_shared<CDynamicInstance>();
         inst->schema = td;
         Impl& dst = *inst->impl_;

@@ -15,6 +15,7 @@
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <mutex>
 #include <sstream>
 #include <stdexcept>
 #include <unordered_set>
@@ -238,6 +239,7 @@ public:
     bool load_idl_file(const fs::path& idl_path) { return load_file(idl_path); }
 
     bool load_xml_string(std::string_view xml_content) {
+        hit_frozen_error_ = false;
         MiniXmlNode root = parse_xml_document(xml_content);
         for (const auto& child : root.children) {
             if (child.tag == "types" || child.tag == "dds") {
@@ -245,11 +247,420 @@ public:
             }
         }
         resolve_all_inheritance();
-        return true;
+        return !hit_frozen_error_;
     }
 
     bool load_idl_string(std::string_view idl_content, const fs::path& current_file_dir = ".") {
+        hit_frozen_error_ = false;
         parse_idl_document(idl_content, current_file_dir);
+        resolve_all_inheritance();
+        return !hit_frozen_error_;
+    }
+
+    static std::string extract_short_name(const std::string& fq_name) {
+        auto pos = fq_name.rfind("::");
+        return (pos != std::string::npos) ? fq_name.substr(pos + 2) : fq_name;
+    }
+
+    static std::string extract_scope(const std::string& fq_name) {
+        auto pos = fq_name.rfind("::");
+        return (pos != std::string::npos) ? fq_name.substr(0, pos) : std::string{};
+    }
+
+    TypeDescriptor* get_mutable_type(const std::string& fq_name) {
+        if (fq_name.empty()) return nullptr;
+        std::string norm = normalize_fqn(fq_name);
+        auto it = types_.find(norm);
+        if (it != types_.end()) return &it->second;
+        std::string short_target = extract_short_name(norm);
+        auto sit = short_name_to_fqn_.find(short_target);
+        if (sit != short_name_to_fqn_.end()) {
+            auto tit = types_.find(sit->second);
+            if (tit != types_.end()) return &tit->second;
+        }
+        return nullptr;
+    }
+
+    bool is_type_frozen(const std::string& fq_name) const noexcept {
+        const TypeDescriptor* td = get_type(fq_name);
+        std::string key = td ? td->fq_name : normalize_fqn(fq_name);
+        if (key.empty()) return false;
+        std::lock_guard<std::mutex> lg(freeze_mtx_);
+        return frozen_types_.count(key) > 0;
+    }
+
+    void freeze_recursive_locked(const std::string& fq_name, int depth) const {
+        if (depth > 32 || fq_name.empty()) return;
+        const TypeDescriptor* td = get_type(fq_name);
+        if (!td) return;
+        if (!frozen_types_.insert(td->fq_name).second) return;
+
+        if (!td->base_type.empty()) {
+            freeze_recursive_locked(td->base_type, depth + 1);
+        }
+        if (td->category == TypeDescriptor::Category::TYPEDEF) {
+            if (!td->typedef_target.non_basic_type_name.empty()) {
+                freeze_recursive_locked(td->typedef_target.non_basic_type_name, depth + 1);
+            }
+        } else if (td->category == TypeDescriptor::Category::UNION) {
+            if (!td->union_discriminator.non_basic_type_name.empty()) {
+                freeze_recursive_locked(td->union_discriminator.non_basic_type_name, depth + 1);
+            }
+        }
+        for (size_t i = 0; i < td->members.size(); ++i) {
+            if (!td->members[i].non_basic_type_name.empty()) {
+                freeze_recursive_locked(td->members[i].non_basic_type_name, depth + 1);
+            }
+            if (i < td->resolved_members.size() && !td->resolved_members[i].non_basic_type_name.empty()) {
+                freeze_recursive_locked(td->resolved_members[i].non_basic_type_name, depth + 1);
+            }
+        }
+    }
+
+    bool freeze_type(const std::string& fq_type_name) const {
+        const TypeDescriptor* td = get_type(fq_type_name);
+        if (!td) return false;
+        std::lock_guard<std::mutex> lg(freeze_mtx_);
+        freeze_recursive_locked(td->fq_name, 0);
+        return true;
+    }
+
+    static void hash_u64(uint64_t& h, uint64_t v) noexcept {
+        for (int i = 0; i < 8; ++i) {
+            h ^= static_cast<uint8_t>((v >> (i * 8)) & 0xFFu);
+            h *= 1099511628211ULL;
+        }
+    }
+
+    static void hash_str(uint64_t& h, const std::string& s) noexcept {
+        hash_u64(h, static_cast<uint64_t>(s.size()));
+        for (unsigned char c : s) {
+            h ^= c;
+            h *= 1099511628211ULL;
+        }
+    }
+
+    void hash_member_recursive(uint64_t& h,
+                               const MemberDescriptor& raw_m,
+                               const MemberDescriptor& res_m,
+                               std::unordered_set<std::string>& active_stack,
+                               int depth) const
+    {
+        hash_str(h, raw_m.name);
+        hash_u64(h, static_cast<uint64_t>(res_m.kind));
+        hash_u64(h, raw_m.is_key ? 1ULL : 0ULL);
+        hash_u64(h, raw_m.is_cond ? 1ULL : 0ULL);
+        hash_u64(h, raw_m.is_optional ? 1ULL : 0ULL);
+        hash_u64(h, static_cast<uint64_t>(static_cast<int64_t>(res_m.string_max_length)));
+        hash_u64(h, static_cast<uint64_t>(static_cast<int64_t>(res_m.sequence_max_length)));
+        hash_u64(h, static_cast<uint64_t>(res_m.array_dimensions.size()));
+        for (uint32_t d : res_m.array_dimensions) {
+            hash_u64(h, static_cast<uint64_t>(d));
+        }
+        if (res_m.kind == FieldKind::STRUCT || res_m.kind == FieldKind::UNION || res_m.kind == FieldKind::ENUM) {
+            const TypeDescriptor* sub_td = get_type(res_m.non_basic_type_name);
+            if (sub_td) {
+                hash_type_recursive(h, *sub_td, active_stack, depth + 1);
+            } else {
+                hash_str(h, res_m.non_basic_type_name);
+            }
+        }
+    }
+
+    void hash_type_recursive(uint64_t& h,
+                             const TypeDescriptor& td,
+                             std::unordered_set<std::string>& active_stack,
+                             int depth) const
+    {
+        if (depth > 32) return;
+        hash_u64(h, static_cast<uint64_t>(td.category));
+        if (!active_stack.insert(td.fq_name).second) {
+            hash_str(h, td.fq_name);
+            return;
+        }
+        if (td.category == TypeDescriptor::Category::STRUCT) {
+            hash_u64(h, static_cast<uint64_t>(td.members.size()));
+            for (size_t i = 0; i < td.members.size(); ++i) {
+                MemberDescriptor res = (i < td.resolved_members.size())
+                                           ? td.resolved_members[i]
+                                           : resolve_typedef(td.members[i]);
+                hash_member_recursive(h, td.members[i], res, active_stack, depth);
+            }
+        } else if (td.category == TypeDescriptor::Category::UNION) {
+            MemberDescriptor disc_res = resolve_typedef(td.union_discriminator);
+            hash_u64(h, static_cast<uint64_t>(disc_res.kind));
+            hash_u64(h, static_cast<uint64_t>(td.members.size()));
+            for (size_t i = 0; i < td.members.size(); ++i) {
+                const auto& m = td.members[i];
+                hash_u64(h, m.is_default_case ? 1ULL : 0ULL);
+                hash_u64(h, static_cast<uint64_t>(m.case_discriminators.size()));
+                for (int32_t c : m.case_discriminators) {
+                    hash_u64(h, static_cast<uint64_t>(static_cast<int64_t>(c)));
+                }
+                MemberDescriptor res = (i < td.resolved_members.size())
+                                           ? td.resolved_members[i]
+                                           : resolve_typedef(m);
+                hash_member_recursive(h, m, res, active_stack, depth);
+            }
+        } else if (td.category == TypeDescriptor::Category::ENUM) {
+            hash_u64(h, static_cast<uint64_t>(td.enumerators.size()));
+            for (const auto& e : td.enumerators) {
+                hash_str(h, e.name);
+                hash_u64(h, static_cast<uint64_t>(static_cast<int64_t>(e.value)));
+            }
+        } else if (td.category == TypeDescriptor::Category::TYPEDEF) {
+            MemberDescriptor res = resolve_typedef(td.typedef_target);
+            hash_member_recursive(h, td.typedef_target, res, active_stack, depth);
+        }
+        active_stack.erase(td.fq_name);
+    }
+
+    uint64_t compute_type_hash(const std::string& fq_type_name) const {
+        const TypeDescriptor* td = get_type(fq_type_name);
+        if (!td) return 0;
+        uint64_t h = 14695981039346656037ULL;
+        std::unordered_set<std::string> stack;
+        hash_type_recursive(h, *td, stack, 0);
+        return (h == 0) ? 1ULL : h;
+    }
+
+    bool check_editable(const TypeDescriptor* td, const std::string& requested_name, const char* op_name) const {
+        if (!td) {
+            std::cerr << "  [DSS ERROR] " << op_name << ": type '" << requested_name << "' not found.\n";
+            return false;
+        }
+        if (is_type_frozen(td->fq_name)) {
+            std::cerr << "  [DSS ERROR] " << op_name << ": type '" << td->fq_name
+                      << "' is frozen (registered to SHM or instantiated) and cannot be modified.\n";
+            return false;
+        }
+        return true;
+    }
+
+    static void refresh_indices(TypeDescriptor& td) {
+        td.key_member_indices.clear();
+        td.cond_member_indices.clear();
+        for (size_t i = 0; i < td.members.size(); ++i) {
+            if (td.members[i].is_key) td.key_member_indices.push_back(i);
+            if (td.members[i].is_cond) td.cond_member_indices.push_back(i);
+        }
+    }
+
+    bool create_struct(const std::string& fq_name, const std::string& base_type) {
+        std::string norm = normalize_fqn(fq_name);
+        if (norm.empty()) return false;
+        if (types_.count(norm)) {
+            std::cerr << "  [DSS ERROR] create_struct: type '" << norm << "' already exists.\n";
+            return false;
+        }
+        TypeDescriptor td;
+        td.category = TypeDescriptor::Category::STRUCT;
+        td.fq_name = norm;
+        td.short_name = extract_short_name(norm);
+        if (!base_type.empty()) {
+            td.base_type = resolve_type_fqn(base_type, extract_scope(norm));
+        }
+        short_name_to_fqn_[td.short_name] = td.fq_name;
+        types_[td.fq_name] = std::move(td);
+        own_members_cache_[norm] = {};
+        resolve_all_inheritance();
+        return true;
+    }
+
+    bool create_enum(const std::string& fq_name, const std::vector<EnumEnumerator>& enumerators) {
+        std::string norm = normalize_fqn(fq_name);
+        if (norm.empty()) return false;
+        if (types_.count(norm)) {
+            std::cerr << "  [DSS ERROR] create_enum: type '" << norm << "' already exists.\n";
+            return false;
+        }
+        TypeDescriptor td;
+        td.category = TypeDescriptor::Category::ENUM;
+        td.fq_name = norm;
+        td.short_name = extract_short_name(norm);
+        std::string scope = extract_scope(norm);
+        td.enumerators = enumerators;
+        for (const auto& e : td.enumerators) {
+            enum_value_map_[e.name] = e.value;
+            enum_value_map_[join_scope(scope, e.name)] = e.value;
+            enum_value_map_[norm + "::" + e.name] = e.value;
+        }
+        short_name_to_fqn_[td.short_name] = td.fq_name;
+        types_[td.fq_name] = std::move(td);
+        resolve_all_inheritance();
+        return true;
+    }
+
+    bool add_enumerator(const std::string& fq_enum_name, const std::string& enumerator_name, int32_t value) {
+        TypeDescriptor* td = get_mutable_type(fq_enum_name);
+        if (!check_editable(td, fq_enum_name, "add_enumerator")) return false;
+        if (td->category != TypeDescriptor::Category::ENUM || enumerator_name.empty()) return false;
+        for (const auto& e : td->enumerators) {
+            if (e.name == enumerator_name) return false;
+        }
+        td->enumerators.push_back(EnumEnumerator{enumerator_name, value});
+        std::string scope = extract_scope(td->fq_name);
+        enum_value_map_[enumerator_name] = value;
+        enum_value_map_[join_scope(scope, enumerator_name)] = value;
+        enum_value_map_[td->fq_name + "::" + enumerator_name] = value;
+        return true;
+    }
+
+    bool create_typedef(const std::string& fq_name, const MemberDescriptor& target) {
+        std::string norm = normalize_fqn(fq_name);
+        if (norm.empty()) return false;
+        if (types_.count(norm)) {
+            std::cerr << "  [DSS ERROR] create_typedef: type '" << norm << "' already exists.\n";
+            return false;
+        }
+        TypeDescriptor td;
+        td.category = TypeDescriptor::Category::TYPEDEF;
+        td.fq_name = norm;
+        td.short_name = extract_short_name(norm);
+        td.typedef_target = target;
+        td.typedef_target.name = td.short_name;
+        if (!td.typedef_target.non_basic_type_name.empty()) {
+            td.typedef_target.non_basic_type_name = resolve_type_fqn(td.typedef_target.non_basic_type_name, extract_scope(norm));
+        }
+        short_name_to_fqn_[td.short_name] = td.fq_name;
+        types_[td.fq_name] = std::move(td);
+        resolve_all_inheritance();
+        return true;
+    }
+
+    bool remove_type(const std::string& fq_name) {
+        TypeDescriptor* td = get_mutable_type(fq_name);
+        if (!check_editable(td, fq_name, "remove_type")) return false;
+        std::string exact_fq = td->fq_name;
+        std::string short_n = td->short_name;
+        types_.erase(exact_fq);
+        own_members_cache_.erase(exact_fq);
+        auto sit = short_name_to_fqn_.find(short_n);
+        if (sit != short_name_to_fqn_.end() && sit->second == exact_fq) {
+            short_name_to_fqn_.erase(sit);
+        }
+        resolve_all_inheritance();
+        return true;
+    }
+
+    bool add_member(const std::string& fq_type_name, const MemberDescriptor& member) {
+        TypeDescriptor* td = get_mutable_type(fq_type_name);
+        if (!check_editable(td, fq_type_name, "add_member")) return false;
+        if (td->category != TypeDescriptor::Category::STRUCT) {
+            std::cerr << "  [DSS ERROR] add_member: type '" << td->fq_name << "' is not a STRUCT.\n";
+            return false;
+        }
+        if (member.name.empty()) {
+            std::cerr << "  [DSS ERROR] add_member: member name must not be empty.\n";
+            return false;
+        }
+        for (const auto& existing : td->members) {
+            if (existing.name == member.name) {
+                std::cerr << "  [DSS ERROR] add_member: member '" << member.name
+                          << "' already exists in '" << td->fq_name << "'.\n";
+                return false;
+            }
+        }
+        MemberDescriptor m = member;
+        std::string scope = extract_scope(td->fq_name);
+        if (!m.non_basic_type_name.empty()) {
+            m.non_basic_type_name = resolve_type_fqn(m.non_basic_type_name, scope);
+        }
+        if (own_members_cache_.count(td->fq_name)) {
+            own_members_cache_[td->fq_name].push_back(m);
+        }
+        td->members.push_back(std::move(m));
+        refresh_indices(*td);
+        resolve_all_inheritance();
+        return true;
+    }
+
+    bool update_member(const std::string& fq_type_name,
+                       const std::string& member_name,
+                       const MemberDescriptor& updated_member)
+    {
+        TypeDescriptor* td = get_mutable_type(fq_type_name);
+        if (!check_editable(td, fq_type_name, "update_member")) return false;
+        if (td->category != TypeDescriptor::Category::STRUCT) return false;
+
+        int idx = td->find_member_index(member_name);
+        if (idx < 0) {
+            std::cerr << "  [DSS ERROR] update_member: member '" << member_name
+                      << "' not found in '" << td->fq_name << "'.\n";
+            return false;
+        }
+        MemberDescriptor m = updated_member;
+        if (m.name.empty()) m.name = member_name;
+        if (m.name != member_name) {
+            if (td->find_member_index(m.name) >= 0) {
+                std::cerr << "  [DSS ERROR] update_member: target member name '" << m.name
+                          << "' already exists in '" << td->fq_name << "'.\n";
+                return false;
+            }
+        }
+        std::string scope = extract_scope(td->fq_name);
+        if (!m.non_basic_type_name.empty()) {
+            m.non_basic_type_name = resolve_type_fqn(m.non_basic_type_name, scope);
+        }
+        if (auto oit = own_members_cache_.find(td->fq_name); oit != own_members_cache_.end()) {
+            for (auto& om : oit->second) {
+                if (om.name == member_name) { om = m; break; }
+            }
+        }
+        td->members[static_cast<size_t>(idx)] = std::move(m);
+        refresh_indices(*td);
+        resolve_all_inheritance();
+        return true;
+    }
+
+    bool remove_member(const std::string& fq_type_name, const std::string& member_name) {
+        TypeDescriptor* td = get_mutable_type(fq_type_name);
+        if (!check_editable(td, fq_type_name, "remove_member")) return false;
+        if (td->category != TypeDescriptor::Category::STRUCT) return false;
+
+        int idx = td->find_member_index(member_name);
+        if (idx < 0) {
+            std::cerr << "  [DSS ERROR] remove_member: member '" << member_name
+                      << "' not found in '" << td->fq_name << "'.\n";
+            return false;
+        }
+        if (auto oit = own_members_cache_.find(td->fq_name); oit != own_members_cache_.end()) {
+            auto& vec = oit->second;
+            vec.erase(std::remove_if(vec.begin(), vec.end(), [&](const MemberDescriptor& om) {
+                return om.name == member_name;
+            }), vec.end());
+        }
+        td->members.erase(td->members.begin() + idx);
+        refresh_indices(*td);
+        resolve_all_inheritance();
+        return true;
+    }
+
+    bool set_member_flag(const std::string& fq_type_name,
+                         const std::string& member_name,
+                         int flag_kind,
+                         bool flag_val)
+    {
+        TypeDescriptor* td = get_mutable_type(fq_type_name);
+        if (!check_editable(td, fq_type_name, "set_member_flag")) return false;
+        if (td->category != TypeDescriptor::Category::STRUCT) return false;
+        int idx = td->find_member_index(member_name);
+        if (idx < 0) {
+            std::cerr << "  [DSS ERROR] Member '" << member_name << "' not found in '" << td->fq_name << "'.\n";
+            return false;
+        }
+        auto apply_flag = [&](MemberDescriptor& m) {
+            if (flag_kind == 0) m.is_key = flag_val;
+            else if (flag_kind == 1) m.is_cond = flag_val;
+            else if (flag_kind == 2) m.is_optional = flag_val;
+        };
+        apply_flag(td->members[static_cast<size_t>(idx)]);
+        if (auto oit = own_members_cache_.find(td->fq_name); oit != own_members_cache_.end()) {
+            for (auto& om : oit->second) {
+                if (om.name == member_name) { apply_flag(om); break; }
+            }
+        }
+        refresh_indices(*td);
         resolve_all_inheritance();
         return true;
     }
@@ -561,6 +972,10 @@ private:
     std::unordered_map<std::string, std::string> short_const_to_val_;
     std::unordered_map<std::string, int32_t> enum_value_map_;
     std::unordered_set<std::string> inheritance_resolved_;
+    std::unordered_map<std::string, std::vector<MemberDescriptor>> own_members_cache_;
+    mutable std::mutex freeze_mtx_;
+    mutable std::unordered_set<std::string> frozen_types_;
+    bool hit_frozen_error_ = false;
 
     static void write_str(std::ostream& os, const std::string& s) {
         uint32_t len = static_cast<uint32_t>(s.size());
@@ -976,6 +1391,11 @@ private:
         if (short_name.empty()) return;
         std::string fq_name = join_scope(scope, short_name);
 
+        if (is_type_frozen(fq_name)) {
+            std::cerr << "  [DSS ERROR] Cannot redefine frozen XML struct '" << fq_name << "'\n";
+            hit_frozen_error_ = true;
+            return;
+        }
         if (auto it = types_.find(fq_name); it != types_.end() && !it->second.members.empty()) {
             return;
         }
@@ -1364,8 +1784,18 @@ private:
                     }
                     if (pos < tok.size() && tok[pos] == "}") ++pos;
                 }
-                short_name_to_fqn_[td.short_name] = td.fq_name;
-                types_[td.fq_name] = std::move(td);
+                if (is_type_frozen(td.fq_name)) {
+                    std::cerr << "  [DSS ERROR] Cannot redefine frozen enum '" << td.fq_name << "'\n";
+                    hit_frozen_error_ = true;
+                } else {
+                    if (is_type_frozen(td.fq_name)) {
+                        std::cerr << "  [DSS ERROR] Cannot redefine frozen type '" << td.fq_name << "'\n";
+                        hit_frozen_error_ = true;
+                    } else {
+                        short_name_to_fqn_[td.short_name] = td.fq_name;
+                        types_[td.fq_name] = std::move(td);
+                    }
+                }
             } else if (tok[pos] == "typedef") {
                 ++pos;
                 TypeDescriptor td;
@@ -1375,8 +1805,13 @@ private:
                 td.fq_name = join_scope(scope, td.short_name);
                 td.typedef_target = std::move(target);
                 if (!td.short_name.empty()) {
-                    short_name_to_fqn_[td.short_name] = td.fq_name;
-                    types_[td.fq_name] = std::move(td);
+                    if (is_type_frozen(td.fq_name)) {
+                        std::cerr << "  [DSS ERROR] Cannot redefine frozen type '" << td.fq_name << "'\n";
+                        hit_frozen_error_ = true;
+                    } else {
+                        short_name_to_fqn_[td.short_name] = td.fq_name;
+                        types_[td.fq_name] = std::move(td);
+                    }
                 }
             } else if (tok[pos] == "union") {
                 ++pos;
@@ -1436,8 +1871,13 @@ private:
                         }
                     }
                     if (pos < tok.size() && tok[pos] == "}") ++pos;
-                    short_name_to_fqn_[td.short_name] = td.fq_name;
-                    types_[td.fq_name] = std::move(td);
+                    if (is_type_frozen(td.fq_name)) {
+                        std::cerr << "  [DSS ERROR] Cannot redefine frozen type '" << td.fq_name << "'\n";
+                        hit_frozen_error_ = true;
+                    } else {
+                        short_name_to_fqn_[td.short_name] = td.fq_name;
+                        types_[td.fq_name] = std::move(td);
+                    }
                 }
             } else if (tok[pos] == "struct" || tok[pos] == "valuetype") {
                 ++pos;
@@ -1517,8 +1957,13 @@ private:
                         }
                     }
                     if (pos < tok.size() && tok[pos] == "}") ++pos;
-                    short_name_to_fqn_[td.short_name] = td.fq_name;
-                    types_[td.fq_name] = std::move(td);
+                    if (is_type_frozen(td.fq_name)) {
+                        std::cerr << "  [DSS ERROR] Cannot redefine frozen type '" << td.fq_name << "'\n";
+                        hit_frozen_error_ = true;
+                    } else {
+                        short_name_to_fqn_[td.short_name] = td.fq_name;
+                        types_[td.fq_name] = std::move(td);
+                    }
                 }
             } else {
                 ++pos;
@@ -1696,6 +2141,10 @@ private:
 
     void resolve_inheritance_for(const std::string& fq_name, int depth = 0) {
         if (depth > 32 || inheritance_resolved_.count(fq_name)) return;
+        if (is_type_frozen(fq_name)) {
+            inheritance_resolved_.insert(fq_name);
+            return;
+        }
 
         auto it = types_.find(fq_name);
         if (it == types_.end()) return;
@@ -1727,8 +2176,12 @@ private:
             resolve_inheritance_for(td.base_type, depth + 1);
             const TypeDescriptor* parent = get_type(td.base_type);
             if (parent && parent->category == TypeDescriptor::Category::STRUCT) {
+                if (own_members_cache_.find(fq_name) == own_members_cache_.end()) {
+                    own_members_cache_[fq_name] = td.members;
+                }
+                const auto& own_mems = own_members_cache_[fq_name];
                 std::vector<MemberDescriptor> merged = parent->members;
-                for (const auto& child_mem : td.members) {
+                for (const auto& child_mem : own_mems) {
                     bool exists = false;
                     for (const auto& pm : merged) {
                         if (pm.name == child_mem.name) { exists = true; break; }
@@ -1750,6 +2203,7 @@ private:
 
     void rebuild_resolved_member_cache() {
         for (auto& [fq, td] : types_) {
+            if (is_type_frozen(fq)) continue;
             td.member_index_map.clear();
             td.resolved_members.resize(td.members.size());
             for (size_t i = 0; i < td.members.size(); ++i) {
@@ -1861,6 +2315,76 @@ bool CTypeRegistry::load_binary_cache(const fs::path& cache_path,
                                       size_t expected_file_count)
 {
     return impl_ ? impl_->load_binary_cache(cache_path, out_file_count, expected_fingerprint, expected_file_count) : false;
+}
+
+bool CTypeRegistry::create_struct(const std::string& fq_name, const std::string& base_type) {
+    return impl_ ? impl_->create_struct(fq_name, base_type) : false;
+}
+bool CTypeRegistry::create_enum(const std::string& fq_name, const std::vector<EnumEnumerator>& enumerators) {
+    return impl_ ? impl_->create_enum(fq_name, enumerators) : false;
+}
+bool CTypeRegistry::add_enumerator(const std::string& fq_enum_name, const std::string& enumerator_name, int32_t value) {
+    return impl_ ? impl_->add_enumerator(fq_enum_name, enumerator_name, value) : false;
+}
+bool CTypeRegistry::create_typedef(const std::string& fq_name, const MemberDescriptor& target) {
+    return impl_ ? impl_->create_typedef(fq_name, target) : false;
+}
+bool CTypeRegistry::remove_type(const std::string& fq_name) {
+    return impl_ ? impl_->remove_type(fq_name) : false;
+}
+bool CTypeRegistry::add_member(const std::string& fq_type_name, const MemberDescriptor& member) {
+    return impl_ ? impl_->add_member(fq_type_name, member) : false;
+}
+bool CTypeRegistry::add_member(const std::string& fq_type_name,
+                               const std::string& member_name,
+                               FieldKind kind,
+                               bool is_key,
+                               bool is_cond,
+                               bool is_optional,
+                               int32_t string_max_length,
+                               int32_t sequence_max_length,
+                               const std::vector<uint32_t>& array_dimensions,
+                               const std::string& non_basic_type_name)
+{
+    if (!impl_) return false;
+    MemberDescriptor m;
+    m.name = member_name;
+    m.kind = kind;
+    m.is_key = is_key;
+    m.is_cond = is_cond;
+    m.is_optional = is_optional;
+    m.string_max_length = string_max_length;
+    m.sequence_max_length = sequence_max_length;
+    m.array_dimensions = array_dimensions;
+    m.non_basic_type_name = non_basic_type_name;
+    return impl_->add_member(fq_type_name, m);
+}
+bool CTypeRegistry::update_member(const std::string& fq_type_name,
+                                  const std::string& member_name,
+                                  const MemberDescriptor& updated_member)
+{
+    return impl_ ? impl_->update_member(fq_type_name, member_name, updated_member) : false;
+}
+bool CTypeRegistry::remove_member(const std::string& fq_type_name, const std::string& member_name) {
+    return impl_ ? impl_->remove_member(fq_type_name, member_name) : false;
+}
+bool CTypeRegistry::set_member_key(const std::string& fq_type_name, const std::string& member_name, bool is_key) {
+    return impl_ ? impl_->set_member_flag(fq_type_name, member_name, 0, is_key) : false;
+}
+bool CTypeRegistry::set_member_cond(const std::string& fq_type_name, const std::string& member_name, bool is_cond) {
+    return impl_ ? impl_->set_member_flag(fq_type_name, member_name, 1, is_cond) : false;
+}
+bool CTypeRegistry::set_member_optional(const std::string& fq_type_name, const std::string& member_name, bool is_optional) {
+    return impl_ ? impl_->set_member_flag(fq_type_name, member_name, 2, is_optional) : false;
+}
+bool CTypeRegistry::freeze_type(const std::string& fq_type_name) const {
+    return impl_ ? impl_->freeze_type(fq_type_name) : false;
+}
+bool CTypeRegistry::is_type_frozen(const std::string& fq_type_name) const noexcept {
+    return impl_ ? impl_->is_type_frozen(fq_type_name) : false;
+}
+uint64_t CTypeRegistry::compute_type_hash(const std::string& fq_type_name) const {
+    return impl_ ? impl_->compute_type_hash(fq_type_name) : 0;
 }
 
 } // namespace DSS

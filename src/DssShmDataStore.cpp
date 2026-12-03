@@ -144,6 +144,35 @@ struct DynamicTopicTrait {
 
 using Container = DynamicTopicTrait::Container;
 
+struct TopicSchemaRecord {
+    ShmByteVector topic_name;
+    ShmByteVector fq_type_name;
+    uint64_t schema_hash = 0;
+    uint32_t key_count = 0;
+    uint32_t cond_count = 0;
+
+    explicit TopicSchemaRecord(const ShmByteAllocator& alloc)
+        : topic_name(alloc), fq_type_name(alloc) {}
+};
+
+using TopicSchemaAllocator = bip::allocator<TopicSchemaRecord, SegmentManager>;
+using TopicSchemaTable     = bip::vector<TopicSchemaRecord, TopicSchemaAllocator>;
+
+inline bool shm_bytes_equal_str(const ShmByteVector& v, const std::string& s) noexcept {
+    return v.size() == s.size() && (s.empty() || std::memcmp(v.data(), s.data(), s.size()) == 0);
+}
+
+inline void assign_str_to_shm_bytes(ShmByteVector& dst, const std::string& s) {
+    dst.assign(reinterpret_cast<const uint8_t*>(s.data()),
+               reinterpret_cast<const uint8_t*>(s.data()) + s.size());
+}
+
+inline std::string shm_bytes_to_str(const ShmByteVector& v) {
+    return std::string(reinterpret_cast<const char*>(v.data()), v.size());
+}
+
+static constexpr const char* SHM_SCHEMA_TABLE_NAME = "__dss_topic_schema_registry__";
+
 } // namespace
 
 struct DssDomainShmStore::Impl {
@@ -166,6 +195,10 @@ struct DssDomainShmStore::Impl {
         seg = std::make_unique<bim>(bip::open_or_create, domain_shm_name.c_str(), shm_size, nullptr);
     }
 
+    TopicSchemaTable* schema_table_cache = nullptr;
+    std::unordered_map<std::string, uint64_t> verified_topic_hashes;
+    std::unordered_map<std::string, uint64_t> local_type_hash_cache;
+
     Container* get_or_create_unlocked(const std::string& topic_name) {
         auto it = topic_cache.find(topic_name);
         if (it != topic_cache.end()) {
@@ -175,6 +208,99 @@ struct DssDomainShmStore::Impl {
         Container* ptr = seg->find_or_construct<Container>(topic_name.c_str())(alloc);
         topic_cache[topic_name] = ptr;
         return ptr;
+    }
+
+    TopicSchemaTable* get_or_create_schema_table_unlocked() {
+        if (schema_table_cache) return schema_table_cache;
+        TopicSchemaAllocator alloc(seg->get_segment_manager());
+        schema_table_cache = seg->find_or_construct<TopicSchemaTable>(SHM_SCHEMA_TABLE_NAME)(alloc);
+        return schema_table_cache;
+    }
+
+    uint64_t get_local_type_hash(const std::string& fq_type_name) {
+        if (!registry) return 0;
+        if (registry->is_type_frozen(fq_type_name)) {
+            auto it = local_type_hash_cache.find(fq_type_name);
+            if (it != local_type_hash_cache.end()) return it->second;
+            uint64_t h = registry->compute_type_hash(fq_type_name);
+            if (h != 0) local_type_hash_cache[fq_type_name] = h;
+            return h;
+        }
+        return registry->compute_type_hash(fq_type_name);
+    }
+
+    bool register_or_verify_schema_raw_unlocked(const std::string& topic_name,
+                                                const std::string& fq_type_name,
+                                                uint64_t schema_hash,
+                                                uint32_t key_count,
+                                                uint32_t cond_count)
+    {
+        if (topic_name.empty() || schema_hash == 0) return false;
+        TopicSchemaTable* tbl = get_or_create_schema_table_unlocked();
+        for (const auto& rec : *tbl) {
+            if (shm_bytes_equal_str(rec.topic_name, topic_name)) {
+                if (rec.schema_hash != schema_hash) {
+                    std::cerr << "  [DSS ERROR] Schema mismatch for SHM topic '" << topic_name
+                              << "': SHM registered type='" << shm_bytes_to_str(rec.fq_type_name)
+                              << "' (hash=0x" << std::hex << rec.schema_hash
+                              << "), local type='" << fq_type_name
+                              << "' (hash=0x" << schema_hash << ")" << std::dec << "\n";
+                    return false;
+                }
+                verified_topic_hashes[topic_name] = schema_hash;
+                return true;
+            }
+        }
+        ShmByteAllocator balloc(seg->get_segment_manager());
+        TopicSchemaRecord rec(balloc);
+        assign_str_to_shm_bytes(rec.topic_name, topic_name);
+        assign_str_to_shm_bytes(rec.fq_type_name, fq_type_name);
+        rec.schema_hash = schema_hash;
+        rec.key_count = key_count;
+        rec.cond_count = cond_count;
+        tbl->push_back(std::move(rec));
+        (void)get_or_create_unlocked(topic_name);
+        verified_topic_hashes[topic_name] = schema_hash;
+        return true;
+    }
+
+    bool verify_schema_for_read(const std::string& topic_name, const std::string& fq_type_name) {
+        if (!registry) return true;
+        const TypeDescriptor* td = registry->get_type(fq_type_name);
+        if (!td) return false;
+        const uint64_t local_hash = get_local_type_hash(td->fq_name);
+        if (local_hash == 0) return false;
+
+        auto vit = verified_topic_hashes.find(topic_name);
+        if (vit != verified_topic_hashes.end()) {
+            if (vit->second != local_hash) {
+                std::cerr << "  [DSS ERROR] Schema mismatch on read for SHM topic '" << topic_name
+                          << "': expected hash=0x" << std::hex << vit->second
+                          << ", got type='" << td->fq_name << "' hash=0x" << local_hash << std::dec << "\n";
+                return false;
+            }
+            return true;
+        }
+
+        CShmRobustLockGuard lock(shm_mutex);
+        TopicSchemaTable* tbl = get_or_create_schema_table_unlocked();
+        for (const auto& rec : *tbl) {
+            if (shm_bytes_equal_str(rec.topic_name, topic_name)) {
+                if (rec.schema_hash != local_hash) {
+                    std::cerr << "  [DSS ERROR] Schema mismatch on read for SHM topic '" << topic_name
+                              << "': SHM type='" << shm_bytes_to_str(rec.fq_type_name)
+                              << "' (hash=0x" << std::hex << rec.schema_hash
+                              << "), local type='" << td->fq_name
+                              << "' (hash=0x" << local_hash << ")" << std::dec << "\n";
+                    return false;
+                }
+                registry->freeze_type(td->fq_name);
+                local_type_hash_cache[td->fq_name] = local_hash;
+                verified_topic_hashes[topic_name] = local_hash;
+                return true;
+            }
+        }
+        return true;
     }
 };
 
@@ -201,6 +327,66 @@ bool DssDomainShmStore::remove_segment(int domain_id) noexcept {
 #endif
     bool ok_mtx = CShmRobustMutex::remove(mtx_name);
     return ok_shm && ok_mtx;
+}
+
+bool DssDomainShmStore::register_topic_type(const std::string& topic_name, const std::string& fq_type_name) {
+    if (!impl_ || !impl_->registry || topic_name.empty()) {
+        std::cerr << "  [DSS ERROR] register_topic_type requires a valid CTypeRegistry and non-empty topic name.\n";
+        return false;
+    }
+    const TypeDescriptor* td = impl_->registry->get_type(fq_type_name);
+    if (!td) {
+        std::cerr << "  [DSS ERROR] register_topic_type: type '" << fq_type_name << "' not found in registry.\n";
+        return false;
+    }
+    const uint64_t local_hash = impl_->get_local_type_hash(td->fq_name);
+    if (local_hash == 0) return false;
+
+    {
+        CShmRobustLockGuard lock(impl_->shm_mutex);
+        if (!impl_->register_or_verify_schema_raw_unlocked(
+                topic_name,
+                td->fq_name,
+                local_hash,
+                static_cast<uint32_t>(td->key_member_indices.size()),
+                static_cast<uint32_t>(td->cond_member_indices.size())))
+        {
+            return false;
+        }
+    }
+    impl_->registry->freeze_type(td->fq_name);
+    impl_->local_type_hash_cache[td->fq_name] = local_hash;
+    return true;
+}
+
+bool DssDomainShmStore::register_topic_schema_raw(const std::string& topic_name,
+                                                  const std::string& fq_type_name,
+                                                  uint64_t schema_hash,
+                                                  uint32_t key_count,
+                                                  uint32_t cond_count)
+{
+    if (!impl_) return false;
+    CShmRobustLockGuard lock(impl_->shm_mutex);
+    return impl_->register_or_verify_schema_raw_unlocked(topic_name, fq_type_name, schema_hash, key_count, cond_count);
+}
+
+bool DssDomainShmStore::get_registered_topic_schema(const std::string& topic_name,
+                                                    std::string& out_fq_type_name,
+                                                    uint64_t& out_schema_hash) const
+{
+    out_fq_type_name.clear();
+    out_schema_hash = 0;
+    if (!impl_ || topic_name.empty()) return false;
+    CShmRobustLockGuard lock(impl_->shm_mutex);
+    TopicSchemaTable* tbl = impl_->get_or_create_schema_table_unlocked();
+    for (const auto& rec : *tbl) {
+        if (shm_bytes_equal_str(rec.topic_name, topic_name)) {
+            out_fq_type_name = shm_bytes_to_str(rec.fq_type_name);
+            out_schema_hash = rec.schema_hash;
+            return true;
+        }
+    }
+    return false;
 }
 
 bool DssDomainShmStore::upsert_raw(
@@ -257,6 +443,22 @@ std::vector<uint8_t> DssDomainShmStore::upsert(const std::string& topic_name, co
         return {};
     }
 
+    if (impl_->registry) {
+        const uint64_t inst_hash = impl_->get_local_type_hash(inst.schema->fq_name);
+        auto vit = impl_->verified_topic_hashes.find(topic_name);
+        if (vit == impl_->verified_topic_hashes.end()) {
+            if (!register_topic_type(topic_name, inst.schema->fq_name)) {
+                return {};
+            }
+        } else if (inst_hash != 0 && vit->second != inst_hash) {
+            std::cerr << "  [DSS ERROR] upsert(): schema hash mismatch for SHM topic '" << topic_name
+                      << "' (registered=0x" << std::hex << vit->second
+                      << ", instance type='" << inst.schema->fq_name << "' hash=0x" << inst_hash
+                      << ")" << std::dec << "\n";
+            return {};
+        }
+    }
+
     std::vector<uint8_t> pk_std = inst.extract_composite_key_bytes();
     std::vector<uint8_t> cdr_std = inst.to_cdr_buffer();
 
@@ -306,6 +508,7 @@ bool DssDomainShmStore::find_by_key(const std::string& topic_name,
                                     CDynamicInstance& out_reusable_inst)
 {
     if (!impl_ || !key_probe.schema) return false;
+    if (!impl_->verify_schema_for_read(topic_name, key_probe.schema->fq_name)) return false;
     std::vector<uint8_t> pk_bytes = key_probe.extract_composite_key_bytes();
     CShmRobustLockGuard lock(impl_->shm_mutex);
     Container* container = impl_->get_or_create_unlocked(topic_name);
@@ -319,6 +522,7 @@ std::shared_ptr<CDynamicInstance> DssDomainShmStore::find_by_key(const std::stri
                                                                  const CDynamicInstance& key_probe)
 {
     if (!impl_ || !impl_->registry || !key_probe.schema) return nullptr;
+    if (!impl_->verify_schema_for_read(topic_name, key_probe.schema->fq_name)) return nullptr;
     std::vector<uint8_t> raw_cdr;
     if (!get_raw_cdr_by_key(topic_name, key_probe.extract_composite_key_bytes(), raw_cdr)) {
         return nullptr;
@@ -476,6 +680,7 @@ std::vector<std::shared_ptr<CDynamicInstance>> DssDomainShmStore::find_by_cond_s
 {
     std::vector<std::shared_ptr<CDynamicInstance>> results;
     if (!impl_ || !impl_->registry || cond_slot >= MAX_COND_FIELDS || search_bytes.empty()) return results;
+    if (!impl_->verify_schema_for_read(topic_name, fq_type_name)) return results;
 
     CShmRobustLockGuard lock(impl_->shm_mutex);
     Container* container = impl_->get_or_create_unlocked(topic_name);
@@ -520,6 +725,7 @@ std::vector<std::shared_ptr<CDynamicInstance>> DssDomainShmStore::get_all(
 {
     std::vector<std::shared_ptr<CDynamicInstance>> results;
     if (!impl_ || !impl_->registry) return results;
+    if (!impl_->verify_schema_for_read(topic_name, fq_type_name)) return results;
     CShmRobustLockGuard lock(impl_->shm_mutex);
     Container* container = impl_->get_or_create_unlocked(topic_name);
     results.reserve(container->size());

@@ -148,6 +148,105 @@ public:
     bool load_xml_string(std::string_view xml_content);
     bool load_idl_string(std::string_view idl_content, const fs::path& current_file_dir = ".");
 
+    // --- Runtime Programmatic Type Creation & Pre-Registration Editing (Editable until Frozen) ---
+    bool create_struct(const std::string& fq_name, const std::string& base_type = "");
+    bool create_enum(const std::string& fq_name, const std::vector<EnumEnumerator>& enumerators = {});
+    bool add_enumerator(const std::string& fq_enum_name, const std::string& enumerator_name, int32_t value);
+    bool create_typedef(const std::string& fq_name, const MemberDescriptor& target);
+    bool remove_type(const std::string& fq_name);
+
+    bool add_member(const std::string& fq_type_name, const MemberDescriptor& member);
+    bool add_member(const std::string& fq_type_name,
+                    const std::string& member_name,
+                    FieldKind kind,
+                    bool is_key = false,
+                    bool is_cond = false,
+                    bool is_optional = false,
+                    int32_t string_max_length = 0,
+                    int32_t sequence_max_length = 0,
+                    const std::vector<uint32_t>& array_dimensions = {},
+                    const std::string& non_basic_type_name = "");
+    bool update_member(const std::string& fq_type_name,
+                       const std::string& member_name,
+                       const MemberDescriptor& updated_member);
+    bool remove_member(const std::string& fq_type_name, const std::string& member_name);
+
+    bool set_member_key(const std::string& fq_type_name, const std::string& member_name, bool is_key);
+    bool set_member_cond(const std::string& fq_type_name, const std::string& member_name, bool is_cond);
+    bool set_member_optional(const std::string& fq_type_name, const std::string& member_name, bool is_optional);
+
+    // --- DDS-Style Type Lifecycle Freezing & Deterministic 64-bit Structural Schema Hash ---
+    // Freezing a type recursively locks the type, its base_type, and all referenced nested types.
+    bool freeze_type(const std::string& fq_type_name) const;
+    bool is_type_frozen(const std::string& fq_type_name) const noexcept;
+    uint64_t compute_type_hash(const std::string& fq_type_name) const;
+
+    // Fluent convenience builder (header-only thin wrapper delegating to .cpp methods above)
+    class StructBuilder {
+    public:
+        StructBuilder(CTypeRegistry& reg, std::string fq_name, bool ok)
+            : reg_(reg), fq_name_(std::move(fq_name)), ok_(ok) {}
+
+        StructBuilder& add_field(const std::string& name,
+                                 FieldKind kind,
+                                 bool is_key = false,
+                                 bool is_cond = false,
+                                 bool is_optional = false,
+                                 int32_t string_max_length = 0) {
+            if (ok_) {
+                ok_ = reg_.add_member(fq_name_, name, kind, is_key, is_cond, is_optional, string_max_length);
+            }
+            return *this;
+        }
+
+        StructBuilder& add_array(const std::string& name,
+                                 FieldKind kind,
+                                 const std::vector<uint32_t>& dims,
+                                 bool is_key = false,
+                                 bool is_cond = false,
+                                 bool is_optional = false,
+                                 const std::string& non_basic_type_name = "") {
+            if (ok_) {
+                ok_ = reg_.add_member(fq_name_, name, kind, is_key, is_cond, is_optional, 0, 0, dims, non_basic_type_name);
+            }
+            return *this;
+        }
+
+        StructBuilder& add_sequence(const std::string& name,
+                                    FieldKind kind,
+                                    int32_t max_len = -1,
+                                    bool is_optional = false,
+                                    const std::string& non_basic_type_name = "") {
+            if (ok_) {
+                ok_ = reg_.add_member(fq_name_, name, kind, false, false, is_optional, 0, max_len, {}, non_basic_type_name);
+            }
+            return *this;
+        }
+
+        StructBuilder& add_nested(const std::string& name,
+                                  const std::string& nested_fq_type,
+                                  bool is_key = false,
+                                  bool is_cond = false,
+                                  bool is_optional = false) {
+            if (ok_) {
+                ok_ = reg_.add_member(fq_name_, name, FieldKind::UNKNOWN, is_key, is_cond, is_optional, 0, 0, {}, nested_fq_type);
+            }
+            return *this;
+        }
+
+        bool ok() const noexcept { return ok_; }
+        explicit operator bool() const noexcept { return ok_; }
+
+    private:
+        CTypeRegistry& reg_;
+        std::string fq_name_;
+        bool ok_ = false;
+    };
+
+    StructBuilder define_struct(const std::string& fq_name, const std::string& base_type = "") {
+        return StructBuilder(*this, fq_name, create_struct(fq_name, base_type));
+    }
+
     const TypeDescriptor* get_type(const std::string& fq_name) const;
     std::string resolve_type_fqn(const std::string& raw_name, const std::string& current_scope) const;
     MemberDescriptor resolve_typedef(const MemberDescriptor& member) const;

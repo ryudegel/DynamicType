@@ -560,3 +560,102 @@ DSS_API int dss_agent_process_once(DssAgentHandle agent) {
     if (!agent || !agent->impl) return 0;
     try { return agent->impl->process_incoming_udp_and_publish_dds() ? 1 : 0; } catch (...) { return 0; }
 }
+
+// ============================================================================
+// 5. Runtime Programmatic Type Editing, Freeze & SHM Topic Schema Verification
+// ============================================================================
+
+DSS_API int dss_registry_create_struct(DssRegistryHandle reg, const char* fq_name, const char* base_type) {
+    if (!reg || !reg->impl || !fq_name) return 0;
+    try {
+        return reg->impl->create_struct(fq_name, base_type ? base_type : "") ? 1 : 0;
+    } catch (...) { return 0; }
+}
+
+DSS_API int dss_registry_add_member(DssRegistryHandle reg,
+                                    const char* fq_type_name,
+                                    const char* member_name,
+                                    int field_kind,
+                                    int is_key,
+                                    int is_cond,
+                                    int is_optional,
+                                    int32_t string_max_length,
+                                    int32_t sequence_max_length,
+                                    const uint32_t* array_dims,
+                                    size_t num_dims,
+                                    const char* non_basic_type_name)
+{
+    if (!reg || !reg->impl || !fq_type_name || !member_name) return 0;
+    try {
+        std::vector<uint32_t> dims;
+        if (array_dims && num_dims > 0) dims.assign(array_dims, array_dims + num_dims);
+        return reg->impl->add_member(
+            fq_type_name,
+            member_name,
+            static_cast<DSS::FieldKind>(field_kind),
+            is_key != 0,
+            is_cond != 0,
+            is_optional != 0,
+            string_max_length,
+            sequence_max_length,
+            dims,
+            non_basic_type_name ? non_basic_type_name : "") ? 1 : 0;
+    } catch (...) { return 0; }
+}
+
+DSS_API int dss_registry_remove_member(DssRegistryHandle reg, const char* fq_type_name, const char* member_name) {
+    if (!reg || !reg->impl || !fq_type_name || !member_name) return 0;
+    try {
+        return reg->impl->remove_member(fq_type_name, member_name) ? 1 : 0;
+    } catch (...) { return 0; }
+}
+
+DSS_API int dss_registry_set_member_flags(DssRegistryHandle reg, const char* fq_type_name, const char* member_name,
+                                          int is_key, int is_cond, int is_optional)
+{
+    if (!reg || !reg->impl || !fq_type_name || !member_name) return 0;
+    try {
+        bool ok = true;
+        if (is_key >= 0) ok = ok && reg->impl->set_member_key(fq_type_name, member_name, is_key != 0);
+        if (is_cond >= 0) ok = ok && reg->impl->set_member_cond(fq_type_name, member_name, is_cond != 0);
+        if (is_optional >= 0) ok = ok && reg->impl->set_member_optional(fq_type_name, member_name, is_optional != 0);
+        return ok ? 1 : 0;
+    } catch (...) { return 0; }
+}
+
+DSS_API int dss_registry_freeze_type(DssRegistryHandle reg, const char* fq_type_name) {
+    if (!reg || !reg->impl || !fq_type_name) return 0;
+    try {
+        return reg->impl->freeze_type(fq_type_name) ? 1 : 0;
+    } catch (...) { return 0; }
+}
+
+DSS_API int dss_registry_is_type_frozen(DssRegistryHandle reg, const char* fq_type_name) {
+    if (!reg || !reg->impl || !fq_type_name) return 0;
+    try {
+        return reg->impl->is_type_frozen(fq_type_name) ? 1 : 0;
+    } catch (...) { return 0; }
+}
+
+DSS_API uint64_t dss_registry_compute_type_hash(DssRegistryHandle reg, const char* fq_type_name) {
+    if (!reg || !reg->impl || !fq_type_name) return 0;
+    try {
+        return reg->impl->compute_type_hash(fq_type_name);
+    } catch (...) { return 0; }
+}
+
+DSS_API int dss_store_register_topic_type(DssStoreHandle store, const char* topic_name, const char* fq_type_name) {
+    if (!store || !store->impl || !topic_name || !fq_type_name) return 0;
+    try {
+        return store->impl->register_topic_type(topic_name, fq_type_name) ? 1 : 0;
+    } catch (...) { return 0; }
+}
+
+DSS_API uint64_t dss_store_get_registered_topic_hash(DssStoreHandle store, const char* topic_name) {
+    if (!store || !store->impl || !topic_name) return 0;
+    try {
+        std::string fq;
+        uint64_t h = 0;
+        return store->impl->get_registered_topic_schema(topic_name, fq, h) ? h : 0;
+    } catch (...) { return 0; }
+}

@@ -146,6 +146,33 @@ DSS_API DssAgentHandle    dss_agent_create(uint16_t agent_port, DssStoreHandle s
 DSS_API void              dss_agent_destroy(DssAgentHandle agent);
 DSS_API int               dss_agent_process_once(DssAgentHandle agent);
 
+
+// ============================================================================
+// 5. Runtime Programmatic Type Editing, Freeze & SHM Topic Schema Verification
+// ============================================================================
+DSS_API int      dss_registry_create_struct(DssRegistryHandle reg, const char* fq_name, const char* base_type);
+DSS_API int      dss_registry_add_member(DssRegistryHandle reg,
+                                         const char* fq_type_name,
+                                         const char* member_name,
+                                         int field_kind,
+                                         int is_key,
+                                         int is_cond,
+                                         int is_optional,
+                                         int32_t string_max_length,
+                                         int32_t sequence_max_length,
+                                         const uint32_t* array_dims,
+                                         size_t num_dims,
+                                         const char* non_basic_type_name);
+DSS_API int      dss_registry_remove_member(DssRegistryHandle reg, const char* fq_type_name, const char* member_name);
+DSS_API int      dss_registry_set_member_flags(DssRegistryHandle reg, const char* fq_type_name, const char* member_name,
+                                               int is_key, int is_cond, int is_optional);
+DSS_API int      dss_registry_freeze_type(DssRegistryHandle reg, const char* fq_type_name);
+DSS_API int      dss_registry_is_type_frozen(DssRegistryHandle reg, const char* fq_type_name);
+DSS_API uint64_t dss_registry_compute_type_hash(DssRegistryHandle reg, const char* fq_type_name);
+
+DSS_API int      dss_store_register_topic_type(DssStoreHandle store, const char* topic_name, const char* fq_type_name);
+DSS_API uint64_t dss_store_get_registered_topic_hash(DssStoreHandle store, const char* topic_name);
+
 #ifdef __cplusplus
 } // extern "C"
 #endif

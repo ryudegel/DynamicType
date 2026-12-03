@@ -1,4 +1,3 @@
-<<<<<<< HEAD
 # DSS Shared Memory Multi-Language Library
 
 C++17 PIMPL 기반의 공유 라이브러리(`libdss_core.so` / `dss_core.dll`)와 Python · C# 바인딩, IDL/XML 스태틱 코드 생성기를 포함한 DSS 공유메모리 저장소 프로젝트입니다.
@@ -86,6 +85,46 @@ python3 tools/dss_idl_gen.py ./schemas_dir -o generated_types.hpp -v
 ```bash
 git diff <이전_태그>..HEAD -- include/
 ```
-=======
-# DynamicType
->>>>>>> 1ea450672061f22dbd4adb7b69152138a946deac
+
+## 런타임 타입 생성 · 등록 전 수정 · SHM 동결 (`v7`)
+
+XML/IDL 파일 없이 코드로 타입을 직접 생성하거나 로드된 타입을 수정할 수 있습니다.
+
+SHM 토픽에 등록(`register_topic_type`)하거나 인스턴스화(`CDynamicInstance::create`)하는 순간 해당 타입과 모든 중첩 의존 타입이 영구 동결됩니다.
+
+또한 SHM에 64비트 스키마 해시를 기록하여 프로세스 간 타입 스키마 불일치를 검증합니다.
+
+### 사용 예제
+
+```cpp
+DSS::CTypeRegistry reg;
+
+// 1. 코드로 동적 구조체 생성 (등록 전 수정 가능)
+reg.define_struct("Runtime::SensorReport")
+   .add_field("sensor_id", DSS::FieldKind::INT32, /*is_key=*/true)
+   .add_field("zone", DSS::FieldKind::STRING, false, /*is_cond=*/true, false, 32)
+   .add_array("msg", DSS::FieldKind::CHAR8, {64});
+
+// 2. SHM 등록 전 필드 추가/수정/삭제 가능
+reg.add_member("Runtime::SensorReport", "value", DSS::FieldKind::FLOAT64);
+
+// 3. SHM 토픽 등록
+//    타입 재귀 동결 및 SHM에 64비트 스키마 해시 기록
+DSS::DssDomainShmStore store(0, 16 * 1024 * 1024, reg);
+bool ok = store.register_topic_type("SensorTopic", "Runtime::SensorReport");
+
+// 4. 등록 이후 필드 수정 시도는 실패
+assert(!reg.add_member(
+    "Runtime::SensorReport",
+    "late_field",
+    DSS::FieldKind::INT32
+));
+```
+
+### 주요 동작
+
+- **런타임 타입 생성:** XML/IDL 정의 없이 코드에서 구조체 타입 생성
+- **등록 전 타입 수정:** SHM 등록 전 필드 추가, 수정, 삭제 지원
+- **재귀 동결:** 타입 등록 또는 인스턴스화 시 중첩 의존 타입까지 동결
+- **변경 방지:** 동결된 타입에 대한 구조 변경 요청 차단
+- **스키마 검증:** SHM에 기록된 64비트 스키마 해시를 이용해 프로세스 간 타입 불일치 검증

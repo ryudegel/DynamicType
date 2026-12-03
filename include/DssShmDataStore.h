@@ -30,6 +30,19 @@ public:
     bool ensure_topic(const std::string& topic_name);
     static bool remove_segment(int domain_id) noexcept;
 
+    // --- DDS-Style Topic Schema Registration, Auto-Freeze & Cross-Process Hash Verification ---
+    // First process registers (topic_name -> fq_type_name, 64-bit schema_hash) in SHM and freezes the type.
+    // Subsequent processes verify their local schema_hash against SHM; returns false on any mismatch.
+    bool register_topic_type(const std::string& topic_name, const std::string& fq_type_name);
+    bool register_topic_schema_raw(const std::string& topic_name,
+                                   const std::string& fq_type_name,
+                                   uint64_t schema_hash,
+                                   uint32_t key_count = 0,
+                                   uint32_t cond_count = 0);
+    bool get_registered_topic_schema(const std::string& topic_name,
+                                     std::string& out_fq_type_name,
+                                     uint64_t& out_schema_hash) const;
+
     std::vector<uint8_t> upsert(const std::string& topic_name, const CDynamicInstance& inst);
     bool erase_by_key(const std::string& topic_name, const CDynamicInstance& key_probe);
 

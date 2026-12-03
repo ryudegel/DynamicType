@@ -1591,6 +1591,166 @@ struct CharDualTest {
         std::cout << " * [PASS] CShmRobustMutex, CShmEventBus & Dynamic<->Static SHM interop verified via shared library!\n";
     }
 
+    // =========================================================================
+    // [6.18] Testing DDS-Style Pre-Registration Type Editing, Recursive Freeze & SHM Schema Hash Verification
+    // =========================================================================
+    std::cout << "\n [6.18] Testing Programmatic Type Creation, Pre-Registration Editing, Freeze & SHM Schema Verification:\n";
+    {
+        const int dom_id = 89;
+        DSS::DssDomainShmStore::remove_segment(dom_id);
+
+        DSS::CTypeRegistry reg_a;
+        assert(reg_a.create_enum("DynMod::AlertLevel", {{"INFO", 0}, {"WARN", 1}}));
+        assert(reg_a.add_enumerator("DynMod::AlertLevel", "CRIT", 2));
+
+        DSS::MemberDescriptor guid_td;
+        guid_td.kind = DSS::FieldKind::BYTE;
+        guid_td.array_dimensions = {16};
+        assert(reg_a.create_typedef("DynMod::Guid16", guid_td));
+
+        assert(reg_a.define_struct("DynMod::GeoPos")
+                   .add_field("lat", DSS::FieldKind::FLOAT64)
+                   .add_field("lon", DSS::FieldKind::FLOAT64)
+                   .ok());
+
+        assert(reg_a.define_struct("DynMod::RuntimeAlert")
+                   .add_field("alert_id", DSS::FieldKind::INT32, /*is_key=*/true)
+                   .add_nested("guid", "DynMod::Guid16")
+                   .add_nested("level", "DynMod::AlertLevel", false, /*is_cond=*/true)
+                   .add_nested("pos", "DynMod::GeoPos")
+                   .add_array("msg", DSS::FieldKind::CHAR8, {64})
+                   .add_field("temp_unused", DSS::FieldKind::INT16)
+                   .ok());
+
+        assert(!reg_a.is_type_frozen("DynMod::RuntimeAlert"));
+        assert(!reg_a.is_type_frozen("DynMod::GeoPos"));
+        assert(reg_a.remove_member("DynMod::RuntimeAlert", "temp_unused"));
+        assert(reg_a.add_member("DynMod::RuntimeAlert", "zone", DSS::FieldKind::STRING,
+                                false, /*is_cond=*/true, /*is_optional=*/false, /*str_max=*/32));
+        assert(reg_a.add_member("DynMod::RuntimeAlert", "note", DSS::FieldKind::STRING, false, false, false, 64));
+        assert(reg_a.set_member_optional("DynMod::RuntimeAlert", "note", true));
+        assert(reg_a.set_member_key("DynMod::RuntimeAlert", "guid", true));
+        assert(reg_a.set_member_key("DynMod::RuntimeAlert", "guid", false));
+
+        assert(reg_a.load_xml_string(R"xml(
+<dds><types>
+  <struct name="XmlEditable">
+    <member name="id" type="long"/>
+    <member name="obsolete" type="short"/>
+  </struct>
+</types></dds>
+)xml"));
+        assert(reg_a.set_member_key("XmlEditable", "id", true));
+        assert(reg_a.remove_member("XmlEditable", "obsolete"));
+        assert(reg_a.add_member("XmlEditable", "score", DSS::FieldKind::FLOAT64, false, true));
+
+        DSS::DssDomainShmStore store_a(dom_id, 4 * 1024 * 1024, reg_a);
+        assert(store_a.register_topic_type("AlertTopic", "DynMod::RuntimeAlert"));
+        assert(reg_a.is_type_frozen("DynMod::RuntimeAlert"));
+        assert(reg_a.is_type_frozen("DynMod::GeoPos"));
+        assert(reg_a.is_type_frozen("DynMod::AlertLevel"));
+        assert(reg_a.is_type_frozen("DynMod::Guid16"));
+
+        assert(!reg_a.add_member("DynMod::RuntimeAlert", "late_field", DSS::FieldKind::INT32));
+        assert(!reg_a.remove_member("DynMod::RuntimeAlert", "zone"));
+        assert(!reg_a.set_member_key("DynMod::RuntimeAlert", "zone", true));
+        assert(!reg_a.set_member_cond("DynMod::RuntimeAlert", "msg", true));
+        assert(!reg_a.set_member_optional("DynMod::RuntimeAlert", "zone", true));
+        assert(!reg_a.remove_type("DynMod::RuntimeAlert"));
+        assert(!reg_a.add_member("DynMod::GeoPos", "alt", DSS::FieldKind::FLOAT32));
+        assert(!reg_a.add_enumerator("DynMod::AlertLevel", "FATAL", 3));
+        assert(!reg_a.load_idl_string("module DynMod { struct RuntimeAlert { long hacked; }; };"));
+
+        assert(!reg_a.is_type_frozen("XmlEditable"));
+        auto xml_inst = DSS::CDynamicInstance::create(reg_a, "XmlEditable");
+        assert(xml_inst != nullptr);
+        assert(reg_a.is_type_frozen("XmlEditable"));
+        assert(!reg_a.add_member("XmlEditable", "after_create", DSS::FieldKind::INT32));
+
+        auto a_inst = DSS::CDynamicInstance::create(reg_a, "DynMod::RuntimeAlert");
+        assert(a_inst != nullptr);
+        (*a_inst)["alert_id"] = 7001;
+        (*a_inst)["guid"][0] = 0xDE;
+        (*a_inst)["guid"][15] = 0xAD;
+        (*a_inst)["level"] = "CRIT";
+        (*a_inst)["pos"]["lat"] = 37.5;
+        (*a_inst)["pos"]["lon"] = 127.0;
+        (*a_inst)["msg"] = "reactor_hot";
+        (*a_inst)["zone"] = "SEC_1";
+        (*a_inst)["note"] = "check coolant";
+        assert(!store_a.upsert("AlertTopic", *a_inst).empty());
+
+        std::string reg_fq;
+        uint64_t reg_hash = 0;
+        assert(store_a.get_registered_topic_schema("AlertTopic", reg_fq, reg_hash));
+        assert(reg_fq == "DynMod::RuntimeAlert" && reg_hash != 0);
+        assert(reg_hash == reg_a.compute_type_hash("DynMod::RuntimeAlert"));
+
+        DSS::CTypeRegistry reg_b;
+        assert(reg_b.load_idl_string(R"idl(
+module DynMod {
+    enum AlertLevel { INFO = 0, WARN = 1, CRIT = 2 };
+    typedef octet Guid16[16];
+    struct GeoPos { double lat; double lon; };
+    struct RuntimeAlert {
+        @key long alert_id;
+        Guid16 guid;
+        @cond AlertLevel level;
+        GeoPos pos;
+        char msg[64];
+        @cond string<32> zone;
+        @optional string<64> note;
+    };
+};
+)idl"));
+        assert(reg_b.compute_type_hash("DynMod::RuntimeAlert") == reg_hash);
+
+        DSS::DssDomainShmStore store_b(dom_id, 4 * 1024 * 1024, reg_b);
+        assert(store_b.register_topic_type("AlertTopic", "DynMod::RuntimeAlert"));
+        assert(reg_b.is_type_frozen("DynMod::RuntimeAlert"));
+
+        auto b_matches = store_b.find_by_cond("AlertTopic", "DynMod::RuntimeAlert", "zone", "SEC_1");
+        assert(b_matches.size() == 1);
+        assert((*b_matches[0])["alert_id"].to_int() == 7001);
+        assert((*b_matches[0])["level"] == "CRIT");
+        assert((*b_matches[0])["msg"].str() == "reactor_hot");
+        assert((*b_matches[0])["pos"]["lat"].to_double() == 37.5);
+        assert(b_matches[0]->is_optional_present("note") && (*b_matches[0])["note"].str() == "check coolant");
+
+        DSS::CTypeRegistry reg_c;
+        assert(reg_c.load_idl_string(R"idl(
+module DynMod {
+    enum AlertLevel { INFO = 0, WARN = 1, CRIT = 2 };
+    typedef octet Guid16[16];
+    struct GeoPos { double lat; double lon; };
+    struct RuntimeAlert {
+        @key long alert_id;
+        Guid16 guid;
+        @cond AlertLevel level;
+        GeoPos pos;
+        char msg[64];
+        @cond string<32> zone;
+        @optional string<64> note;
+        long unexpected_extra_field;
+    };
+};
+)idl"));
+        assert(reg_c.compute_type_hash("DynMod::RuntimeAlert") != reg_hash);
+
+        DSS::DssDomainShmStore store_c(dom_id, 4 * 1024 * 1024, reg_c);
+        assert(!store_c.register_topic_type("AlertTopic", "DynMod::RuntimeAlert"));
+        auto c_inst = DSS::CDynamicInstance::create(reg_c, "DynMod::RuntimeAlert");
+        assert(c_inst != nullptr);
+        (*c_inst)["alert_id"] = 7001;
+        assert(store_c.upsert("AlertTopic", *c_inst).empty());
+        assert(store_c.find_by_key("AlertTopic", *c_inst) == nullptr);
+        assert(store_c.find_by_cond("AlertTopic", "DynMod::RuntimeAlert", "zone", "SEC_1").empty());
+        assert(store_c.get_all("AlertTopic", "DynMod::RuntimeAlert").empty());
+
+        DSS::DssDomainShmStore::remove_segment(dom_id);
+        std::cout << " * [PASS] Pre-registration editing, recursive freeze, IDL<->Code hash parity & SHM mismatch rejection verified!\n";
+    }
+
     if (argc > 1 && std::string(argv[1]) == "--keep-shm") {
         std::cout << "\n[C++ Writer] Keeping domain_0_sm in shared memory for Python/C# cross-process verification.\n";
         return 0;
