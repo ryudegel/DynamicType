@@ -54,3 +54,10 @@ enable_testing()
 add_test(NAME dss_regression COMMAND verify_all_rules)
 add_test(NAME dss_store_baseline COMMAND dss_bench_store)
 set_tests_properties(dss_regression dss_store_baseline PROPERTIES RUN_SERIAL TRUE TIMEOUT 180)
+
+# Regression checks must remain active in optimized builds.
+if(MSVC)
+    target_compile_options(verify_all_rules PRIVATE /UNDEBUG)
+else()
+    target_compile_options(verify_all_rules PRIVATE -UNDEBUG)
+endif()
