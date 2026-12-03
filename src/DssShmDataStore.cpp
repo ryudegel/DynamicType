@@ -25,6 +25,7 @@
 #include <boost/interprocess/containers/vector.hpp>
 #include <boost/multi_index_container.hpp>
 #include <boost/multi_index/hashed_index.hpp>
+#include <boost/multi_index/ordered_index.hpp>
 #include <boost/multi_index/member.hpp>
 #include <boost/container_hash/hash.hpp>
 
@@ -116,6 +117,13 @@ struct ShmByteVectorEqual {
     }
 };
 
+struct ShmByteVectorLess {
+    template<class A, class B>
+    bool operator()(const A& a, const B& b) const noexcept {
+        return std::lexicographical_compare(a.begin(), a.end(), b.begin(), b.end());
+    }
+};
+
 struct tag_pk {};
 struct tag_cond_0 {};
 struct tag_cond_1 {};
@@ -133,10 +141,10 @@ struct DynamicTopicTrait {
                 bmi::member<DynamicShmRecord, ShmByteVector, &DynamicShmRecord::composite_key_bytes>,
                 ShmByteVectorHash, ShmByteVectorEqual
             >,
-            bmi::hashed_non_unique<bmi::tag<tag_cond_0>, CondSlotExtractor<0>, ShmByteVectorHash, ShmByteVectorEqual>,
-            bmi::hashed_non_unique<bmi::tag<tag_cond_1>, CondSlotExtractor<1>, ShmByteVectorHash, ShmByteVectorEqual>,
-            bmi::hashed_non_unique<bmi::tag<tag_cond_2>, CondSlotExtractor<2>, ShmByteVectorHash, ShmByteVectorEqual>,
-            bmi::hashed_non_unique<bmi::tag<tag_cond_3>, CondSlotExtractor<3>, ShmByteVectorHash, ShmByteVectorEqual>
+            bmi::ordered_non_unique<bmi::tag<tag_cond_0>, CondSlotExtractor<0>, ShmByteVectorLess>,
+            bmi::ordered_non_unique<bmi::tag<tag_cond_1>, CondSlotExtractor<1>, ShmByteVectorLess>,
+            bmi::ordered_non_unique<bmi::tag<tag_cond_2>, CondSlotExtractor<2>, ShmByteVectorLess>,
+            bmi::ordered_non_unique<bmi::tag<tag_cond_3>, CondSlotExtractor<3>, ShmByteVectorLess>
         >,
         Allocator
     >;
@@ -205,7 +213,7 @@ struct DssDomainShmStore::Impl {
             return it->second;
         }
         DynamicTopicTrait::Allocator alloc(seg->get_segment_manager());
-        Container* ptr = seg->find_or_construct<Container>(topic_name.c_str())(alloc);
+        Container* ptr = seg->find_or_construct<Container>((std::string("__dss_ordered_v2__") + topic_name).c_str())(alloc);
         topic_cache[topic_name] = ptr;
         return ptr;
     }
