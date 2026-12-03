@@ -46,6 +46,19 @@ jobs:
           if ($deps -match '(?i)boost.*\.dll') { throw "Boost DLL dependency found" }
       - name: Test and benchmark
         run: ctest --test-dir build -C Release -V --output-on-failure
+      - name: Probe upstream UMAA IDL model
+        shell: bash
+        run: |
+          set -o pipefail
+          git clone --depth 1 https://github.com/rticommunity/rticonnextdds-usecases-umaa.git umaa-upstream
+          git -C umaa-upstream rev-parse HEAD | tee umaa-probe.txt
+          find umaa-upstream/datamodel -iname '*.idl' | sort > umaa-idl-files.txt
+          test -s umaa-idl-files.txt
+          if [ "${RUNNER_OS}" = Windows ]; then
+            build/Release/dss_verify_umaa.exe umaa-upstream/datamodel 2>&1 | tee -a umaa-probe.txt
+          else
+            build/dss_verify_umaa umaa-upstream/datamodel 2>&1 | tee -a umaa-probe.txt
+          fi
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -53,3 +66,5 @@ jobs:
           path: |
             build/Testing/Temporary/LastTest.log
             dependencies.txt
+            umaa-probe.txt
+            umaa-idl-files.txt
