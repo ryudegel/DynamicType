@@ -2379,12 +2379,18 @@ struct CDynamicInstance::Impl {
             return false;
         for (size_t i=0; i<schema->members.size(); ++i) {
             const auto& m=get_resolved_member(i);
-            if (schema->members[i].is_optional || m.is_optional || m.is_array() || m.is_sequence())
-                return false;
+            if (schema->members[i].is_optional || m.is_optional) return false;
             if (i>=member_slots_.size() || !member_slots_[i]) return false;
-            if (!std::visit([](const auto& v) {
+            if (!std::visit([&](const auto& v) {
                 using T=std::decay_t<decltype(v)>;
-                return std::is_arithmetic_v<T> || std::is_same_v<T,std::string>;
+                if constexpr (std::is_same_v<T,std::vector<uint8_t>>) {
+                    return (m.is_array() || m.is_sequence()) &&
+                        m.kind != FieldKind::ENUM && primitive_byte_size(m.kind)>0;
+                } else if constexpr (std::is_same_v<T,std::shared_ptr<CDynamicInstance>>) {
+                    return v && v->impl_->supports_plain_cdr2();
+                } else {
+                    return std::is_arithmetic_v<T> || std::is_same_v<T,std::string>;
+                }
             }, *member_slots_[i])) return false;
         }
         return true;
@@ -2393,22 +2399,19 @@ struct CDynamicInstance::Impl {
     std::vector<uint8_t> to_plain_cdr2() const {
         if (!supports_plain_cdr2()) return {};
         std::vector<uint8_t> out{0,7,0,0};
-        for (size_t i=0; i<schema->members.size(); ++i)
-            serialize_cdr_field(*member_slots_[i], get_resolved_member(i), out, 4, 4);
+        serialize_struct_body(out,4,4);
         return out;
     }
 
     bool from_plain_cdr2(const uint8_t* data, size_t size) {
         if (!supports_plain_cdr2() || data[2]!=0 || data[3]!=0) return false;
-        // Decode into temporary scalar values; commit only after validation.
-        Impl tmp(*this);
+        // Fresh instance avoids aliasing nested shared_ptr values on failure.
+        auto tmp=CDynamicInstance::create(*registry,schema->fq_name);
+        if (!tmp) return false;
         size_t offset=4;
-        for (size_t i=0; i<schema->members.size(); ++i) {
-            if (!tmp.deserialize_single_member_fast(schema->members[i], get_resolved_member(i),
-                    *tmp.member_slots_[i], data, size, offset, 4, 4)) return false;
-        }
-        if (offset!=size) return false;
-        *this=std::move(tmp);
+        if (!tmp->impl_->deserialize_struct_body(data,size,offset,4,4) || offset!=size)
+            return false;
+        *this=std::move(*tmp->impl_);
         return true;
     }
 
@@ -2894,7 +2897,7 @@ public:
         }, v);
     }
 
-    void serialize_struct_body(std::vector<uint8_t>& buf, size_t base_offset) const {
+    void serialize_struct_body(std::vector<uint8_t>& buf, size_t base_offset, size_t max_alignment = 8) const {
         if (schema->category == TypeDescriptor::Category::UNION) {
             CdrStream::align_write(buf, sizeof(int32_t), base_offset);
             const uint8_t* p = reinterpret_cast<const uint8_t*>(&union_discriminator_value);
@@ -2926,7 +2929,7 @@ public:
                                              return (it != values.end()) ? &it->second : nullptr;
                                          }();
             if (fv) {
-                serialize_cdr_field(*fv, resolved, buf, base_offset);
+                serialize_cdr_field(*fv, resolved, buf, base_offset, max_alignment);
             }
         }
     }
@@ -2959,16 +2962,16 @@ public:
                     buf.insert(buf.end(), p, p + sizeof(uint32_t));
                     if (count > 0) {
                         size_t elem_align = primitive_byte_size(resolved.kind);
-                        CdrStream::align_write(buf, elem_align, base_offset);
+                        CdrStream::align_write(buf, std::min(elem_align, max_alignment), base_offset);
                         buf.insert(buf.end(), arg.begin(), arg.begin() + static_cast<size_t>(count) * elem_size);
                     }
                 } else {
                     size_t elem_align = primitive_byte_size(resolved.kind);
-                    CdrStream::align_write(buf, elem_align, base_offset);
+                    CdrStream::align_write(buf, std::min(elem_align, max_alignment), base_offset);
                     buf.insert(buf.end(), arg.begin(), arg.end());
                 }
             } else if constexpr (std::is_same_v<T, std::shared_ptr<CDynamicInstance>>) {
-                if (arg && arg->schema) arg->impl_->serialize_struct_body(buf, base_offset);
+                if (arg && arg->schema) arg->impl_->serialize_struct_body(buf, base_offset, max_alignment);
             } else if constexpr (std::is_same_v<T, std::vector<std::shared_ptr<CDynamicInstance>>>) {
                 if (resolved.is_sequence()) {
                     CdrStream::align_write(buf, sizeof(uint32_t), base_offset);
@@ -2979,13 +2982,13 @@ public:
                     buf.insert(buf.end(), p, p + sizeof(uint32_t));
                     size_t total_structs = static_cast<size_t>(seq_count) * sub_count;
                     for (size_t i = 0; i < total_structs; ++i) {
-                        if (arg[i] && arg[i]->schema) arg[i]->impl_->serialize_struct_body(buf, base_offset);
+                        if (arg[i] && arg[i]->schema) arg[i]->impl_->serialize_struct_body(buf, base_offset, max_alignment);
                     }
                 } else {
                     // Fixed array of structs (1D or N-D): OMG XCDR1 has NO 4-byte length prefix
                     size_t total_structs = resolved.is_array() ? resolved.total_array_elements() : arg.size();
                     for (size_t i = 0; i < total_structs && i < arg.size(); ++i) {
-                        if (arg[i] && arg[i]->schema) arg[i]->impl_->serialize_struct_body(buf, base_offset);
+                        if (arg[i] && arg[i]->schema) arg[i]->impl_->serialize_struct_body(buf, base_offset, max_alignment);
                     }
                 }
             }
@@ -3052,7 +3055,7 @@ public:
 
                     if (count > 0) {
                         size_t elem_align = primitive_byte_size(resolved.kind);
-                        CdrStream::align_read(offset, elem_align, base_offset);
+                        CdrStream::align_read(offset, std::min(elem_align, max_alignment), base_offset);
                         if (offset > size) { ok = false; return; }
                     }
                     size_t elem_size = resolved.is_array()
@@ -3064,7 +3067,7 @@ public:
                     byte_len = static_cast<size_t>(count) * elem_size;
                 } else {
                     size_t elem_align = primitive_byte_size(resolved.kind);
-                    CdrStream::align_read(offset, elem_align, base_offset);
+                    CdrStream::align_read(offset, std::min(elem_align, max_alignment), base_offset);
                     if (offset > size) { ok = false; return; }
                     byte_len = resolved.total_array_elements() * elem_align;
                     if (byte_len == 0) byte_len = arg.size();
@@ -3073,7 +3076,7 @@ public:
                 arg.assign(buf + offset, buf + offset + byte_len);
                 offset += byte_len;
             } else if constexpr (std::is_same_v<T, std::shared_ptr<CDynamicInstance>>) {
-                if (arg) ok = arg->impl_->deserialize_struct_body(buf, size, offset, base_offset);
+                if (arg) ok = arg->impl_->deserialize_struct_body(buf, size, offset, base_offset, max_alignment);
             } else if constexpr (std::is_same_v<T, std::vector<std::shared_ptr<CDynamicInstance>>>) {
                 size_t total_structs = 0;
                 if (resolved.is_sequence()) {
@@ -3120,13 +3123,13 @@ public:
                 }
                 for (size_t i = 0; i < total_structs; ++i) {
                     if (i < existing_sz && arg[i]) {
-                        if (!arg[i]->impl_->deserialize_struct_body(buf, size, offset, base_offset)) {
+                        if (!arg[i]->impl_->deserialize_struct_body(buf, size, offset, base_offset, max_alignment)) {
                             ok = false;
                             return;
                         }
                     } else {
                         auto elem = CDynamicInstance::create(*registry, resolved.non_basic_type_name);
-                        if (!elem || !elem->impl_->deserialize_struct_body(buf, size, offset, base_offset)) {
+                        if (!elem || !elem->impl_->deserialize_struct_body(buf, size, offset, base_offset, max_alignment)) {
                             ok = false;
                             return;
                         }
@@ -3157,7 +3160,7 @@ public:
         return deserialize_single_member_fast(raw_mem, resolved, it->second, buf, size, offset, base_offset);
     }
 
-    bool deserialize_struct_body(const uint8_t* buf, size_t size, size_t& offset, size_t base_offset) {
+    bool deserialize_struct_body(const uint8_t* buf, size_t size, size_t& offset, size_t base_offset, size_t max_alignment = 8) {
         if (!schema || !registry) return false;
 
         if (schema->category == TypeDescriptor::Category::UNION) {
@@ -3196,7 +3199,7 @@ public:
                                        return (it != values.end()) ? &it->second : nullptr;
                                    }();
             if (fv) {
-                if (!deserialize_single_member_fast(raw_mem, resolved, *fv, buf, size, offset, base_offset)) {
+                if (!deserialize_single_member_fast(raw_mem, resolved, *fv, buf, size, offset, base_offset, max_alignment)) {
                     return false;
                 }
             }
