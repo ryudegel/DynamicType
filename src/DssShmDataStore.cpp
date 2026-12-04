@@ -62,10 +62,17 @@ using SegmentManager   = bim::segment_manager;
 using ShmByteAllocator = bip::allocator<uint8_t, SegmentManager>;
 using ShmByteVector    = bip::vector<uint8_t, ShmByteAllocator>;
 
+// MSVC's zero-length std::array may instantiate a dummy element.
+struct EmptyCondStorage {
+    ShmByteVector& operator[](size_t) { throw std::out_of_range("no Cond fields"); }
+    const ShmByteVector& operator[](size_t) const { throw std::out_of_range("no Cond fields"); }
+};
+
 template<size_t N>
 struct DynamicShmRecord {
+    static constexpr size_t cond_count = N;
     ShmByteVector composite_key_bytes;
-    std::array<ShmByteVector, N> cond_bytes;
+    std::conditional_t<N == 0, EmptyCondStorage, std::array<ShmByteVector, N>> cond_bytes;
     ShmByteVector cdr_payload_bytes;
     template<size_t... I>
     DynamicShmRecord(const ShmByteAllocator& a, std::index_sequence<I...>)
@@ -154,7 +161,7 @@ using Topic = std::variant<Container<0>*, Container<1>*, Container<2>*, Containe
 
 template<size_t N = 0, class C, class F>
 bool visit_cond(C& c, size_t slot, F&& f) {
-    if constexpr (N < std::tuple_size<decltype(std::declval<typename C::value_type>().cond_bytes)>::value) {
+    if constexpr (N < C::value_type::cond_count) {
         if (slot == N) { f(c.template get<tag_cond<N>>()); return true; }
         return visit_cond<N+1>(c, slot, std::forward<F>(f));
     }
