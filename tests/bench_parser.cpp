@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -62,6 +63,35 @@ int main() {
                 std::cout<<"format="<<format<<",mode="<<labels[pass]<<",files="<<loaded<<",load_ms="<<ms<<'\n';
             }
         }
+        // Preserve both file size and timestamp while changing the schema.
+        for (const std::string format : {"idl", "xml"}) {
+            const auto dir=root/format;
+            const auto file=dir/("Sample0."+format);
+            const auto stamp=fs::last_write_time(file);
+            std::string content;
+            { std::ifstream f(file, std::ios::binary);
+              content.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()); }
+            const auto pos=content.find("label");
+            if (pos==std::string::npos) throw std::runtime_error("fixture label");
+            content.replace(pos,5,"other");
+            { std::ofstream f(file,std::ios::binary|std::ios::trunc); f<<content;
+              f.close(); if (!f) throw std::runtime_error("fixture edit"); }
+            fs::last_write_time(file,stamp);
+            DSS::CTypeRegistry reg(dir,true,DSS::CacheValidationMode::FINGERPRINT);
+            if (reg.load()!=100) throw std::runtime_error("reload count");
+            const auto* type=reg.get_type("Sample0");
+            if (!type || type->find_member_index("other")<0 || type->find_member_index("label")>=0)
+                throw std::runtime_error("stale cache");
+            std::cout<<"same_metadata_edit="<<format<<",passed=1\n";
+        }
+        const auto partial=root/"partial";
+        fs::create_directory(partial);
+        { std::ofstream f(partial/"valid.xml"); f<<"<types><struct name=\"Valid\"><member name=\"id\" type=\"int32\"/></struct></types>"; }
+        { std::ofstream f(partial/"invalid.xml"); f<<"<unrecognized/>"; }
+        DSS::CTypeRegistry reg(partial,true,DSS::CacheValidationMode::FINGERPRINT);
+        if (reg.load()!=1 || !reg.get_type("Valid") || fs::exists(partial/".dds_type_registry.cache"))
+            throw std::runtime_error("partial cache created");
+        std::cout<<"partial_cache_rejected=1\n";
         return 0;
     } catch (const std::exception& e) { std::cerr<<e.what()<<'\n'; return 1; }
 }
