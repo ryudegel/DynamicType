@@ -280,7 +280,7 @@ struct DssDomainShmStore::Impl {
             case 4: t = create_topic<4>(name); break;
             default: return nullptr;
         }
-        return topic_cache.emplace(topic, std::make_unique<TopicState>(t, mutex_name_for_topic)).first->second;
+        return topic_cache.emplace(topic, std::make_unique<TopicState>(t, mutex_name_for_topic)).first->second.get();
     }
 
     TopicState* get_topic(const std::string& topic, size_t requested = MAX_COND_FIELDS+1) {
