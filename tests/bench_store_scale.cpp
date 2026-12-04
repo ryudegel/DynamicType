@@ -83,7 +83,24 @@ int main(int argc, char** argv) {
             for (size_t s = 0; s < nc; ++s) cond[s] = key(i % 100 + s*n);
             return store.upsert_raw(topic, keys[i], cond, nc, payload);
         });
+        // Separate traversal from allocation/copy and result validation.
+        measure("cond_traverse", 100, [&](size_t i) {
+            size_t seen = 0;
+            const size_t expected = n / 100 + (i < n % 100 ? 1 : 0);
+            const auto count = store.for_each_raw_cdr_by_cond_slot(topic, 0, key(i),
+                [&](const uint8_t*, size_t len) { if (len == bytes) ++seen; });
+            return count == expected && seen == expected;
+        });
         std::vector<Bytes> matches;
+        measure("cond_copy", 100, [&](size_t i) {
+            const size_t expected = n / 100 + (i < n % 100 ? 1 : 0);
+            return store.find_raw_cdr_by_cond_slot(topic, 0, key(i), matches) == expected
+                && matches.size() == expected;
+        });
+        measure("cond_validate", 100, [&](size_t) {
+            return std::all_of(matches.begin(), matches.end(),
+                [&](const Bytes& b) { return b == payload; });
+        });
         measure("find_cond_all", 100, [&](size_t i) {
             matches.clear();
             const size_t expected = n / 100 + (i < n % 100 ? 1 : 0);
