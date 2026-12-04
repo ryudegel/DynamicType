@@ -169,6 +169,29 @@ bool visit_cond(C& c, size_t slot, F&& f) {
     return false;
 }
 
+class TimedTopicGuard {
+    using Clock = std::chrono::steady_clock;
+    CShmRobustMutex& mutex_;
+    bool enabled_;
+    Clock::time_point start_{}, acquired_{};
+public:
+    explicit TimedTopicGuard(CShmRobustMutex& m) : mutex_(m), enabled_(CShmRobustMutex::topic_timing_enabled()) {
+        if (enabled_) start_ = Clock::now();
+        mutex_.lock();
+        if (enabled_) acquired_ = Clock::now();
+    }
+    ~TimedTopicGuard() noexcept {
+        if (!enabled_) { mutex_.unlock(); return; }
+        const auto end = Clock::now();
+        mutex_.unlock();
+        CShmRobustMutex::add_topic_timing(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(acquired_-start_).count(),
+            std::chrono::duration_cast<std::chrono::nanoseconds>(end-acquired_).count());
+    }
+    TimedTopicGuard(const TimedTopicGuard&) = delete;
+    TimedTopicGuard& operator=(const TimedTopicGuard&) = delete;
+};
+
 struct TopicSchemaRecord {
     ShmByteVector topic_name;
     ShmByteVector fq_type_name;
@@ -503,7 +526,7 @@ bool DssDomainShmStore::upsert_raw(
 
     auto* topic = impl_->get_topic(topic_name, clamped_conds);
     if (!topic) return false;
-    CShmRobustLockGuard lock(topic->mutex);
+    TimedTopicGuard lock(topic->mutex);
     return std::visit([&](auto* container) -> bool {
     auto& pk_index = container->template get<tag_pk>();
     auto it = pk_index.find(pk_bytes);
@@ -582,7 +605,7 @@ bool DssDomainShmStore::erase_raw_by_key(const std::string& topic_name, const st
     if (!impl_) return false;
     auto* topic = impl_->get_topic(topic_name);
     if (!topic) return false;
-    CShmRobustLockGuard lock(topic->mutex);
+    TimedTopicGuard lock(topic->mutex);
     return std::visit([&](auto* container) -> bool {
     auto& pk_index = container->template get<tag_pk>();
     auto it = pk_index.find(pk_bytes);
@@ -603,7 +626,7 @@ bool DssDomainShmStore::get_raw_cdr_by_key(const std::string& topic_name,
     if (!impl_) return false;
     auto* topic = impl_->get_topic(topic_name);
     if (!topic) return false;
-    CShmRobustLockGuard lock(topic->mutex);
+    TimedTopicGuard lock(topic->mutex);
     return std::visit([&](auto* container) -> bool {
     auto& pk_index = container->template get<tag_pk>();
     auto it = pk_index.find(pk_bytes);
@@ -622,7 +645,7 @@ bool DssDomainShmStore::find_by_key(const std::string& topic_name,
     std::vector<uint8_t> pk_bytes = key_probe.extract_composite_key_bytes();
     auto* topic = impl_->get_topic(topic_name);
     if (!topic) return false;
-    CShmRobustLockGuard lock(topic->mutex);
+    TimedTopicGuard lock(topic->mutex);
     return std::visit([&](auto* container) -> bool {
     auto& pk_index = container->template get<tag_pk>();
     auto it = pk_index.find(pk_bytes);
@@ -654,7 +677,7 @@ size_t DssDomainShmStore::find_raw_cdr_by_cond_slot(const std::string& topic_nam
 
     auto* topic = impl_->get_topic(topic_name);
     if (!topic) return 0;
-    CShmRobustLockGuard lock(topic->mutex);
+    TimedTopicGuard lock(topic->mutex);
     return std::visit([&](auto* container) -> size_t {
 
     auto collect_raw = [&](auto& cond_idx) {
@@ -679,7 +702,7 @@ size_t DssDomainShmStore::for_each_raw_cdr_by_cond_slot(
 
     auto* topic = impl_->get_topic(topic_name);
     if (!topic) return 0;
-    CShmRobustLockGuard lock(topic->mutex);
+    TimedTopicGuard lock(topic->mutex);
     return std::visit([&](auto* container) -> size_t {
 
     auto iterate_raw = [&](auto& cond_idx) {
@@ -702,7 +725,7 @@ bool DssDomainShmStore::find_first_raw_cdr_by_cond_slot(const std::string& topic
     if (!impl_ || cond_slot >= MAX_COND_FIELDS || search_bytes.empty()) return false;
     auto* topic = impl_->get_topic(topic_name);
     if (!topic) return false;
-    CShmRobustLockGuard lock(topic->mutex);
+    TimedTopicGuard lock(topic->mutex);
     return std::visit([&](auto* container) -> bool {
 
     auto pick_first = [&](auto& cond_idx) -> bool {
@@ -725,7 +748,7 @@ bool DssDomainShmStore::find_first_by_cond_slot(const std::string& topic_name,
     if (!impl_ || cond_slot >= MAX_COND_FIELDS || search_bytes.empty()) return false;
     auto* topic = impl_->get_topic(topic_name);
     if (!topic) return false;
-    CShmRobustLockGuard lock(topic->mutex);
+    TimedTopicGuard lock(topic->mutex);
     return std::visit([&](auto* container) -> bool {
 
     auto pick_first = [&](auto& cond_idx) -> bool {
@@ -751,7 +774,7 @@ size_t DssDomainShmStore::for_each_by_cond_slot(const std::string& topic_name,
 
     auto* topic = impl_->get_topic(topic_name);
     if (!topic) return 0;
-    CShmRobustLockGuard lock(topic->mutex);
+    TimedTopicGuard lock(topic->mutex);
     return std::visit([&](auto* container) -> size_t {
 
     auto iterate_matches = [&](auto& cond_idx) {
@@ -780,7 +803,7 @@ std::vector<std::shared_ptr<CDynamicInstance>> DssDomainShmStore::find_by_cond_s
 
     auto* topic = impl_->get_topic(topic_name);
     if (!topic) return results;
-    CShmRobustLockGuard lock(topic->mutex);
+    TimedTopicGuard lock(topic->mutex);
     return std::visit([&](auto* container) -> std::vector<std::shared_ptr<CDynamicInstance>> {
 
     auto collect_matches = [&](auto& cond_idx) {
@@ -804,7 +827,7 @@ size_t DssDomainShmStore::get_all_raw_cdr(const std::string& topic_name,
     if (!impl_) return 0;
     auto* topic = impl_->get_topic(topic_name);
     if (!topic) return 0;
-    CShmRobustLockGuard lock(topic->mutex);
+    TimedTopicGuard lock(topic->mutex);
     return std::visit([&](auto* container) -> size_t {
     out_cdr_list.reserve(container->size());
     for (const auto& rec : *container) {
@@ -822,7 +845,7 @@ std::vector<std::shared_ptr<CDynamicInstance>> DssDomainShmStore::get_all(
     if (!impl_->verify_schema_for_read(topic_name, fq_type_name)) return results;
     auto* topic = impl_->get_topic(topic_name);
     if (!topic) return results;
-    CShmRobustLockGuard lock(topic->mutex);
+    TimedTopicGuard lock(topic->mutex);
     return std::visit([&](auto* container) -> std::vector<std::shared_ptr<CDynamicInstance>> {
     results.reserve(container->size());
 
@@ -839,7 +862,7 @@ size_t DssDomainShmStore::count(const std::string& topic_name) {
     if (!impl_) return 0;
     auto* topic = impl_->get_topic(topic_name);
     if (!topic) return 0;
-    CShmRobustLockGuard lock(topic->mutex);
+    TimedTopicGuard lock(topic->mutex);
     return std::visit([](auto* p) { return p->size(); }, topic->data);
 }
 
