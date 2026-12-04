@@ -39,6 +39,8 @@ template <typename T>
 inline constexpr bool is_arithmetic_container_v = is_arithmetic_container<T>::value;
 } // namespace detail
 
+enum class CdrVersion : uint8_t { XCDR1, XCDR2 };
+
 class CDynamicInstance;
 
 using FieldValue = std::variant<
@@ -429,6 +431,9 @@ public:
     std::vector<uint8_t> extract_composite_key_bytes() const;
     std::vector<uint8_t> extract_cond_slot_bytes(size_t cond_slot) const;
     std::vector<uint8_t> to_cdr_buffer() const;
+    // XCDR2 initial subset: flat scalar final-layout structs, little endian.
+    // Returns an empty buffer for unsupported schemas.
+    std::vector<uint8_t> to_cdr_buffer(CdrVersion version) const;
     std::vector<uint8_t> to_cdr_buffer(size_t& out_byte_size) const;
     size_t to_cdr_buffer(std::vector<uint8_t>& out_buf) const;
     size_t calculate_cdr_size() const;
