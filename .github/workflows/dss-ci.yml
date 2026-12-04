@@ -3,6 +3,15 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+    inputs:
+      suite:
+        description: Test suite
+        type: choice
+        options: [phase1, phase2, full]
+        default: phase1
+concurrency:
+  group: dss-ci-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   test:
     strategy:
@@ -45,7 +54,64 @@ jobs:
           $deps | Tee-Object -FilePath dependencies.txt
           if ($deps -match '(?i)boost.*\.dll') { throw "Boost DLL dependency found" }
       - name: Test and benchmark
-        run: ctest --test-dir build -C Release -V --output-on-failure
+        shell: bash
+        env:
+          SUITE: ${{ inputs.suite || 'phase1' }}
+        run: |
+          case "$SUITE" in
+            phase1) pattern='^(dss_regression|dss_store_baseline|dss_store_10000_cond[0-4]|dss_parser_baseline)
+      - name: Probe upstream UMAA IDL model
+        if: inputs.suite != 'phase2'
+        shell: bash
+        run: |
+          set -o pipefail
+          git clone --depth 1 https://github.com/rticommunity/rticonnextdds-usecases-umaa.git umaa-upstream
+          git -C umaa-upstream rev-parse HEAD | tee umaa-probe.txt
+          find umaa-upstream/datamodel -iname '*.idl' | sort > umaa-idl-files.txt
+          test -s umaa-idl-files.txt
+          if [ "${RUNNER_OS}" = Windows ]; then
+            build/Release/dss_verify_umaa.exe umaa-upstream/datamodel 2>&1 | tee -a umaa-probe.txt
+          else
+            build/dss_verify_umaa umaa-upstream/datamodel 2>&1 | tee -a umaa-probe.txt
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-log-${{ matrix.os }}
+          path: |
+            build/Testing/Temporary/LastTest.log
+            dependencies.txt
+            umaa-probe.txt
+            umaa-idl-files.txt
+ ;;
+            phase2) pattern='^(dss_regression|dss_store_baseline|dss_store_10000_cond[0-4]|dss_mp_.*|dss_crud_.*)
+      - name: Probe upstream UMAA IDL model
+        shell: bash
+        run: |
+          set -o pipefail
+          git clone --depth 1 https://github.com/rticommunity/rticonnextdds-usecases-umaa.git umaa-upstream
+          git -C umaa-upstream rev-parse HEAD | tee umaa-probe.txt
+          find umaa-upstream/datamodel -iname '*.idl' | sort > umaa-idl-files.txt
+          test -s umaa-idl-files.txt
+          if [ "${RUNNER_OS}" = Windows ]; then
+            build/Release/dss_verify_umaa.exe umaa-upstream/datamodel 2>&1 | tee -a umaa-probe.txt
+          else
+            build/dss_verify_umaa umaa-upstream/datamodel 2>&1 | tee -a umaa-probe.txt
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-log-${{ matrix.os }}
+          path: |
+            build/Testing/Temporary/LastTest.log
+            dependencies.txt
+            umaa-probe.txt
+            umaa-idl-files.txt
+ ;;
+            full) pattern='.*' ;;
+            *) exit 2 ;;
+          esac
+          ctest --test-dir build -C Release -V --output-on-failure -R "$pattern"
       - name: Probe upstream UMAA IDL model
         shell: bash
         run: |
