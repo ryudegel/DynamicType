@@ -114,3 +114,8 @@ if(Python3_Interpreter_FOUND)
         endforeach()
     endforeach()
 endif()
+
+add_executable(dss_bench_parser tests/bench_parser.cpp)
+target_link_libraries(dss_bench_parser PRIVATE dss_core)
+add_test(NAME dss_parser_baseline COMMAND dss_bench_parser)
+set_tests_properties(dss_parser_baseline PROPERTIES TIMEOUT 180)
