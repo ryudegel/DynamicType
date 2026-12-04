@@ -56,6 +56,13 @@ public:
     uint64_t recovery_count() const noexcept;
     const std::string& name() const noexcept;
 
+    // Opt-in, calling-thread counters for Topic CRUD guards only.
+    static void enable_topic_timing(bool enabled) noexcept;
+    static void reset_topic_timing() noexcept;
+    static void topic_timing(uint64_t& acquisitions, uint64_t& wait_ns, uint64_t& hold_ns) noexcept;
+    static bool topic_timing_enabled() noexcept;
+    static void add_topic_timing(uint64_t wait_ns, uint64_t hold_ns) noexcept;
+
     static bool remove(const std::string& name) noexcept;
     static int64_t current_pid() noexcept;
     static std::string sanitize_name(const std::string& raw);
