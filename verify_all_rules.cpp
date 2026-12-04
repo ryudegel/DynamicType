@@ -1811,6 +1811,28 @@ module DynMod {
         std::cout<<" * [PASS] XCDR1 ABI path and scalar PLAIN_CDR2 golden buffers\n";
     }
 
+    {
+        DSS::CTypeRegistry reg;
+        assert(reg.load_idl_string("struct InnerCdr { double value; }; struct CollectionCdr { long id; double arr[2]; sequence<double,4> seq; InnerCdr inner; };"));
+        auto a=DSS::CDynamicInstance::create(reg,"CollectionCdr");
+        auto b=DSS::CDynamicInstance::create(reg,"CollectionCdr");
+        assert(a && b);
+        (*a)["id"]=7;
+        (*a)["arr"][0]=1.0;
+        (*a)["arr"][1]=2.0;
+        (*a)["inner"]["value"]=3.0;
+        const std::vector<uint8_t> golden={0,7,0,0,7,0,0,0,
+            0,0,0,0,0,0,0xf0,0x3f,0,0,0,0,0,0,0,0x40,
+            0,0,0,0,0,0,0,0,0,0,8,0x40};
+        assert(a->to_cdr_buffer(DSS::CdrVersion::XCDR2)==golden);
+        assert(b->from_cdr_buffer(golden));
+        assert(b->to_cdr_buffer()==a->to_cdr_buffer());
+        auto bad=golden; bad.pop_back();
+        assert(!b->from_cdr_buffer(bad));
+        assert(b->to_cdr_buffer()==a->to_cdr_buffer());
+        std::cout<<" * [PASS] PLAIN_CDR2 primitive array, empty sequence and nested struct golden buffer\n";
+    }
+
     if (argc > 1 && std::string(argv[1]) == "--keep-shm") {
         std::cout << "\n[C++ Writer] Keeping domain_0_sm in shared memory for Python/C# cross-process verification.\n";
         return 0;
