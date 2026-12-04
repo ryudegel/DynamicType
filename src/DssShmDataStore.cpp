@@ -33,6 +33,10 @@
 #include <cstring>
 #include <iostream>
 #include <unordered_map>
+#include <variant>
+#include <type_traits>
+#include <utility>
+#include <stdexcept>
 
 #ifdef max
 #undef max
@@ -58,23 +62,24 @@ using SegmentManager   = bim::segment_manager;
 using ShmByteAllocator = bip::allocator<uint8_t, SegmentManager>;
 using ShmByteVector    = bip::vector<uint8_t, ShmByteAllocator>;
 
+template<size_t N>
 struct DynamicShmRecord {
     ShmByteVector composite_key_bytes;
-    std::array<ShmByteVector, MAX_COND_FIELDS> cond_bytes;
+    std::array<ShmByteVector, N> cond_bytes;
     ShmByteVector cdr_payload_bytes;
-
-    explicit DynamicShmRecord(const ShmByteAllocator& alloc)
-        : composite_key_bytes(alloc),
-          cond_bytes{ShmByteVector(alloc), ShmByteVector(alloc),
-                     ShmByteVector(alloc), ShmByteVector(alloc)},
-          cdr_payload_bytes(alloc) {}
+    template<size_t... I>
+    DynamicShmRecord(const ShmByteAllocator& a, std::index_sequence<I...>)
+        : composite_key_bytes(a), cond_bytes{{(static_cast<void>(I), ShmByteVector(a))...}},
+          cdr_payload_bytes(a) {}
+    explicit DynamicShmRecord(const ShmByteAllocator& a)
+        : DynamicShmRecord(a, std::make_index_sequence<N>{}) {}
 };
 
-template <size_t CondSlot>
+template<size_t N, size_t S>
 struct CondSlotExtractor {
     using result_type = const ShmByteVector&;
-    result_type operator()(const DynamicShmRecord& rec) const noexcept {
-        return rec.cond_bytes[CondSlot];
+    result_type operator()(const DynamicShmRecord<N>& r) const noexcept {
+        return r.cond_bytes[S];
     }
 };
 
@@ -130,27 +135,31 @@ struct tag_cond_1 {};
 struct tag_cond_2 {};
 struct tag_cond_3 {};
 
-struct DynamicTopicTrait {
-    using Allocator = bip::allocator<DynamicShmRecord, SegmentManager>;
-
-    using Container = boost::multi_index::multi_index_container<
-        DynamicShmRecord,
-        bmi::indexed_by<
-            bmi::hashed_unique<
-                bmi::tag<tag_pk>,
-                bmi::member<DynamicShmRecord, ShmByteVector, &DynamicShmRecord::composite_key_bytes>,
-                ShmByteVectorHash, ShmByteVectorEqual
-            >,
-            bmi::ordered_non_unique<bmi::tag<tag_cond_0>, CondSlotExtractor<0>, ShmByteVectorLess>,
-            bmi::ordered_non_unique<bmi::tag<tag_cond_1>, CondSlotExtractor<1>, ShmByteVectorLess>,
-            bmi::ordered_non_unique<bmi::tag<tag_cond_2>, CondSlotExtractor<2>, ShmByteVectorLess>,
-            bmi::ordered_non_unique<bmi::tag<tag_cond_3>, CondSlotExtractor<3>, ShmByteVectorLess>
-        >,
-        Allocator
-    >;
+template<size_t S> struct tag_cond {};
+template<size_t N, class Seq> struct TopicIndices;
+template<size_t N, size_t... S>
+struct TopicIndices<N, std::index_sequence<S...>> {
+    using Record = DynamicShmRecord<N>;
+    using type = bmi::indexed_by<
+        bmi::hashed_unique<bmi::tag<tag_pk>,
+            bmi::member<Record, ShmByteVector, &Record::composite_key_bytes>,
+            ShmByteVectorHash, ShmByteVectorEqual>,
+        bmi::ordered_non_unique<bmi::tag<tag_cond<S>>, CondSlotExtractor<N,S>, ShmByteVectorLess>...>;
 };
+template<size_t N>
+using Container = bmi::multi_index_container<DynamicShmRecord<N>,
+    typename TopicIndices<N,std::make_index_sequence<N>>::type,
+    bip::allocator<DynamicShmRecord<N>, SegmentManager>>;
+using Topic = std::variant<Container<0>*, Container<1>*, Container<2>*, Container<3>*, Container<4>*>;
 
-using Container = DynamicTopicTrait::Container;
+template<size_t N = 0, class C, class F>
+bool visit_cond(C& c, size_t slot, F&& f) {
+    if constexpr (N < std::tuple_size<decltype(std::declval<typename C::value_type>().cond_bytes)>::value) {
+        if (slot == N) { f(c.template get<tag_cond<N>>()); return true; }
+        return visit_cond<N+1>(c, slot, std::forward<F>(f));
+    }
+    return false;
+}
 
 struct TopicSchemaRecord {
     ShmByteVector topic_name;
@@ -190,7 +199,7 @@ struct DssDomainShmStore::Impl {
     const CTypeRegistry* registry = nullptr;
     CShmRobustMutex shm_mutex;
     std::unique_ptr<bim> seg;
-    std::unordered_map<std::string, Container*> topic_cache;
+    std::unordered_map<std::string, Topic> topic_cache;
 
     Impl(int dom_id, size_t shm_size, const CTypeRegistry* reg)
         : domain_id(dom_id),
@@ -207,15 +216,37 @@ struct DssDomainShmStore::Impl {
     std::unordered_map<std::string, uint64_t> verified_topic_hashes;
     std::unordered_map<std::string, uint64_t> local_type_hash_cache;
 
-    Container* get_or_create_unlocked(const std::string& topic_name) {
-        auto it = topic_cache.find(topic_name);
-        if (it != topic_cache.end()) {
-            return it->second;
+    template<size_t N>
+    Topic create_topic(const std::string& name) {
+        using C = Container<N>;
+        typename C::allocator_type alloc(seg->get_segment_manager());
+        return seg->find_or_construct<C>(name.c_str())(alloc);
+    }
+
+    // A persistent count is selected only by registration or first write.
+    // Read/ensure on an unknown topic must not fix its layout.
+    Topic* get_topic(const std::string& topic, size_t requested = MAX_COND_FIELDS+1) {
+        auto it = topic_cache.find(topic);
+        if (it != topic_cache.end())
+            return requested <= MAX_COND_FIELDS && it->second.index() != requested ? nullptr : &it->second;
+        const auto name = std::string("__dss_v3_data__") + topic;
+        const auto meta = std::string("__dss_v3_count__") + topic;
+        auto count = seg->find<size_t>(meta.c_str()).first;
+        if (!count) {
+            if (requested > MAX_COND_FIELDS) return nullptr;
+            count = seg->construct<size_t>(meta.c_str())(requested);
         }
-        DynamicTopicTrait::Allocator alloc(seg->get_segment_manager());
-        Container* ptr = seg->find_or_construct<Container>((std::string("__dss_ordered_v2__") + topic_name).c_str())(alloc);
-        topic_cache[topic_name] = ptr;
-        return ptr;
+        if (*count > MAX_COND_FIELDS || (requested <= MAX_COND_FIELDS && requested != *count)) return nullptr;
+        Topic t;
+        switch (*count) {
+            case 0: t = create_topic<0>(name); break;
+            case 1: t = create_topic<1>(name); break;
+            case 2: t = create_topic<2>(name); break;
+            case 3: t = create_topic<3>(name); break;
+            case 4: t = create_topic<4>(name); break;
+            default: return nullptr;
+        }
+        return &topic_cache.emplace(topic,t).first->second;
     }
 
     TopicSchemaTable* get_or_create_schema_table_unlocked() {
@@ -243,7 +274,7 @@ struct DssDomainShmStore::Impl {
                                                 uint32_t key_count,
                                                 uint32_t cond_count)
     {
-        if (topic_name.empty() || schema_hash == 0) return false;
+        if (topic_name.empty() || schema_hash == 0 || cond_count > MAX_COND_FIELDS) return false;
         TopicSchemaTable* tbl = get_or_create_schema_table_unlocked();
         for (const auto& rec : *tbl) {
             if (shm_bytes_equal_str(rec.topic_name, topic_name)) {
@@ -255,6 +286,7 @@ struct DssDomainShmStore::Impl {
                               << "' (hash=0x" << schema_hash << ")" << std::dec << "\n";
                     return false;
                 }
+                if (!get_topic(topic_name, cond_count)) return false;
                 verified_topic_hashes[topic_name] = schema_hash;
                 return true;
             }
@@ -266,8 +298,8 @@ struct DssDomainShmStore::Impl {
         rec.schema_hash = schema_hash;
         rec.key_count = key_count;
         rec.cond_count = cond_count;
+        if (!get_topic(topic_name, cond_count)) return false;
         tbl->push_back(std::move(rec));
-        (void)get_or_create_unlocked(topic_name);
         verified_topic_hashes[topic_name] = schema_hash;
         return true;
     }
@@ -323,7 +355,7 @@ DssDomainShmStore::~DssDomainShmStore() noexcept = default;
 bool DssDomainShmStore::ensure_topic(const std::string& topic_name) {
     if (!impl_) return false;
     CShmRobustLockGuard lock(impl_->shm_mutex);
-    return impl_->get_or_create_unlocked(topic_name) != nullptr;
+    return !topic_name.empty();
 }
 
 bool DssDomainShmStore::remove_segment(int domain_id) noexcept {
@@ -405,22 +437,25 @@ bool DssDomainShmStore::upsert_raw(
     const std::vector<uint8_t>& cdr_bytes)
 {
     if (!impl_) return false;
-    const size_t clamped_conds = std::min(MAX_COND_FIELDS, num_conds);
+    if (num_conds > MAX_COND_FIELDS) return false;
+    const size_t clamped_conds = num_conds;
 
     CShmRobustLockGuard lock(impl_->shm_mutex);
-    Container* container = impl_->get_or_create_unlocked(topic_name);
-    auto& pk_index = container->get<tag_pk>();
+    auto* topic = impl_->get_topic(topic_name, clamped_conds);
+    if (!topic) return false;
+    return std::visit([&](auto* container) -> bool {
+    auto& pk_index = container->template get<tag_pk>();
     auto it = pk_index.find(pk_bytes);
 
     if (it == pk_index.end()) {
         ShmByteAllocator byte_alloc(impl_->seg->get_segment_manager());
-        DynamicShmRecord rec(byte_alloc);
+        typename std::remove_reference_t<decltype(*container)>::value_type rec(byte_alloc);
         rec.composite_key_bytes.assign(pk_bytes.begin(), pk_bytes.end());
         rec.cdr_payload_bytes.assign(cdr_bytes.begin(), cdr_bytes.end());
         for (size_t s = 0; s < clamped_conds; ++s) {
             rec.cond_bytes[s].assign(cond_bytes[s].begin(), cond_bytes[s].end());
         }
-        pk_index.insert(std::move(rec));
+        return pk_index.insert(std::move(rec)).second;
     } else {
         bool cond_changed = false;
         ShmByteVectorEqual eq;
@@ -434,7 +469,7 @@ bool DssDomainShmStore::upsert_raw(
             auto& mutable_payload = const_cast<ShmByteVector&>(it->cdr_payload_bytes);
             mutable_payload.assign(cdr_bytes.begin(), cdr_bytes.end());
         } else {
-            pk_index.modify(it, [&](DynamicShmRecord& rec) {
+            return pk_index.modify(it, [&](auto& rec) {
                 rec.cdr_payload_bytes.assign(cdr_bytes.begin(), cdr_bytes.end());
                 for (size_t s = 0; s < clamped_conds; ++s) {
                     rec.cond_bytes[s].assign(cond_bytes[s].begin(), cond_bytes[s].end());
@@ -443,6 +478,7 @@ bool DssDomainShmStore::upsert_raw(
         }
     }
     return true;
+    }, *topic);
 }
 
 std::vector<uint8_t> DssDomainShmStore::upsert(const std::string& topic_name, const CDynamicInstance& inst) {
@@ -476,21 +512,23 @@ std::vector<uint8_t> DssDomainShmStore::upsert(const std::string& topic_name, co
         local_conds[s] = inst.extract_cond_slot_bytes(s);
     }
 
-    upsert_raw(topic_name, pk_std, local_conds, num_conds, cdr_std);
+    if (!upsert_raw(topic_name, pk_std, local_conds, num_conds, cdr_std)) return {};
     return cdr_std;
 }
 
 bool DssDomainShmStore::erase_raw_by_key(const std::string& topic_name, const std::vector<uint8_t>& pk_bytes) {
     if (!impl_) return false;
     CShmRobustLockGuard lock(impl_->shm_mutex);
-    Container* container = impl_->get_or_create_unlocked(topic_name);
-    auto& pk_index = container->get<tag_pk>();
+    auto* topic = impl_->get_topic(topic_name);
+    if (!topic) return false;
+    return std::visit([&](auto* container) -> bool {
+    auto& pk_index = container->template get<tag_pk>();
     auto it = pk_index.find(pk_bytes);
     if (it == pk_index.end()) return false;
     pk_index.erase(it);
     return true;
+    }, *topic);
 }
-
 bool DssDomainShmStore::erase_by_key(const std::string& topic_name, const CDynamicInstance& key_probe) {
     if (!key_probe.schema) return false;
     return erase_raw_by_key(topic_name, key_probe.extract_composite_key_bytes());
@@ -502,15 +540,17 @@ bool DssDomainShmStore::get_raw_cdr_by_key(const std::string& topic_name,
 {
     if (!impl_) return false;
     CShmRobustLockGuard lock(impl_->shm_mutex);
-    Container* container = impl_->get_or_create_unlocked(topic_name);
-    auto& pk_index = container->get<tag_pk>();
+    auto* topic = impl_->get_topic(topic_name);
+    if (!topic) return false;
+    return std::visit([&](auto* container) -> bool {
+    auto& pk_index = container->template get<tag_pk>();
     auto it = pk_index.find(pk_bytes);
     if (it == pk_index.end()) return false;
 
     out_cdr.assign(it->cdr_payload_bytes.begin(), it->cdr_payload_bytes.end());
     return true;
+    }, *topic);
 }
-
 bool DssDomainShmStore::find_by_key(const std::string& topic_name,
                                     const CDynamicInstance& key_probe,
                                     CDynamicInstance& out_reusable_inst)
@@ -519,13 +559,15 @@ bool DssDomainShmStore::find_by_key(const std::string& topic_name,
     if (!impl_->verify_schema_for_read(topic_name, key_probe.schema->fq_name)) return false;
     std::vector<uint8_t> pk_bytes = key_probe.extract_composite_key_bytes();
     CShmRobustLockGuard lock(impl_->shm_mutex);
-    Container* container = impl_->get_or_create_unlocked(topic_name);
-    auto& pk_index = container->get<tag_pk>();
+    auto* topic = impl_->get_topic(topic_name);
+    if (!topic) return false;
+    return std::visit([&](auto* container) -> bool {
+    auto& pk_index = container->template get<tag_pk>();
     auto it = pk_index.find(pk_bytes);
     if (it == pk_index.end()) return false;
     return out_reusable_inst.from_cdr_buffer(it->cdr_payload_bytes.data(), it->cdr_payload_bytes.size());
+    }, *topic);
 }
-
 std::shared_ptr<CDynamicInstance> DssDomainShmStore::find_by_key(const std::string& topic_name,
                                                                  const CDynamicInstance& key_probe)
 {
@@ -549,7 +591,9 @@ size_t DssDomainShmStore::find_raw_cdr_by_cond_slot(const std::string& topic_nam
     if (!impl_ || cond_slot >= MAX_COND_FIELDS || search_bytes.empty()) return 0;
 
     CShmRobustLockGuard lock(impl_->shm_mutex);
-    Container* container = impl_->get_or_create_unlocked(topic_name);
+    auto* topic = impl_->get_topic(topic_name);
+    if (!topic) return 0;
+    return std::visit([&](auto* container) -> size_t {
 
     auto collect_raw = [&](auto& cond_idx) {
         auto range = cond_idx.equal_range(search_bytes);
@@ -558,16 +602,10 @@ size_t DssDomainShmStore::find_raw_cdr_by_cond_slot(const std::string& topic_nam
         }
     };
 
-    switch (cond_slot) {
-        case 0: collect_raw(container->get<tag_cond_0>()); break;
-        case 1: collect_raw(container->get<tag_cond_1>()); break;
-        case 2: collect_raw(container->get<tag_cond_2>()); break;
-        case 3: collect_raw(container->get<tag_cond_3>()); break;
-        default: break;
-    }
+    visit_cond(*container, cond_slot, collect_raw);
     return out_cdr_list.size();
+    }, *topic);
 }
-
 size_t DssDomainShmStore::for_each_raw_cdr_by_cond_slot(
     const std::string& topic_name,
     size_t cond_slot,
@@ -578,7 +616,9 @@ size_t DssDomainShmStore::for_each_raw_cdr_by_cond_slot(
     size_t matched = 0;
 
     CShmRobustLockGuard lock(impl_->shm_mutex);
-    Container* container = impl_->get_or_create_unlocked(topic_name);
+    auto* topic = impl_->get_topic(topic_name);
+    if (!topic) return 0;
+    return std::visit([&](auto* container) -> size_t {
 
     auto iterate_raw = [&](auto& cond_idx) {
         auto range = cond_idx.equal_range(search_bytes);
@@ -588,16 +628,10 @@ size_t DssDomainShmStore::for_each_raw_cdr_by_cond_slot(
         }
     };
 
-    switch (cond_slot) {
-        case 0: iterate_raw(container->get<tag_cond_0>()); break;
-        case 1: iterate_raw(container->get<tag_cond_1>()); break;
-        case 2: iterate_raw(container->get<tag_cond_2>()); break;
-        case 3: iterate_raw(container->get<tag_cond_3>()); break;
-        default: break;
-    }
+    visit_cond(*container, cond_slot, iterate_raw);
     return matched;
+    }, *topic);
 }
-
 bool DssDomainShmStore::find_first_raw_cdr_by_cond_slot(const std::string& topic_name,
                                                         size_t cond_slot,
                                                         const std::vector<uint8_t>& search_bytes,
@@ -605,7 +639,9 @@ bool DssDomainShmStore::find_first_raw_cdr_by_cond_slot(const std::string& topic
 {
     if (!impl_ || cond_slot >= MAX_COND_FIELDS || search_bytes.empty()) return false;
     CShmRobustLockGuard lock(impl_->shm_mutex);
-    Container* container = impl_->get_or_create_unlocked(topic_name);
+    auto* topic = impl_->get_topic(topic_name);
+    if (!topic) return false;
+    return std::visit([&](auto* container) -> bool {
 
     auto pick_first = [&](auto& cond_idx) -> bool {
         auto range = cond_idx.equal_range(search_bytes);
@@ -614,15 +650,11 @@ bool DssDomainShmStore::find_first_raw_cdr_by_cond_slot(const std::string& topic
         return true;
     };
 
-    switch (cond_slot) {
-        case 0: return pick_first(container->get<tag_cond_0>());
-        case 1: return pick_first(container->get<tag_cond_1>());
-        case 2: return pick_first(container->get<tag_cond_2>());
-        case 3: return pick_first(container->get<tag_cond_3>());
-        default: return false;
-    }
+    bool found = false;
+    visit_cond(*container, cond_slot, [&](auto& idx) { found = pick_first(idx); });
+    return found;
+    }, *topic);
 }
-
 bool DssDomainShmStore::find_first_by_cond_slot(const std::string& topic_name,
                                                 size_t cond_slot,
                                                 const std::vector<uint8_t>& search_bytes,
@@ -630,7 +662,9 @@ bool DssDomainShmStore::find_first_by_cond_slot(const std::string& topic_name,
 {
     if (!impl_ || cond_slot >= MAX_COND_FIELDS || search_bytes.empty()) return false;
     CShmRobustLockGuard lock(impl_->shm_mutex);
-    Container* container = impl_->get_or_create_unlocked(topic_name);
+    auto* topic = impl_->get_topic(topic_name);
+    if (!topic) return false;
+    return std::visit([&](auto* container) -> bool {
 
     auto pick_first = [&](auto& cond_idx) -> bool {
         auto range = cond_idx.equal_range(search_bytes);
@@ -639,15 +673,11 @@ bool DssDomainShmStore::find_first_by_cond_slot(const std::string& topic_name,
                                                  range.first->cdr_payload_bytes.size());
     };
 
-    switch (cond_slot) {
-        case 0: return pick_first(container->get<tag_cond_0>());
-        case 1: return pick_first(container->get<tag_cond_1>());
-        case 2: return pick_first(container->get<tag_cond_2>());
-        case 3: return pick_first(container->get<tag_cond_3>());
-        default: return false;
-    }
+    bool found = false;
+    visit_cond(*container, cond_slot, [&](auto& idx) { found = pick_first(idx); });
+    return found;
+    }, *topic);
 }
-
 size_t DssDomainShmStore::for_each_by_cond_slot(const std::string& topic_name,
                                                 size_t cond_slot,
                                                 const std::vector<uint8_t>& search_bytes,
@@ -658,7 +688,9 @@ size_t DssDomainShmStore::for_each_by_cond_slot(const std::string& topic_name,
     size_t matched = 0;
 
     CShmRobustLockGuard lock(impl_->shm_mutex);
-    Container* container = impl_->get_or_create_unlocked(topic_name);
+    auto* topic = impl_->get_topic(topic_name);
+    if (!topic) return 0;
+    return std::visit([&](auto* container) -> size_t {
 
     auto iterate_matches = [&](auto& cond_idx) {
         auto range = cond_idx.equal_range(search_bytes);
@@ -670,16 +702,10 @@ size_t DssDomainShmStore::for_each_by_cond_slot(const std::string& topic_name,
         }
     };
 
-    switch (cond_slot) {
-        case 0: iterate_matches(container->get<tag_cond_0>()); break;
-        case 1: iterate_matches(container->get<tag_cond_1>()); break;
-        case 2: iterate_matches(container->get<tag_cond_2>()); break;
-        case 3: iterate_matches(container->get<tag_cond_3>()); break;
-        default: break;
-    }
+    visit_cond(*container, cond_slot, iterate_matches);
     return matched;
+    }, *topic);
 }
-
 std::vector<std::shared_ptr<CDynamicInstance>> DssDomainShmStore::find_by_cond_slot(
     const std::string& topic_name,
     const std::string& fq_type_name,
@@ -691,7 +717,9 @@ std::vector<std::shared_ptr<CDynamicInstance>> DssDomainShmStore::find_by_cond_s
     if (!impl_->verify_schema_for_read(topic_name, fq_type_name)) return results;
 
     CShmRobustLockGuard lock(impl_->shm_mutex);
-    Container* container = impl_->get_or_create_unlocked(topic_name);
+    auto* topic = impl_->get_topic(topic_name);
+    if (!topic) return results;
+    return std::visit([&](auto* container) -> std::vector<std::shared_ptr<CDynamicInstance>> {
 
     auto collect_matches = [&](auto& cond_idx) {
         auto range = cond_idx.equal_range(search_bytes);
@@ -703,30 +731,26 @@ std::vector<std::shared_ptr<CDynamicInstance>> DssDomainShmStore::find_by_cond_s
         }
     };
 
-    switch (cond_slot) {
-        case 0: collect_matches(container->get<tag_cond_0>()); break;
-        case 1: collect_matches(container->get<tag_cond_1>()); break;
-        case 2: collect_matches(container->get<tag_cond_2>()); break;
-        case 3: collect_matches(container->get<tag_cond_3>()); break;
-        default: break;
-    }
+    visit_cond(*container, cond_slot, collect_matches);
     return results;
+    }, *topic);
 }
-
 size_t DssDomainShmStore::get_all_raw_cdr(const std::string& topic_name,
                                           std::vector<std::vector<uint8_t>>& out_cdr_list)
 {
     out_cdr_list.clear();
     if (!impl_) return 0;
     CShmRobustLockGuard lock(impl_->shm_mutex);
-    Container* container = impl_->get_or_create_unlocked(topic_name);
+    auto* topic = impl_->get_topic(topic_name);
+    if (!topic) return 0;
+    return std::visit([&](auto* container) -> size_t {
     out_cdr_list.reserve(container->size());
     for (const auto& rec : *container) {
         out_cdr_list.emplace_back(rec.cdr_payload_bytes.begin(), rec.cdr_payload_bytes.end());
     }
     return out_cdr_list.size();
+    }, *topic);
 }
-
 std::vector<std::shared_ptr<CDynamicInstance>> DssDomainShmStore::get_all(
     const std::string& topic_name,
     const std::string& fq_type_name)
@@ -735,7 +759,9 @@ std::vector<std::shared_ptr<CDynamicInstance>> DssDomainShmStore::get_all(
     if (!impl_ || !impl_->registry) return results;
     if (!impl_->verify_schema_for_read(topic_name, fq_type_name)) return results;
     CShmRobustLockGuard lock(impl_->shm_mutex);
-    Container* container = impl_->get_or_create_unlocked(topic_name);
+    auto* topic = impl_->get_topic(topic_name);
+    if (!topic) return results;
+    return std::visit([&](auto* container) -> std::vector<std::shared_ptr<CDynamicInstance>> {
     results.reserve(container->size());
 
     for (const auto& rec : *container) {
@@ -745,12 +771,13 @@ std::vector<std::shared_ptr<CDynamicInstance>> DssDomainShmStore::get_all(
         }
     }
     return results;
+    }, *topic);
 }
-
 size_t DssDomainShmStore::count(const std::string& topic_name) {
     if (!impl_) return 0;
     CShmRobustLockGuard lock(impl_->shm_mutex);
-    return impl_->get_or_create_unlocked(topic_name)->size();
+    auto* topic = impl_->get_topic(topic_name);
+    return topic ? std::visit([](auto* p) { return p->size(); }, *topic) : 0;
 }
 
 const std::string& DssDomainShmStore::domain_shm_name() const noexcept {
