@@ -2372,6 +2372,46 @@ struct CDynamicInstance::Impl {
         return out;
     }
 
+    // Initial PLAIN_CDR2 subset. Reject unsupported layouts rather than
+    // emitting legacy bytes under an XCDR2 encapsulation identifier.
+    bool supports_plain_cdr2() const {
+        if (!schema || !registry || schema->category != TypeDescriptor::Category::STRUCT)
+            return false;
+        for (size_t i=0; i<schema->members.size(); ++i) {
+            const auto& m=get_resolved_member(i);
+            if (schema->members[i].is_optional || m.is_optional || m.is_array() || m.is_sequence())
+                return false;
+            if (i>=member_slots_.size() || !member_slots_[i]) return false;
+            if (!std::visit([](const auto& v) {
+                using T=std::decay_t<decltype(v)>;
+                return std::is_arithmetic_v<T> || std::is_same_v<T,std::string>;
+            }, *member_slots_[i])) return false;
+        }
+        return true;
+    }
+
+    std::vector<uint8_t> to_plain_cdr2() const {
+        if (!supports_plain_cdr2()) return {};
+        std::vector<uint8_t> out{0,7,0,0};
+        for (size_t i=0; i<schema->members.size(); ++i)
+            serialize_cdr_field(*member_slots_[i], get_resolved_member(i), out, 4, 4);
+        return out;
+    }
+
+    bool from_plain_cdr2(const uint8_t* data, size_t size) {
+        if (!supports_plain_cdr2() || data[2]!=0 || data[3]!=0) return false;
+        // Decode into temporary scalar values; commit only after validation.
+        Impl tmp(*this);
+        size_t offset=4;
+        for (size_t i=0; i<schema->members.size(); ++i) {
+            if (!tmp.deserialize_single_member_fast(schema->members[i], get_resolved_member(i),
+                    *tmp.member_slots_[i], data, size, offset, 4, 4)) return false;
+        }
+        if (offset!=size) return false;
+        *this=std::move(tmp);
+        return true;
+    }
+
     std::vector<uint8_t> to_cdr_buffer() const {
         std::vector<uint8_t> out;
         if (!schema || !registry) return out;
@@ -2404,6 +2444,8 @@ struct CDynamicInstance::Impl {
     }
 
     bool from_cdr_buffer(const uint8_t* data, size_t size) {
+        if (data && size >= 4 && data[0]==0 && data[1]==7)
+            return from_plain_cdr2(data,size);
         size_t offset = 0;
         if (!CdrStream::verify_and_skip_header(data, size, offset)) return false;
         return deserialize_struct_body(data, size, offset, CdrStream::ENCAPSULATION_HEADER_SIZE);
@@ -2889,13 +2931,13 @@ public:
         }
     }
 
-    static void serialize_cdr_field(const FieldValue& v, const MemberDescriptor& resolved, std::vector<uint8_t>& buf, size_t base_offset) {
+    static void serialize_cdr_field(const FieldValue& v, const MemberDescriptor& resolved, std::vector<uint8_t>& buf, size_t base_offset, size_t max_alignment = 8) {
         std::visit([&](const auto& arg) {
             using T = std::decay_t<decltype(arg)>;
             if constexpr (std::is_same_v<T, bool>) {
                 buf.push_back(arg ? 1 : 0);
             } else if constexpr (std::is_arithmetic_v<T>) {
-                CdrStream::align_write(buf, sizeof(T), base_offset);
+                CdrStream::align_write(buf, std::min(sizeof(T), max_alignment), base_offset);
                 const uint8_t* p = reinterpret_cast<const uint8_t*>(&arg);
                 buf.insert(buf.end(), p, p + sizeof(T));
             } else if constexpr (std::is_same_v<T, std::string>) {
@@ -2956,7 +2998,7 @@ public:
                                         const uint8_t* buf,
                                         size_t size,
                                         size_t& offset,
-                                        size_t base_offset)
+                                        size_t base_offset, size_t max_alignment = 8)
     {
         bool ok = true;
         std::visit([&](auto& arg) {
@@ -2965,7 +3007,7 @@ public:
                 if (offset >= size) { ok = false; return; }
                 arg = (buf[offset++] != 0);
             } else if constexpr (std::is_arithmetic_v<T>) {
-                CdrStream::align_read(offset, sizeof(T), base_offset);
+                CdrStream::align_read(offset, std::min(sizeof(T), max_alignment), base_offset);
                 if (offset > size || sizeof(T) > size - offset) { ok = false; return; }
                 std::memcpy(&arg, buf + offset, sizeof(T));
                 offset += sizeof(T);
@@ -3311,6 +3353,11 @@ bool CDynamicInstance::equals_double_array(const std::string& path, const double
 std::vector<uint8_t> CDynamicInstance::extract_composite_key_bytes() const { return impl_ ? impl_->extract_composite_key_bytes() : std::vector<uint8_t>{}; }
 std::vector<uint8_t> CDynamicInstance::extract_cond_slot_bytes(size_t cond_slot) const { return impl_ ? impl_->extract_cond_slot_bytes(cond_slot) : std::vector<uint8_t>{}; }
 std::vector<uint8_t> CDynamicInstance::to_cdr_buffer() const { return impl_ ? impl_->to_cdr_buffer() : std::vector<uint8_t>{}; }
+std::vector<uint8_t> CDynamicInstance::to_cdr_buffer(CdrVersion version) const {
+    if (version == CdrVersion::XCDR1) return to_cdr_buffer();
+    if (version == CdrVersion::XCDR2 && impl_) return impl_->to_plain_cdr2();
+    return {};
+}
 std::vector<uint8_t> CDynamicInstance::to_cdr_buffer(size_t& out_byte_size) const { if (!impl_) { out_byte_size = 0; return {}; } return impl_->to_cdr_buffer(out_byte_size); }
 size_t CDynamicInstance::to_cdr_buffer(std::vector<uint8_t>& out_buf) const { return impl_ ? impl_->to_cdr_buffer(out_buf) : 0; }
 size_t CDynamicInstance::calculate_cdr_size() const { return impl_ ? impl_->calculate_cdr_size() : 0; }
