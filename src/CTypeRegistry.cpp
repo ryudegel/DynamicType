@@ -196,12 +196,26 @@ public:
                           return a.rel_path < b.rel_path;
                       });
 
-            const uintmax_t fingerprint = compute_schema_fingerprint(all_schema_files);
+            uintmax_t fingerprint = compute_schema_fingerprint(all_schema_files);
+            bool cache_inputs_ok = true;
+            if (use_binary_cache_) {
+                // Content validation also detects edits preserving size and timestamp.
+                uint64_t h = static_cast<uint64_t>(fingerprint);
+                for (const auto& meta : all_schema_files) {
+                    std::string content;
+                    if (!read_file_fast(meta.full_path, content)) {
+                        cache_inputs_ok = false;
+                        break;
+                    }
+                    for (unsigned char c : content) { h ^= c; h *= 1099511628211ULL; }
+                }
+                fingerprint = h ? h : 1;
+            }
 
             // Restore immediately from binary cache if file count & cross-platform fingerprint match
             size_t cached_file_cnt = 0;
             if (use_binary_cache_ &&
-                cache_mode_ == CacheValidationMode::FINGERPRINT &&
+                cache_mode_ == CacheValidationMode::FINGERPRINT && cache_inputs_ok &&
                 !all_schema_files.empty() &&
                 load_binary_cache(cache_file, cached_file_cnt, fingerprint, all_schema_files.size())) {
                 return cached_file_cnt;
@@ -217,7 +231,7 @@ public:
 
             resolve_all_inheritance();
 
-            if (use_binary_cache_ && count > 0) {
+            if (use_binary_cache_ && cache_inputs_ok && count > 0 && count == all_schema_files.size()) {
                 save_binary_cache(cache_file, all_schema_files.size(), fingerprint);
             }
             return count;
@@ -791,7 +805,7 @@ public:
             std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
             if (!ofs) return false;
 
-            const uint32_t magic = 0x44535331; // "DSS1"
+            const uint32_t magic = 0x44535332; // "DSS2"
             uint64_t fc = file_count;
             uint64_t fp = fingerprint;
             ofs.write(reinterpret_cast<const char*>(&magic), sizeof(magic));
@@ -865,7 +879,7 @@ public:
 
         uint32_t magic = 0;
         uint64_t fc = 0, fp = 0;
-        if (!ifs.read(reinterpret_cast<char*>(&magic), sizeof(magic)) || magic != 0x44535331) return false;
+        if (!ifs.read(reinterpret_cast<char*>(&magic), sizeof(magic)) || magic != 0x44535332) return false;
         if (!ifs.read(reinterpret_cast<char*>(&fc), sizeof(fc)) || fc == 0) return false;
         if (expected_file_count != 0 && fc != expected_file_count) return false;
         if (!ifs.read(reinterpret_cast<char*>(&fp), sizeof(fp)) || (expected_fingerprint != 0 && fp != expected_fingerprint)) return false;
@@ -1152,11 +1166,11 @@ private:
         std::ifstream ifs(p, std::ios::in | std::ios::binary | std::ios::ate);
         if (!ifs) return false;
         auto sz = ifs.tellg();
-        if (sz <= 0) { out_content.clear(); return true; }
+        if (sz < 0) return false;
+        if (sz == 0) { out_content.clear(); return true; }
         out_content.resize(static_cast<size_t>(sz));
         ifs.seekg(0, std::ios::beg);
-        ifs.read(&out_content[0], sz);
-        return true;
+        return static_cast<bool>(ifs.read(&out_content[0], sz));
     }
 
     bool load_file_fast_no_resolve(const fs::path& exact_path) {
@@ -1164,17 +1178,26 @@ private:
         if (!loaded_files_.insert(path_key).second) return true;
 
         std::string content;
-        if (!read_file_fast(exact_path, content)) return false;
+        if (!read_file_fast(exact_path, content)) {
+            loaded_files_.erase(path_key);
+            return false;
+        }
 
         std::string ext = to_lower(exact_path.extension().string());
         if (ext == ".idl") {
             parse_idl_document(content, exact_path.parent_path());
         } else {
             MiniXmlNode root = parse_xml_document(content);
+            bool recognized = false;
             for (const auto& child : root.children) {
                 if (child.tag == "types" || child.tag == "dds") {
+                    recognized = true;
                     parse_xml_scope(child, "", exact_path.parent_path());
                 }
+            }
+            if (!recognized) {
+                loaded_files_.erase(path_key);
+                return false;
             }
         }
         return true;
