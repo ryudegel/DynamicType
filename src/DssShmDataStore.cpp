@@ -223,7 +223,12 @@ struct DssDomainShmStore::Impl {
             name += hex[ch >> 4];
             name += hex[ch & 15];
         }
-        if (name.size() > 180) throw std::invalid_argument("Topic mutex name too long");
+        if (name.size() > 180) {
+            // Hash long names deterministically; a collision only shares a lock.
+            uint64_t h = 14695981039346656037ULL;
+            for (unsigned char ch : topic) { h ^= ch; h *= 1099511628211ULL; }
+            name = domain + "_topic_v4_long_" + std::to_string(h);
+        }
         return name;
     }
 
@@ -405,6 +410,18 @@ bool DssDomainShmStore::remove_segment(int domain_id) noexcept {
     const std::string mtx_name = shm_name + "_mtx";
     bool ok_shm = true;
 #ifndef _WIN32
+    // Offline cleanup only: all attached processes must have exited.
+    try {
+        bim segment(bip::open_only, shm_name.c_str());
+        const std::string prefix = "__dss_v4_count__";
+        for (auto it = segment.named_begin(); it != segment.named_end(); ++it) {
+            const std::string name(it->name(), it->name_length());
+            if (name.compare(0, prefix.size(), prefix) == 0)
+                CShmRobustMutex::remove(Impl::topic_mutex_name(shm_name, name.substr(prefix.size())));
+        }
+    } catch (...) {
+        // Missing segment or inaccessible metadata: still attempt removal.
+    }
     ok_shm = bip::shared_memory_object::remove(shm_name.c_str());
 #endif
     bool ok_mtx = CShmRobustMutex::remove(mtx_name);
