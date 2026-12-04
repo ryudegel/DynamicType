@@ -84,3 +84,20 @@ endforeach()
 
 add_executable(dss_verify_umaa tests/verify_umaa.cpp)
 target_link_libraries(dss_verify_umaa PRIVATE dss_core)
+
+add_executable(dss_bench_multiprocess tests/bench_multiprocess.cpp)
+target_link_libraries(dss_bench_multiprocess PRIVATE dss_core)
+if(NOT WIN32)
+    target_link_libraries(dss_bench_multiprocess PRIVATE Threads::Threads)
+endif()
+find_package(Python3 COMPONENTS Interpreter)
+if(Python3_Interpreter_FOUND)
+    foreach(apps IN ITEMS 1 10 30 50 100 150)
+        foreach(topics IN ITEMS 1 10 50 150)
+            add_test(NAME dss_mp_${apps}_topics${topics}
+                COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_multiprocess.py"
+                $<TARGET_FILE:dss_bench_multiprocess> ${apps} ${topics})
+            set_tests_properties(dss_mp_${apps}_topics${topics} PROPERTIES RUN_SERIAL TRUE TIMEOUT 600)
+        endforeach()
+    endforeach()
+endif()
