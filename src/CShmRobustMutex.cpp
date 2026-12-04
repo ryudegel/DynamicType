@@ -42,6 +42,21 @@
 
 namespace DSS {
 
+namespace {
+thread_local bool timing_enabled = false;
+thread_local uint64_t timing_count = 0, timing_wait = 0, timing_hold = 0;
+}
+void CShmRobustMutex::enable_topic_timing(bool enabled) noexcept { timing_enabled = enabled; }
+void CShmRobustMutex::reset_topic_timing() noexcept { timing_count = timing_wait = timing_hold = 0; }
+bool CShmRobustMutex::topic_timing_enabled() noexcept { return timing_enabled; }
+void CShmRobustMutex::add_topic_timing(uint64_t wait_ns, uint64_t hold_ns) noexcept {
+    ++timing_count; timing_wait += wait_ns; timing_hold += hold_ns;
+}
+void CShmRobustMutex::topic_timing(uint64_t& acquisitions, uint64_t& wait_ns, uint64_t& hold_ns) noexcept {
+    acquisitions = timing_count; wait_ns = timing_wait; hold_ns = timing_hold;
+}
+
+
 #ifndef _WIN32
 namespace {
 static constexpr uint64_t SHM_ROBUST_MTX_MAGIC = 0x4453524D54583031ULL; // "DSRMTX01"
