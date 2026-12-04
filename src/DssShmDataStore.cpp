@@ -76,7 +76,7 @@ struct DynamicShmRecord {
     ShmByteVector cdr_payload_bytes;
     template<size_t... I>
     DynamicShmRecord(const ShmByteAllocator& a, std::index_sequence<I...>)
-        : composite_key_bytes(a), cond_bytes{{(static_cast<void>(I), ShmByteVector(a))...}},
+        : composite_key_bytes(a), cond_bytes{(static_cast<void>(I), ShmByteVector(a))...},
           cdr_payload_bytes(a) {}
     explicit DynamicShmRecord(const ShmByteAllocator& a)
         : DynamicShmRecord(a, std::make_index_sequence<N>{}) {}
