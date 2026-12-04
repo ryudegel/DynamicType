@@ -1782,6 +1782,35 @@ module DynMod {
         std::cout << " * [PASS] Pre-registration editing, recursive freeze, IDL<->Code hash parity & SHM mismatch rejection verified!\n";
     }
 
+    // Golden bytes: alignment is relative to the encapsulated body.
+    {
+        DSS::CTypeRegistry cdr_reg;
+        assert(cdr_reg.define_struct("CdrProbe")
+            .add_field("id", DSS::FieldKind::INT32)
+            .add_field("value", DSS::FieldKind::FLOAT64).ok());
+        auto a=DSS::CDynamicInstance::create(cdr_reg,"CdrProbe");
+        auto b=DSS::CDynamicInstance::create(cdr_reg,"CdrProbe");
+        assert(a && b);
+        (*a)["id"]=0x01020304;
+        (*a)["value"]=1.0;
+        const std::vector<uint8_t> golden1={0,1,0,0,4,3,2,1,0,0,0,0,0,0,0,0,0,0,0xf0,0x3f};
+        const std::vector<uint8_t> golden2={0,7,0,0,4,3,2,1,0,0,0,0,0,0,0xf0,0x3f};
+        assert(a->to_cdr_buffer()==golden1);
+        assert(a->to_cdr_buffer(DSS::CdrVersion::XCDR1)==golden1);
+        assert(a->to_cdr_buffer(DSS::CdrVersion::XCDR2)==golden2);
+        assert(b->from_cdr_buffer(golden2));
+        assert(b->to_cdr_buffer()==golden1);
+        auto truncated=golden2;
+        truncated.pop_back();
+        assert(!b->from_cdr_buffer(truncated));
+        assert(b->to_cdr_buffer()==golden1);
+        assert(cdr_reg.define_struct("Unsupported")
+            .add_field("optional",DSS::FieldKind::INT32,false,false,true).ok());
+        auto unsupported=DSS::CDynamicInstance::create(cdr_reg,"Unsupported");
+        assert(unsupported && unsupported->to_cdr_buffer(DSS::CdrVersion::XCDR2).empty());
+        std::cout<<" * [PASS] XCDR1 ABI path and scalar PLAIN_CDR2 golden buffers\n";
+    }
+
     if (argc > 1 && std::string(argv[1]) == "--keep-shm") {
         std::cout << "\n[C++ Writer] Keeping domain_0_sm in shared memory for Python/C# cross-process verification.\n";
         return 0;
