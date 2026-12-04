@@ -101,3 +101,16 @@ if(Python3_Interpreter_FOUND)
         endforeach()
     endforeach()
 endif()
+
+if(Python3_Interpreter_FOUND)
+    foreach(apps IN ITEMS 1 10 30 50 100 150)
+        foreach(topics IN ITEMS 1 10 50 150)
+            foreach(op IN ITEMS insert update key cond delete)
+                add_test(NAME dss_crud_${apps}_topics${topics}_${op}
+                    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_multiprocess.py"
+                    $<TARGET_FILE:dss_bench_multiprocess> ${apps} ${topics} ${op})
+                set_tests_properties(dss_crud_${apps}_topics${topics}_${op} PROPERTIES RUN_SERIAL TRUE TIMEOUT 600)
+            endforeach()
+        endforeach()
+    endforeach()
+endif()
