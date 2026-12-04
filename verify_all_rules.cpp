@@ -1717,6 +1717,37 @@ module DynMod {
         assert((*b_matches[0])["pos"]["lat"].to_double() == 37.5);
         assert(b_matches[0]->is_optional_present("note") && (*b_matches[0])["note"].str() == "check coolant");
 
+        // Equivalent XML schema must share the same topic and wire representation.
+        DSS::CTypeRegistry reg_xml;
+        assert(reg_xml.load_xml_string(R"xml(
+<types><module name="DynMod">
+  <enum name="AlertLevel"><enumerator name="INFO" value="0"/><enumerator name="WARN" value="1"/><enumerator name="CRIT" value="2"/></enum>
+  <typedef name="Guid16" type="octet" arrayDimensions="16"/>
+  <struct name="GeoPos"><member name="lat" type="double"/><member name="lon" type="double"/></struct>
+  <struct name="RuntimeAlert">
+    <member name="alert_id" type="long" key="true"/>
+    <member name="guid" type="nonBasic" nonBasicTypeName="DynMod::Guid16"/>
+    <member name="level" type="nonBasic" nonBasicTypeName="DynMod::AlertLevel"><annotate name="cond"/></member>
+    <member name="pos" type="nonBasic" nonBasicTypeName="DynMod::GeoPos"/>
+    <member name="msg" type="char" arrayDimensions="64"/>
+    <member name="zone" type="string" stringMaxLength="32"><annotate name="cond"/></member>
+    <member name="note" type="string" stringMaxLength="64" optional="true"/>
+  </struct>
+</module></types>
+)xml"));
+        assert(reg_xml.compute_type_hash("DynMod::RuntimeAlert") == reg_hash);
+        DSS::DssDomainShmStore store_xml(dom_id, 4 * 1024 * 1024, reg_xml);
+        assert(store_xml.register_topic_type("AlertTopic", "DynMod::RuntimeAlert"));
+        auto x = store_xml.find_by_cond("AlertTopic", "DynMod::RuntimeAlert", "zone", "SEC_1");
+        assert(x.size() == 1);
+        assert(x[0]->to_cdr_buffer() == a_inst->to_cdr_buffer());
+        assert(b_matches[0]->to_cdr_buffer() == a_inst->to_cdr_buffer());
+        (*x[0])["pos"]["lat"] = 38.25;
+        assert(!store_xml.upsert("AlertTopic", *x[0]).empty());
+        auto updated = store_a.find_by_key("AlertTopic", *a_inst);
+        assert(updated && (*updated)["pos"]["lat"].to_double() == 38.25);
+        std::cout << " * [PASS] Code/IDL/XML schema and bidirectional SHM parity!\n";
+
         DSS::CTypeRegistry reg_c;
         assert(reg_c.load_idl_string(R"idl(
 module DynMod {
