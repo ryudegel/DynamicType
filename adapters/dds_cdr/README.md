@@ -16,3 +16,6 @@ cmake --build build-adapter --target test_layout test_final_adapter
 ctest --test-dir build-adapter --output-on-failure
 ```
 Status: layout test previously passed; full bridge and round-trip not yet compiled/executed with DSS. This move does not constitute that validation. No Actions or external transmission. Next: complete local exact snapshots, compile/test bridge, compare existing CDR_LE, extend schema metadata and reusable staging, large synthetic/actual UMAA differential testing.
+
+## Post-relocation local verification (2026-12-05)
+The relocated PrimitiveLayout.h and test_layout.cpp match original blobs cb176bee9989513e6b846ecc267482c277051d88 and 3055d461f1aa2eb3486f4d18d4483d04d8445c6e; relocated CMakeLists.txt matches tested d5cf58742a132eaa08d5b17efe1e28b70197d2fb. Actual GCC14.2/CMake local Release and ASan+UBSan builds, adapter_layout CTest 1/1 in both. No full DSS-linked adapter build or data round-trip performed; do not claim integration or performance. No Actions.
