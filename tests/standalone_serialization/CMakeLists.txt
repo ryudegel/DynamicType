@@ -1,0 +1,22 @@
+cmake_minimum_required(VERSION 3.16)
+project(dss_standalone_serialization LANGUAGES CXX)
+# Compile the original implementation without the DSS shared-memory library.
+get_filename_component(DSS_ROOT "${CMAKE_CURRENT_LIST_DIR}/../.." ABSOLUTE)
+find_package(Threads REQUIRED)
+add_library(dss_legacy_type_runtime STATIC
+    "${DSS_ROOT}/src/CTypeRegistry.cpp"
+    "${DSS_ROOT}/src/CDynamicInstance.cpp")
+target_compile_features(dss_legacy_type_runtime PUBLIC cxx_std_17)
+target_include_directories(dss_legacy_type_runtime PUBLIC "${DSS_ROOT}/include")
+target_compile_definitions(dss_legacy_type_runtime PUBLIC DSS_STATIC_LIB)
+target_link_libraries(dss_legacy_type_runtime PRIVATE Threads::Threads)
+add_executable(bench_legacy_serialization bench_legacy_serialization.cpp)
+target_link_libraries(bench_legacy_serialization PRIVATE dss_legacy_type_runtime)
+if(MSVC)
+    target_compile_options(dss_legacy_type_runtime PRIVATE /utf-8 /W3 /EHsc)
+    target_compile_options(bench_legacy_serialization PRIVATE /utf-8 /W4 /WX /EHsc)
+else()
+    target_compile_options(bench_legacy_serialization PRIVATE -Wall -Wextra -Werror)
+endif()
+enable_testing()
+add_test(NAME legacy_serialization_smoke COMMAND bench_legacy_serialization --smoke)
