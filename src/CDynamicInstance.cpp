@@ -19,7 +19,6 @@
 #include <limits>
 #include <sstream>
 #include <stdexcept>
-#include <unordered_map>
 #include <unordered_set>
 
 #ifdef max
@@ -115,10 +114,11 @@ void CdrStream::align_read(size_t& offset, size_t alignment, size_t base_offset)
 struct CDynamicInstance::Impl {
     const CTypeRegistry* registry = nullptr;
     const TypeDescriptor* schema = nullptr;
-    std::unordered_map<std::string, FieldValue> values;
+    // The frozen schema owns the name -> index mapping. Values stay in schema
+    // order for the instance lifetime, with one extra slot for a union's _d.
+    std::vector<FieldValue> fields_;
     std::unordered_set<std::string> present_optional_fields; // Tracks @optional fields that have been explicitly set
     int32_t union_discriminator_value = 0;                   // Currently active discriminator (_d) value when type is UNION
-    std::vector<FieldValue*> member_slots_;                  // [Optimization] Direct member index -> FieldValue* slot cache
 
     // Reuse a private decode target. Only a complete sample replaces the
     // active values. Nested shared_ptrs must never alias the active sample.
@@ -128,33 +128,38 @@ struct CDynamicInstance::Impl {
     Impl(const Impl& other)
         : registry(other.registry),
           schema(other.schema),
-          values(other.values),
+          fields_(other.fields_),
           present_optional_fields(other.present_optional_fields),
-          union_discriminator_value(other.union_discriminator_value) {
-        rebind_member_slots();
-    }
+          union_discriminator_value(other.union_discriminator_value) {}
     Impl& operator=(const Impl& other) {
         if (this != &other) {
             pending_.reset();
             registry = other.registry;
             schema = other.schema;
-            values = other.values;
+            fields_ = other.fields_;
             present_optional_fields = other.present_optional_fields;
             union_discriminator_value = other.union_discriminator_value;
-            rebind_member_slots();
         }
         return *this;
     }
     Impl(Impl&&) noexcept = default;
     Impl& operator=(Impl&&) noexcept = default;
 
-    void rebind_member_slots() {
-        if (!schema) { return; }
-        member_slots_.resize(schema->members.size(), nullptr);
-        for (size_t i = 0; i < schema->members.size(); ++i) {
-            auto it = values.find(schema->members[i].name);
-            if (it != values.end()) { member_slots_[i] = &it->second; }
+    std::size_t field_index(const std::string& name) const {
+        if (schema == nullptr) { return fields_.size(); }
+        if ((schema->category == TypeDescriptor::Category::UNION) && (name == "_d")) {
+            return schema->members.size();
         }
+        const auto found = schema->member_index_map.find(name);
+        return (found == schema->member_index_map.end()) ? fields_.size() : found->second;
+    }
+
+    FieldValue* field_at(const std::size_t slot) noexcept {
+        return (slot < fields_.size()) ? &fields_[slot] : nullptr;
+    }
+
+    const FieldValue* field_at(const std::size_t slot) const noexcept {
+        return (slot < fields_.size()) ? &fields_[slot] : nullptr;
     }
 
     inline const MemberDescriptor& get_resolved_member(size_t idx) const {
@@ -175,7 +180,7 @@ struct CDynamicInstance::Impl {
         const auto slot = static_cast<std::size_t>(idx);
         if (!schema->members.at(slot).is_optional) { return; }
         static_cast<void>(present_optional_fields.erase(field_name));
-        auto* const value = member_slots_.at(slot);
+        auto* const value = field_at(slot);
         if (value != nullptr) {
             clear_field(*value, get_resolved_member(slot));
         }
@@ -191,17 +196,12 @@ struct CDynamicInstance::Impl {
             if (!schema->members.empty() && !schema->members[0].case_discriminators.empty()) {
                 union_discriminator_value = schema->members[0].case_discriminators[0];
             }
-            values["_d"] = union_discriminator_value;
+            fields_.back() = union_discriminator_value;
         }
 
         for (size_t i = 0; i < schema->members.size(); ++i) {
             const MemberDescriptor& resolved = get_resolved_member(i);
-            FieldValue* fv = (i < member_slots_.size() && member_slots_[i])
-                                 ? member_slots_[i]
-                                 : [&]() -> FieldValue* {
-                                       auto it = values.find(schema->members[i].name);
-                                       return (it != values.end()) ? &it->second : nullptr;
-                                   }();
+            FieldValue* fv = field_at(i);
             if (!fv) { continue; }
 
             clear_field(*fv, resolved);
@@ -550,6 +550,7 @@ struct CDynamicInstance::Impl {
             return nullptr;
         }
 
+        if (td->resolved_members.size() != td->members.size()) { return nullptr; }
         for (const auto& member : td->resolved_members) {
             if (!member.valid_array_size()) { return nullptr; }
         }
@@ -562,29 +563,26 @@ struct CDynamicInstance::Impl {
         Impl& dst = *inst->impl_;
         dst.registry = &reg;
         dst.schema = td;
+        const bool is_union = (td->category == TypeDescriptor::Category::UNION);
+        dst.fields_.resize(td->members.size() + (is_union ? 1U : 0U));
 
-        if (td->category == TypeDescriptor::Category::UNION) {
+        if (is_union) {
             if (!td->members.empty() && !td->members[0].case_discriminators.empty()) {
                 dst.union_discriminator_value = td->members[0].case_discriminators[0];
             }
-            dst.values["_d"] = dst.union_discriminator_value;
+            dst.fields_.back() = dst.union_discriminator_value;
         }
 
-        for (const auto& raw_mem : td->members) {
-            MemberDescriptor resolved = reg.resolve_typedef(raw_mem);
-
-            if (resolved.kind == FieldKind::UNKNOWN &&
-                (resolved.non_basic_type_name.find("NumericGUID") != std::string::npos)) {
-                resolved.kind = FieldKind::BYTE;
-                if (resolved.array_dimensions.empty()) { resolved.array_dimensions.push_back(16); }
-            }
+        for (std::size_t slot = 0U; slot < td->members.size(); ++slot) {
+            const auto& resolved = td->resolved_members.at(slot);
+            auto& field = dst.fields_.at(slot);
 
             if (resolved.is_sequence()) {
                 if ((resolved.kind == FieldKind::STRUCT || resolved.kind == FieldKind::UNION) &&
                     reg.get_type(resolved.non_basic_type_name)) {
-                    dst.values[raw_mem.name] = std::vector<std::shared_ptr<CDynamicInstance>>{};
+                    field = std::vector<std::shared_ptr<CDynamicInstance>>{};
                 } else {
-                    dst.values[raw_mem.name] = std::vector<uint8_t>{};
+                    field = std::vector<uint8_t>{};
                 }
                 continue;
             }
@@ -597,44 +595,43 @@ struct CDynamicInstance::Impl {
                     for (uint32_t i = 0; i < cnt; ++i) {
                         arr_structs.push_back(create(reg, resolved.non_basic_type_name, depth + 1));
                     }
-                    dst.values[raw_mem.name] = std::move(arr_structs);
+                    field = std::move(arr_structs);
                 } else {
                     size_t total_bytes = resolved.total_array_elements() * primitive_byte_size(resolved.kind);
-                    dst.values[raw_mem.name] = std::vector<uint8_t>(total_bytes, 0);
+                    field = std::vector<uint8_t>(total_bytes, 0);
                 }
                 continue;
             }
 
             switch (resolved.kind) {
-                case FieldKind::BOOLEAN: dst.values[raw_mem.name] = false; break;
+                case FieldKind::BOOLEAN: field = false; break;
                 case FieldKind::BYTE:
-                case FieldKind::CHAR8:   dst.values[raw_mem.name] = uint8_t(0); break;
-                case FieldKind::INT16:   dst.values[raw_mem.name] = int16_t(0); break;
-                case FieldKind::UINT16:  dst.values[raw_mem.name] = uint16_t(0); break;
+                case FieldKind::CHAR8:   field = uint8_t(0); break;
+                case FieldKind::INT16:   field = int16_t(0); break;
+                case FieldKind::UINT16:  field = uint16_t(0); break;
                 case FieldKind::INT32:
-                case FieldKind::ENUM:    dst.values[raw_mem.name] = int32_t(0); break;
-                case FieldKind::UINT32:  dst.values[raw_mem.name] = uint32_t(0); break;
-                case FieldKind::INT64:   dst.values[raw_mem.name] = int64_t(0); break;
-                case FieldKind::UINT64:  dst.values[raw_mem.name] = uint64_t(0); break;
-                case FieldKind::FLOAT32: dst.values[raw_mem.name] = 0.0f; break;
-                case FieldKind::FLOAT64: dst.values[raw_mem.name] = 0.0; break;
-                case FieldKind::STRING:  dst.values[raw_mem.name] = std::string{}; break;
+                case FieldKind::ENUM:    field = int32_t(0); break;
+                case FieldKind::UINT32:  field = uint32_t(0); break;
+                case FieldKind::INT64:   field = int64_t(0); break;
+                case FieldKind::UINT64:  field = uint64_t(0); break;
+                case FieldKind::FLOAT32: field = 0.0f; break;
+                case FieldKind::FLOAT64: field = 0.0; break;
+                case FieldKind::STRING:  field = std::string{}; break;
                 case FieldKind::STRUCT:
                 case FieldKind::UNION:
                     if (reg.get_type(resolved.non_basic_type_name)) {
-                        dst.values[raw_mem.name] = create(reg, resolved.non_basic_type_name, depth + 1);
+                        field = create(reg, resolved.non_basic_type_name, depth + 1);
                     } else {
                         std::cerr << "  [DSS WARN] Missing struct/union definition for '" << resolved.non_basic_type_name
-                                  << "' (field '" << raw_mem.name << "')\n";
-                        dst.values[raw_mem.name] = std::shared_ptr<CDynamicInstance>(nullptr);
+                                  << "' (field '" << td->members.at(slot).name << "')\n";
+                        field = std::shared_ptr<CDynamicInstance>(nullptr);
                     }
                     break;
                 default:
-                    dst.values[raw_mem.name] = int32_t(0);
+                    field = int32_t(0);
                     break;
             }
         }
-        dst.rebind_member_slots();
         return inst;
     }
 
@@ -891,16 +888,16 @@ struct CDynamicInstance::Impl {
                         return ok;
                     };
 
-                    auto it = values.find(seg.field_name);
-                    if (it != values.end()) {
+                    auto* const slot_value = field_at(field_index(seg.field_name));
+                    if (slot_value != nullptr) {
                         if (!seg.has_index()) {
-                            if (auto* sub_ptr = std::get_if<std::shared_ptr<CDynamicInstance>>(&it->second)) {
+                            if (auto* sub_ptr = std::get_if<std::shared_ptr<CDynamicInstance>>(slot_value)) {
                                 if (*sub_ptr) {
                                     return propagate_flags((*sub_ptr)->get_field_info(seg.tail, out_resolved, out_raw));
                                 }
                             }
                         } else {
-                            if (auto* seq_vec = std::get_if<std::vector<std::shared_ptr<CDynamicInstance>>>(&it->second)) {
+                            if (auto* seq_vec = std::get_if<std::vector<std::shared_ptr<CDynamicInstance>>>(slot_value)) {
                                 if (slice.flat_elem_idx < seq_vec->size() && (*seq_vec)[slice.flat_elem_idx]) {
                                     return propagate_flags((*seq_vec)[slice.flat_elem_idx]->get_field_info(seg.tail, out_resolved, out_raw));
                                 }
@@ -1012,14 +1009,14 @@ struct CDynamicInstance::Impl {
         }
         if (schema && schema->category == TypeDescriptor::Category::UNION) {
             if (member_name == "_d") {
-                if (auto* p = std::get_if<int32_t>(&values["_d"])) {
+                if (auto* p = std::get_if<int32_t>(&fields_.back())) {
                     union_discriminator_value = *p;
                 }
             } else {
                 for (const auto& m : schema->members) {
                     if (m.name == member_name && !m.case_discriminators.empty()) {
                         union_discriminator_value = m.case_discriminators[0];
-                        values["_d"] = union_discriminator_value;
+                        fields_.back() = union_discriminator_value;
                         break;
                     }
                 }
@@ -1060,14 +1057,14 @@ struct CDynamicInstance::Impl {
                     union_discriminator_value = registry->resolve_enum_or_int(str_val, schema->fq_name);
                 }
             }
-            values["_d"] = union_discriminator_value;
+            fields_.back() = union_discriminator_value;
             return true;
         }
 
         if (seg.has_index()) {
             const std::string& arr_name = seg.field_name;
-            auto it = values.find(arr_name);
-            if (it == values.end()) {
+            auto* const slot_value = field_at(field_index(arr_name));
+            if (slot_value == nullptr) {
                 std::cerr << "  [DSS ERROR] Field '" << arr_name << "' not found in '" << schema->fq_name << "'\n";
                 return false;
             }
@@ -1078,7 +1075,7 @@ struct CDynamicInstance::Impl {
             ResolvedIndexSlice slice;
             if (!resolve_nd_slice(resolved, seg.indices, path, slice, true)) { return false; }
 
-            if (auto* byte_vec = std::get_if<std::vector<uint8_t>>(&it->second)) {
+            if (auto* byte_vec = std::get_if<std::vector<uint8_t>>(slot_value)) {
                 if (!seg.tail.empty()) {
                     std::cerr << "  [DSS ERROR] Primitive array '" << arr_name << "' cannot have sub-field '" << seg.tail << "'\n";
                     return false;
@@ -1132,7 +1129,7 @@ struct CDynamicInstance::Impl {
                 return true;
             }
 
-            if (auto* seq_vec = std::get_if<std::vector<std::shared_ptr<CDynamicInstance>>>(&it->second)) {
+            if (auto* seq_vec = std::get_if<std::vector<std::shared_ptr<CDynamicInstance>>>(slot_value)) {
                 if (!slice.is_single_element) {
                     std::cerr << "  [DSS ERROR] Full index required to access struct array/sequence element: '" << path << "'\n";
                     return false;
@@ -1163,12 +1160,12 @@ struct CDynamicInstance::Impl {
         }
 
         if (!seg.tail.empty()) {
-            auto it = values.find(seg.field_name);
-            if (it == values.end()) {
+            auto* const slot_value = field_at(field_index(seg.field_name));
+            if (slot_value == nullptr) {
                 std::cerr << "  [DSS ERROR] Field '" << seg.field_name << "' not found in '" << schema->fq_name << "' (path: " << path << ")\n";
                 return false;
             }
-            if (auto* nested = std::get_if<std::shared_ptr<CDynamicInstance>>(&it->second)) {
+            if (auto* nested = std::get_if<std::shared_ptr<CDynamicInstance>>(slot_value)) {
                 if (*nested) {
                     bool ok = (*nested)->set_from_string(seg.tail, str_val);
                     if (ok) { mark_field_active(seg.field_name); }
@@ -1179,14 +1176,14 @@ struct CDynamicInstance::Impl {
             return false;
         }
 
-        auto it = values.find(seg.field_name);
+        auto* const slot_value = field_at(field_index(seg.field_name));
         MemberDescriptor resolved;
-        if (it == values.end() || !get_field_info(seg.field_name, resolved)) {
+        if (slot_value == nullptr || !get_field_info(seg.field_name, resolved)) {
             std::cerr << "  [DSS ERROR] Field '" << seg.field_name << "' not found in '" << schema->fq_name << "'\n";
             return false;
         }
 
-        bool ok = assign_string_to_existing_variant(it->second, resolved, str_val, path);
+        bool ok = assign_string_to_existing_variant(*slot_value, resolved, str_val, path);
         if (ok) { mark_field_active(seg.field_name); }
         return ok;
     }
@@ -1263,8 +1260,8 @@ struct CDynamicInstance::Impl {
 
         if (seg.has_index()) {
             const std::string& arr_name = seg.field_name;
-            auto it = values.find(arr_name);
-            if (it == values.end()) {
+            auto* const slot_value = field_at(field_index(arr_name));
+            if (slot_value == nullptr) {
                 std::cerr << "  [DSS ERROR] Field '" << arr_name << "' not found in '" << schema->fq_name << "'\n";
                 return false;
             }
@@ -1275,7 +1272,7 @@ struct CDynamicInstance::Impl {
             ResolvedIndexSlice slice;
             if (!resolve_nd_slice(resolved, seg.indices, path, slice, true)) { return false; }
 
-            if (auto* seq_vec = std::get_if<std::vector<std::shared_ptr<CDynamicInstance>>>(&it->second)) {
+            if (auto* seq_vec = std::get_if<std::vector<std::shared_ptr<CDynamicInstance>>>(slot_value)) {
                 if (!slice.is_single_element) {
                     std::cerr << "  [DSS ERROR] Full index required to access struct array/sequence element: '" << path << "'\n";
                     return false;
@@ -1301,7 +1298,7 @@ struct CDynamicInstance::Impl {
                 return ok;
             }
 
-            if (auto* byte_vec = std::get_if<std::vector<uint8_t>>(&it->second)) {
+            if (auto* byte_vec = std::get_if<std::vector<uint8_t>>(slot_value)) {
                 if (!seg.tail.empty()) {
                     std::cerr << "  [DSS ERROR] Primitive array '" << arr_name << "' cannot have sub-field '" << seg.tail << "'\n";
                     return false;
@@ -1363,12 +1360,12 @@ struct CDynamicInstance::Impl {
         }
 
         if (!seg.tail.empty()) {
-            auto it = values.find(seg.field_name);
-            if (it == values.end()) {
+            auto* const slot_value = field_at(field_index(seg.field_name));
+            if (slot_value == nullptr) {
                 std::cerr << "  [DSS ERROR] Field '" << seg.field_name << "' not found in '" << schema->fq_name << "' (path: " << path << ")\n";
                 return false;
             }
-            if (auto* nested = std::get_if<std::shared_ptr<CDynamicInstance>>(&it->second)) {
+            if (auto* nested = std::get_if<std::shared_ptr<CDynamicInstance>>(slot_value)) {
                 if (*nested) {
                     bool ok = (*nested)->set_raw_bytes(seg.tail, data, len);
                     if (ok) { mark_field_active(seg.field_name); }
@@ -1379,12 +1376,12 @@ struct CDynamicInstance::Impl {
             return false;
         }
 
-        auto it = values.find(seg.field_name);
-        if (it == values.end()) {
+        auto* const slot_value = field_at(field_index(seg.field_name));
+        if (slot_value == nullptr) {
             std::cerr << "  [DSS ERROR] Field '" << seg.field_name << "' not found in '" << schema->fq_name << "'\n";
             return false;
         }
-        if (auto* target_vec = std::get_if<std::vector<uint8_t>>(&it->second)) {
+        if (auto* target_vec = std::get_if<std::vector<uint8_t>>(slot_value)) {
             MemberDescriptor resolved;
             get_field_info(seg.field_name, resolved);
             std::vector<uint8_t> copy_bytes;
@@ -1591,7 +1588,7 @@ struct CDynamicInstance::Impl {
                     return false;
                 }
                 union_discriminator_value = static_cast<int32_t>(val);
-                values["_d"] = union_discriminator_value;
+                fields_.back() = union_discriminator_value;
                 return true;
             }
             return false;
@@ -1599,8 +1596,8 @@ struct CDynamicInstance::Impl {
 
         if (seg.has_index()) {
             const std::string& arr_name = seg.field_name;
-            auto it = values.find(arr_name);
-            if (it == values.end()) {
+            auto* const slot_value = field_at(field_index(arr_name));
+            if (slot_value == nullptr) {
                 std::cerr << "  [DSS ERROR] Field '" << arr_name << "' not found in '" << schema->fq_name << "'\n";
                 return false;
             }
@@ -1611,7 +1608,7 @@ struct CDynamicInstance::Impl {
             ResolvedIndexSlice slice;
             if (!resolve_nd_slice(resolved, seg.indices, path, slice, true)) { return false; }
 
-            if (auto* byte_vec = std::get_if<std::vector<uint8_t>>(&it->second)) {
+            if (auto* byte_vec = std::get_if<std::vector<uint8_t>>(slot_value)) {
                 if (!tail.empty()) {
                     std::cerr << "  [DSS ERROR] Primitive array '" << arr_name << "' cannot have sub-field '" << tail << "'\n";
                     return false;
@@ -1747,7 +1744,7 @@ struct CDynamicInstance::Impl {
                 return false;
             }
 
-            if (auto* seq_vec = std::get_if<std::vector<std::shared_ptr<CDynamicInstance>>>(&it->second)) {
+            if (auto* seq_vec = std::get_if<std::vector<std::shared_ptr<CDynamicInstance>>>(slot_value)) {
                 if (!slice.is_single_element) {
                     std::cerr << "  [DSS ERROR] Full index required to access struct array/sequence element: '" << path << "'\n";
                     return false;
@@ -1778,12 +1775,12 @@ struct CDynamicInstance::Impl {
         }
 
         if (!tail.empty()) {
-            auto it = values.find(head);
-            if (it == values.end()) {
+            auto* const slot_value = field_at(field_index(head));
+            if (slot_value == nullptr) {
                 std::cerr << "  [DSS ERROR] Field '" << head << "' not found in '" << schema->fq_name << "' (path: " << path << ")\n";
                 return false;
             }
-            if (auto* nested = std::get_if<std::shared_ptr<CDynamicInstance>>(&it->second)) {
+            if (auto* nested = std::get_if<std::shared_ptr<CDynamicInstance>>(slot_value)) {
                 if (*nested) {
                     bool ok = (*nested)->impl_->set(tail, std::forward<T>(val));
                     if (ok) { mark_field_active(head); }
@@ -1794,8 +1791,8 @@ struct CDynamicInstance::Impl {
             return false;
         }
 
-        auto it = values.find(head);
-        if (it == values.end()) {
+        auto* const slot_value = field_at(field_index(head));
+        if (slot_value == nullptr) {
             std::cerr << "  [DSS ERROR] Field '" << head << "' not found in '" << schema->fq_name << "'\n";
             return false;
         }
@@ -1848,13 +1845,13 @@ struct CDynamicInstance::Impl {
                         target_val = std::move(s);
                     }
                 }
-            }, it->second);
+            }, *slot_value);
             if (arith_ok) { mark_field_active(head); }
             return arith_ok;
         } else if constexpr (std::is_same_v<DecayedT, std::vector<uint8_t>>) {
             // std::vector<uint8_t> is accepted in set() only for 1-byte primitive arrays/sequences
             // (octet/byte/char8/bool/NumericGUID). For multi-byte types, call set_raw_bytes() or pass a typed vector.
-            if (auto* target_vec = std::get_if<std::vector<uint8_t>>(&it->second)) {
+            if (auto* target_vec = std::get_if<std::vector<uint8_t>>(slot_value)) {
                 MemberDescriptor resolved;
                 get_field_info(head, resolved);
                 if (primitive_byte_size(resolved.kind) > 1) {
@@ -1872,7 +1869,7 @@ struct CDynamicInstance::Impl {
             }
             return false;
         } else if constexpr (detail::is_arithmetic_container_v<DecayedT>) {
-            if (auto* target_vec = std::get_if<std::vector<uint8_t>>(&it->second)) {
+            if (auto* target_vec = std::get_if<std::vector<uint8_t>>(slot_value)) {
                 MemberDescriptor resolved;
                 get_field_info(head, resolved);
                 size_t prim_size = primitive_byte_size(resolved.kind);
@@ -1901,7 +1898,7 @@ struct CDynamicInstance::Impl {
             constexpr size_t N = sizeof(RawArrayT) / sizeof(BaseElemT);
 
             if constexpr (std::is_arithmetic_v<BaseElemT>) {
-                if (auto* target_vec = std::get_if<std::vector<uint8_t>>(&it->second)) {
+                if (auto* target_vec = std::get_if<std::vector<uint8_t>>(slot_value)) {
                     MemberDescriptor resolved;
                     get_field_info(head, resolved);
                     size_t prim_size = primitive_byte_size(resolved.kind);
@@ -1924,7 +1921,7 @@ struct CDynamicInstance::Impl {
         } else if constexpr (std::is_pointer_v<DecayedT> &&
                              std::is_same_v<std::remove_cv_t<std::remove_pointer_t<DecayedT>>, uint8_t>) {
             if (!val) { return false; }
-            if (auto* target_vec = std::get_if<std::vector<uint8_t>>(&it->second)) {
+            if (auto* target_vec = std::get_if<std::vector<uint8_t>>(slot_value)) {
                 MemberDescriptor resolved;
                 get_field_info(head, resolved);
                 size_t fixed_len = (!resolved.is_sequence() && !target_vec->empty()) ? target_vec->size() : 0;
@@ -1940,14 +1937,14 @@ struct CDynamicInstance::Impl {
             }
             return false;
         } else if constexpr (std::is_same_v<DecayedT, std::shared_ptr<CDynamicInstance>>) {
-            if (auto* target_struct = std::get_if<std::shared_ptr<CDynamicInstance>>(&it->second)) {
+            if (auto* target_struct = std::get_if<std::shared_ptr<CDynamicInstance>>(slot_value)) {
                 *target_struct = val;
                 mark_field_active(head);
                 return true;
             }
             return false;
         } else if constexpr (std::is_same_v<DecayedT, std::vector<std::shared_ptr<CDynamicInstance>>>) {
-            if (auto* target_seq = std::get_if<std::vector<std::shared_ptr<CDynamicInstance>>>(&it->second)) {
+            if (auto* target_seq = std::get_if<std::vector<std::shared_ptr<CDynamicInstance>>>(slot_value)) {
                 MemberDescriptor resolved;
                 get_field_info(head, resolved);
                 if (resolved.sequence_max_length > 0 &&
@@ -1988,8 +1985,8 @@ struct CDynamicInstance::Impl {
         ParsedPathSegment seg;
         if (!parse_path_segment(path, seg, false)) { return 0; }
 
-        auto it = values.find(seg.field_name);
-        if (it == values.end()) { return 0; }
+        auto* const slot_value = field_at(field_index(seg.field_name));
+        if (slot_value == nullptr) { return 0; }
 
         MemberDescriptor resolved;
         if (!get_field_info(seg.field_name, resolved)) { return 0; }
@@ -2000,14 +1997,14 @@ struct CDynamicInstance::Impl {
                 if (!resolve_nd_slice(resolved, seg.indices, path, slice, false) || !slice.is_single_element) {
                     return 0;
                 }
-                if (auto* seq_vec = std::get_if<std::vector<std::shared_ptr<CDynamicInstance>>>(&it->second)) {
+                if (auto* seq_vec = std::get_if<std::vector<std::shared_ptr<CDynamicInstance>>>(slot_value)) {
                     if (slice.flat_elem_idx < seq_vec->size() && (*seq_vec)[slice.flat_elem_idx]) {
                         return (*seq_vec)[slice.flat_elem_idx]->get_element_count(seg.tail);
                     }
                 }
                 return 0;
             }
-            if (auto* nested = std::get_if<std::shared_ptr<CDynamicInstance>>(&it->second)) {
+            if (auto* nested = std::get_if<std::shared_ptr<CDynamicInstance>>(slot_value)) {
                 return (*nested) ? (*nested)->get_element_count(seg.tail) : 0;
             }
             return 0;
@@ -2016,13 +2013,13 @@ struct CDynamicInstance::Impl {
         if (seg.has_index()) {
             ResolvedIndexSlice slice;
             if (!resolve_nd_slice(resolved, seg.indices, path, slice, false)) { return 0; }
-            if (auto* byte_vec = std::get_if<std::vector<uint8_t>>(&it->second)) {
+            if (auto* byte_vec = std::get_if<std::vector<uint8_t>>(slot_value)) {
                 size_t prim_size = primitive_byte_size(resolved.kind);
                 if (prim_size == 0) { prim_size = 1; }
                 if ((slice.flat_elem_idx + slice.slice_elem_count) * prim_size > byte_vec->size()) { return 0; }
                 return slice.outer_dim_size;
             }
-            if (auto* seq_vec = std::get_if<std::vector<std::shared_ptr<CDynamicInstance>>>(&it->second)) {
+            if (auto* seq_vec = std::get_if<std::vector<std::shared_ptr<CDynamicInstance>>>(slot_value)) {
                 if (slice.flat_elem_idx + slice.slice_elem_count > seq_vec->size()) { return 0; }
                 return slice.outer_dim_size;
             }
@@ -2032,10 +2029,10 @@ struct CDynamicInstance::Impl {
         if (resolved.is_sequence()) {
             size_t sub_count = resolved.is_array() ? resolved.total_array_elements() : 1;
             if (sub_count == 0) { sub_count = 1; }
-            if (auto* seq_vec = std::get_if<std::vector<std::shared_ptr<CDynamicInstance>>>(&it->second)) {
+            if (auto* seq_vec = std::get_if<std::vector<std::shared_ptr<CDynamicInstance>>>(slot_value)) {
                 return seq_vec->size() / sub_count;
             }
-            if (auto* byte_vec = std::get_if<std::vector<uint8_t>>(&it->second)) {
+            if (auto* byte_vec = std::get_if<std::vector<uint8_t>>(slot_value)) {
                 size_t prim_size = primitive_byte_size(resolved.kind);
                 if (prim_size == 0) { prim_size = 1; }
                 size_t elem_size = sub_count * prim_size;
@@ -2060,8 +2057,8 @@ struct CDynamicInstance::Impl {
         if (!parse_path_segment(path, seg, true)) { return false; }
 
         if (!seg.tail.empty()) {
-            auto it = values.find(seg.field_name);
-            if (it == values.end()) { return false; }
+            auto* const slot_value = field_at(field_index(seg.field_name));
+            if (slot_value == nullptr) { return false; }
             if (seg.has_index()) {
                 MemberDescriptor resolved;
                 if (!get_field_info(seg.field_name, resolved)) { return false; }
@@ -2069,7 +2066,7 @@ struct CDynamicInstance::Impl {
                 if (!resolve_nd_slice(resolved, seg.indices, path, slice, true) || !slice.is_single_element) {
                     return false;
                 }
-                if (auto* seq_vec = std::get_if<std::vector<std::shared_ptr<CDynamicInstance>>>(&it->second)) {
+                if (auto* seq_vec = std::get_if<std::vector<std::shared_ptr<CDynamicInstance>>>(slot_value)) {
                     if (!slice.is_sequence_dim) {
                         if (slice.flat_elem_idx >= seq_vec->size() || !(*seq_vec)[slice.flat_elem_idx]) { return false; }
                     } else {
@@ -2087,7 +2084,7 @@ struct CDynamicInstance::Impl {
                 }
                 return false;
             }
-            if (auto* nested = std::get_if<std::shared_ptr<CDynamicInstance>>(&it->second)) {
+            if (auto* nested = std::get_if<std::shared_ptr<CDynamicInstance>>(slot_value)) {
                 if (*nested) {
                     bool ok = (*nested)->resize_sequence(seg.tail, count);
                     if (ok) { mark_field_active(seg.field_name); }
@@ -2102,8 +2099,8 @@ struct CDynamicInstance::Impl {
             return false;
         }
 
-        auto it = values.find(seg.field_name);
-        if (it == values.end()) { return false; }
+        auto* const slot_value = field_at(field_index(seg.field_name));
+        if (slot_value == nullptr) { return false; }
         MemberDescriptor resolved;
         if (!get_field_info(seg.field_name, resolved) || !resolved.is_sequence()) { return false; }
         if (resolved.sequence_max_length > 0 && count > static_cast<size_t>(resolved.sequence_max_length)) {
@@ -2115,7 +2112,7 @@ struct CDynamicInstance::Impl {
         size_t sub_count = resolved.is_array() ? resolved.total_array_elements() : 1;
         if (sub_count == 0) { sub_count = 1; }
 
-        if (auto* seq_vec = std::get_if<std::vector<std::shared_ptr<CDynamicInstance>>>(&it->second)) {
+        if (auto* seq_vec = std::get_if<std::vector<std::shared_ptr<CDynamicInstance>>>(slot_value)) {
             size_t total_structs = count * sub_count;
             if (total_structs < seq_vec->size()) {
                 seq_vec->resize(total_structs);
@@ -2130,7 +2127,7 @@ struct CDynamicInstance::Impl {
             return true;
         }
 
-        if (auto* byte_vec = std::get_if<std::vector<uint8_t>>(&it->second)) {
+        if (auto* byte_vec = std::get_if<std::vector<uint8_t>>(slot_value)) {
             size_t prim_size = primitive_byte_size(resolved.kind);
             if (prim_size == 0) { prim_size = 1; }
             byte_vec->resize(count * sub_count * prim_size, 0);
@@ -2194,8 +2191,8 @@ struct CDynamicInstance::Impl {
 
         if (seg.has_index()) {
             const std::string& arr_name = seg.field_name;
-            auto it = values.find(arr_name);
-            if (it == values.end()) {
+            auto* const slot_value = field_at(field_index(arr_name));
+            if (slot_value == nullptr) {
                 std::cerr << "  [DSS ERROR] Field '" << arr_name << "' not found in '" << schema->fq_name << "'\n";
                 return false;
             }
@@ -2206,7 +2203,7 @@ struct CDynamicInstance::Impl {
             ResolvedIndexSlice slice;
             if (!resolve_nd_slice(resolved, seg.indices, path, slice, true)) { return false; }
 
-            if (auto* byte_vec = std::get_if<std::vector<uint8_t>>(&it->second)) {
+            if (auto* byte_vec = std::get_if<std::vector<uint8_t>>(slot_value)) {
                 if (!seg.tail.empty()) {
                     std::cerr << "  [DSS ERROR] Array/sequence '" << arr_name << "' cannot have sub-field '" << seg.tail << "'\n";
                     return false;
@@ -2227,7 +2224,7 @@ struct CDynamicInstance::Impl {
                     ((out_slice_len != nullptr) && (slice_bytes > max_index))) {
                     return false;
                 }
-                out_fv = &it->second;
+                out_fv = slot_value;
                 if (out_byte_index != nullptr) {
                     *out_byte_index = static_cast<int>(byte_off);
                 }
@@ -2237,7 +2234,7 @@ struct CDynamicInstance::Impl {
                 return true;
             }
 
-            if (auto* seq_vec = std::get_if<std::vector<std::shared_ptr<CDynamicInstance>>>(&it->second)) {
+            if (auto* seq_vec = std::get_if<std::vector<std::shared_ptr<CDynamicInstance>>>(slot_value)) {
                 if (!slice.is_single_element) {
                     std::cerr << "  [DSS ERROR] Full index required to access struct array/sequence element: '" << path << "'\n";
                     return false;
@@ -2256,24 +2253,24 @@ struct CDynamicInstance::Impl {
         }
 
         if (!seg.tail.empty()) {
-            auto it = values.find(seg.field_name);
-            if (it == values.end()) {
+            auto* const slot_value = field_at(field_index(seg.field_name));
+            if (slot_value == nullptr) {
                 std::cerr << "  [DSS ERROR] Field '" << seg.field_name << "' not found in '" << schema->fq_name << "'\n";
                 return false;
             }
-            if (auto* nested = std::get_if<std::shared_ptr<CDynamicInstance>>(&it->second)) {
+            if (auto* nested = std::get_if<std::shared_ptr<CDynamicInstance>>(slot_value)) {
                 if (*nested) { return (*nested)->try_get_raw_value(seg.tail, out_fv, out_byte_index, out_slice_len); }
             }
             std::cerr << "  [DSS ERROR] Field '" << seg.field_name << "' is not a struct/union.\n";
             return false;
         }
 
-        auto it = values.find(seg.field_name);
-        if (it == values.end()) {
+        auto* const slot_value = field_at(field_index(seg.field_name));
+        if (slot_value == nullptr) {
             std::cerr << "  [DSS ERROR] Field '" << seg.field_name << "' not found in '" << schema->fq_name << "'\n";
             return false;
         }
-        out_fv = &it->second;
+        out_fv = slot_value;
         return true;
     }
 
@@ -2402,9 +2399,9 @@ struct CDynamicInstance::Impl {
             MemberDescriptor resolved = registry->resolve_typedef(raw_mem);
 
             if (recursive && (resolved.kind == FieldKind::STRUCT || resolved.kind == FieldKind::UNION) && !resolved.is_sequence()) {
-                auto it = values.find(raw_mem.name);
-                if (it != values.end()) {
-                    if (auto* nested_ptr = std::get_if<std::shared_ptr<CDynamicInstance>>(&it->second)) {
+                auto* const slot_value = field_at(field_index(raw_mem.name));
+                if (slot_value != nullptr) {
+                    if (auto* nested_ptr = std::get_if<std::shared_ptr<CDynamicInstance>>(slot_value)) {
                         if (*nested_ptr) {
                             auto sub_names = (*nested_ptr)->get_field_names(true, full_name);
                             names.insert(names.end(), sub_names.begin(), sub_names.end());
@@ -2442,12 +2439,7 @@ struct CDynamicInstance::Impl {
         out.reserve(64);
         for (size_t idx : schema->key_member_indices) {
             const MemberDescriptor& resolved = get_resolved_member(idx);
-            const FieldValue* fv = (idx < member_slots_.size() && member_slots_[idx])
-                                       ? member_slots_[idx]
-                                       : [&]() -> const FieldValue* {
-                                             auto it = values.find(schema->members[idx].name);
-                                             return (it != values.end()) ? &it->second : nullptr;
-                                         }();
+            const FieldValue* fv = field_at(idx);
             if (fv) {
                 serialize_cdr_field(*fv, resolved, out, 0);
             }
@@ -2463,12 +2455,7 @@ struct CDynamicInstance::Impl {
         const auto& raw = schema->members.at(member_idx);
         if (raw.is_optional && !is_optional_present(raw.name)) { return {}; }
         const MemberDescriptor& resolved = get_resolved_member(member_idx);
-        const FieldValue* fv = (member_idx < member_slots_.size() && member_slots_[member_idx])
-                                   ? member_slots_[member_idx]
-                                   : [&]() -> const FieldValue* {
-                                         auto it = values.find(schema->members[member_idx].name);
-                                         return (it != values.end()) ? &it->second : nullptr;
-                                     }();
+        const FieldValue* fv = field_at(member_idx);
         if (fv) {
             serialize_cdr_field(*fv, resolved, out, 0);
         }
@@ -2515,10 +2502,10 @@ struct CDynamicInstance::Impl {
             }
             return item->impl_->detach_children(depth + 1U);
         };
-        for (auto& field : values) {
-            if (auto* one = std::get_if<Child>(&field.second)) {
+        for (auto& field : fields_) {
+            if (auto* one = std::get_if<Child>(&field)) {
                 if (!detach(*one)) { return false; }
-            } else if (auto* many = std::get_if<std::vector<Child>>(&field.second)) {
+            } else if (auto* many = std::get_if<std::vector<Child>>(&field)) {
                 for (auto& child : *many) {
                     if (!detach(child)) { return false; }
                 }
@@ -2543,8 +2530,7 @@ struct CDynamicInstance::Impl {
             return false;
         }
         if (offset != size) { return false; }
-        values.swap(pending_->values);
-        member_slots_.swap(pending_->member_slots_);
+        fields_.swap(pending_->fields_);
         present_optional_fields.swap(pending_->present_optional_fields);
         std::swap(union_discriminator_value, pending_->union_discriminator_value);
         return true;
@@ -2743,9 +2729,9 @@ public:
             os << "  | " << tag_str << " " << std::left << std::setw(28) << full_name << " : " << type_desc << "\n";
 
             if (recursive && (resolved.kind == FieldKind::STRUCT || resolved.kind == FieldKind::UNION) && !resolved.is_sequence()) {
-                auto it = values.find(raw_mem.name);
-                if (it != values.end()) {
-                    if (auto* nested_ptr = std::get_if<std::shared_ptr<CDynamicInstance>>(&it->second)) {
+                auto* const slot_value = field_at(field_index(raw_mem.name));
+                if (slot_value != nullptr) {
+                    if (auto* nested_ptr = std::get_if<std::shared_ptr<CDynamicInstance>>(slot_value)) {
                         if (*nested_ptr) { (*nested_ptr)->impl_->print_field_names_impl(os, true, full_name, is_k, is_c); }
                     }
                 }
@@ -2766,13 +2752,13 @@ public:
             if (active_mem) {
                 std::string full_name = prefix.empty() ? active_mem->name : (prefix + "." + active_mem->name);
                 MemberDescriptor resolved = registry->resolve_typedef(*active_mem);
-                auto it = values.find(active_mem->name);
-                if (it != values.end()) {
-                    if (auto* nested_ptr = std::get_if<std::shared_ptr<CDynamicInstance>>(&it->second)) {
+                auto* const slot_value = field_at(field_index(active_mem->name));
+                if (slot_value != nullptr) {
+                    if (auto* nested_ptr = std::get_if<std::shared_ptr<CDynamicInstance>>(slot_value)) {
                         if (*nested_ptr) { (*nested_ptr)->impl_->print_all_values_impl(os, full_name, parent_key, parent_cond); }
                     } else {
                         os << "  | [case]  " << std::left << std::setw(28) << full_name
-                           << " = " << format_scalar_value(it->second, resolved) << "\n";
+                           << " = " << format_scalar_value(*slot_value, resolved) << "\n";
                     }
                 }
             }
@@ -2798,9 +2784,9 @@ public:
                 continue;
             }
 
-            auto it = values.find(raw_mem.name);
-            if (it == values.end()) { continue; }
-            const auto& val_var = it->second;
+            auto* const slot_value = field_at(field_index(raw_mem.name));
+            if (slot_value == nullptr) { continue; }
+            const auto& val_var = *slot_value;
 
             if (auto* nested_ptr = std::get_if<std::shared_ptr<CDynamicInstance>>(&val_var)) {
                 if (*nested_ptr) { (*nested_ptr)->impl_->print_all_values_impl(os, full_name, is_k, is_c); }
@@ -2982,9 +2968,9 @@ public:
             const MemberDescriptor* active_mem = schema->find_union_member_by_disc(union_discriminator_value);
             if (active_mem) {
                 MemberDescriptor resolved = registry->resolve_typedef(*active_mem);
-                auto it = values.find(active_mem->name);
-                if (it != values.end()) {
-                    calculate_field_cdr_size(it->second, resolved, offset, base_offset, xcdr1_optional);
+                auto* const slot_value = field_at(field_index(active_mem->name));
+                if (slot_value != nullptr) {
+                    calculate_field_cdr_size(*slot_value, resolved, offset, base_offset, xcdr1_optional);
                 }
             }
             return;
@@ -2993,12 +2979,7 @@ public:
         for (size_t i = 0; i < schema->members.size(); ++i) {
             const auto& raw_mem = schema->members[i];
             const MemberDescriptor& resolved = get_resolved_member(i);
-            const FieldValue* fv = (i < member_slots_.size() && member_slots_[i])
-                                       ? member_slots_[i]
-                                       : [&]() -> const FieldValue* {
-                                             auto it = values.find(raw_mem.name);
-                                             return (it != values.end()) ? &it->second : nullptr;
-                                         }();
+            const FieldValue* fv = field_at(i);
             if (fv == nullptr) { throw std::logic_error{"DSS CDR missing field storage"}; }
             if (raw_mem.is_optional) {
                 const bool present{is_optional_present(raw_mem.name)};
@@ -3076,9 +3057,9 @@ public:
             const MemberDescriptor* active_mem = schema->find_union_member_by_disc(union_discriminator_value);
             if (active_mem) {
                 MemberDescriptor resolved = registry->resolve_typedef(*active_mem);
-                auto it = values.find(active_mem->name);
-                if (it != values.end()) {
-                    serialize_cdr_field(it->second, resolved, buf, base_offset, xcdr1_optional);
+                auto* const slot_value = field_at(field_index(active_mem->name));
+                if (slot_value != nullptr) {
+                    serialize_cdr_field(*slot_value, resolved, buf, base_offset, xcdr1_optional);
                 }
             }
             return;
@@ -3087,12 +3068,7 @@ public:
         for (size_t i = 0; i < schema->members.size(); ++i) {
             const auto& raw_mem = schema->members[i];
             const MemberDescriptor& resolved = get_resolved_member(i);
-            const FieldValue* fv = (i < member_slots_.size() && member_slots_[i])
-                                       ? member_slots_[i]
-                                       : [&]() -> const FieldValue* {
-                                             auto it = values.find(raw_mem.name);
-                                             return (it != values.end()) ? &it->second : nullptr;
-                                         }();
+            const FieldValue* fv = field_at(i);
             if (fv == nullptr) { throw std::logic_error{"DSS CDR missing field storage"}; }
             if (raw_mem.is_optional) {
                 const bool present{is_optional_present(raw_mem.name)};
@@ -3357,9 +3333,9 @@ public:
 
     bool deserialize_single_member(const MemberDescriptor& raw_mem, const uint8_t* buf, size_t size, size_t& offset, size_t base_offset, bool xcdr1_optional = false) {
         MemberDescriptor resolved = registry->resolve_typedef(raw_mem);
-        auto it = values.find(raw_mem.name);
-        if (it == values.end()) { return true; }
-        return deserialize_single_member_fast(raw_mem, resolved, it->second, buf, size, offset, base_offset, xcdr1_optional);
+        auto* const slot_value = field_at(field_index(raw_mem.name));
+        if (slot_value == nullptr) { return true; }
+        return deserialize_single_member_fast(raw_mem, resolved, *slot_value, buf, size, offset, base_offset, xcdr1_optional);
     }
 
     bool deserialize_struct_body(const uint8_t* buf, size_t size, size_t& offset, size_t base_offset, bool xcdr1_optional = false) {
@@ -3369,7 +3345,7 @@ public:
             CdrStream::align_read(offset, sizeof(int32_t), base_offset);
             if (offset > size || sizeof(int32_t) > size - offset) { return false; }
             static_cast<void>(std::memcpy(&union_discriminator_value, buf + offset, sizeof(int32_t)));
-            values["_d"] = union_discriminator_value;
+            fields_.back() = union_discriminator_value;
             offset += sizeof(int32_t);
 
             const MemberDescriptor* active_mem = schema->find_union_member_by_disc(union_discriminator_value);
@@ -3404,12 +3380,7 @@ public:
                 }
             }
             const MemberDescriptor& resolved = get_resolved_member(i);
-            FieldValue* fv = (i < member_slots_.size() && member_slots_[i])
-                                 ? member_slots_[i]
-                                 : [&]() -> FieldValue* {
-                                       auto it = values.find(raw_mem.name);
-                                       return (it != values.end()) ? &it->second : nullptr;
-                                   }();
+            FieldValue* fv = field_at(i);
             if (fv == nullptr) { return false; }
             if (!deserialize_single_member_fast(raw_mem, resolved, *fv, buf, member_limit, offset,
                                                 origin, xcdr1_optional)) {
@@ -3485,10 +3456,9 @@ MemberStatus CDynamicInstance::read_member(const std::uint32_t id, const FieldVa
     const auto slot = static_cast<std::size_t>(index);
     const auto& raw = impl_->schema->members[slot];
     if (raw.is_optional && !impl_->is_optional_present(raw.name)) { return MemberStatus::NotPresent; }
-    if ((slot >= impl_->member_slots_.size()) || !impl_->member_slots_[slot]) {
-        return MemberStatus::Unsupported;
-    }
-    out = impl_->member_slots_[slot];
+    const auto* const value = impl_->field_at(slot);
+    if (value == nullptr) { return MemberStatus::Unsupported; }
+    out = value;
     return MemberStatus::Ok;
 }
 
@@ -3497,7 +3467,7 @@ MemberStatus CDynamicInstance::set_value(const std::uint32_t id, FieldValue valu
     const int index = impl_->schema->find_member_index_by_id(id);
     if (index < 0) { return MemberStatus::UnknownMember; }
     const auto slot = static_cast<std::size_t>(index);
-    auto* const target = impl_->member_slots_.at(slot);
+    auto* const target = impl_->field_at(slot);
     if (!target || value.valueless_by_exception()) { return MemberStatus::Unsupported; }
     if (target->index() != value.index()) { return MemberStatus::TypeMismatch; }
     const auto& raw = impl_->schema->members.at(slot);

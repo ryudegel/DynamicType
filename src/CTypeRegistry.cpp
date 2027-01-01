@@ -2545,6 +2545,13 @@ private:
                 td.resolved_members[i] = std::move(res);
             }
             if (td.category == TypeDescriptor::Category::UNION) {
+                // Each arm needs its own slot. The dynamic API reserves _d for
+                // the discriminator, even when the schema comes from a cache.
+                if ((td.member_index_map.size() != td.members.size()) ||
+                    (td.member_index_map.count("_d") != 0U)) {
+                    members_valid_ = false;
+                    return;
+                }
                 td.resolved_union_discriminator = resolve_typedef(td.union_discriminator);
             }
         }

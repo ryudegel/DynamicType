@@ -170,3 +170,31 @@ cmake --build build/boost --config Release --target lookup lookup_trace --parall
 cmake --build build/native --config Release --target lookup lookup_trace --parallel 2
 python3 tools/run_lookup.py build/boost build/native results
 ```
+
+## P1 첫 역직렬화와 동적 검색
+
+`CDynamicInstance`는 고정된 타입 정의의 필드 위치와 typedef 해석 결과를 공유합니다. 객체마다 이름과 포인터 목록을 구성하는 비용을 없애고, 값을 선언 순서대로 저장합니다. union의 판별값은 별도의 마지막 칸을 사용합니다. 분기 이름이 중복되거나 판별자 이름 `_d`와 충돌하는 union은 등록 시 거부합니다. 한 분기에 여러 case를 붙이거나 일반 구조체에 `_d`를 쓰는 경우는 허용합니다. 첫 역직렬화 시 임시 저장소를 만들고, 중첩 객체를 분리한 뒤 전체 검증이 성공한 경우에만 교체합니다. 공개 헤더, 공유메모리 형식과 잠금 범위는 유지합니다.
+
+Actions의 `P1 decode` 작업은 운영체제마다 같은 러너에서 Boost 1.87 기반 원본 `8cb26cde218ff5fbc67a12ca5886a5c6e9c62d91`, P0 `c8417dfcdc38b6c26dcb319e06b40d1fc3dddd49`, 현재 브랜치를 별도 Release 디렉터리에 빌드합니다. 공통 IDL에서 생성한 헤더가 일치하는지 확인합니다. 비교용 계측 코드를 넣지 않고 순서를 바꾸어 5회 실행합니다. 각 회차의 호출당 평균과 5개 평균의 중앙값을 ns 단위로 기록합니다.
+
+| 연산 | 한 번의 호출과 측정 범위 |
+|---|---|
+| first | 새 객체에 처음으로 from_cdr_buffer 호출. 객체 생성과 해제, 결과 재직렬화 검사는 제외 |
+| reuse | 서로 다른 CDR 두 건을 미리 읽은 객체에 세 번째 값을 읽음. 첫 호출과 같은 방식으로 검증 |
+| key | 재사용하는 동적 결과 객체에 키 검색 1건. 공유메모리 접근과 역직렬화 포함 |
+| cond | 조건 1개로 4건을 검색. 동적 결과 객체 생성, 역직렬화, 목록 구성과 해제 포함 |
+
+4필드 키는 52 B, 256 B, 4 KiB, 64 KiB, 128 KiB, 1 MiB CDR을 사용합니다. 256 B는 1·2·3·4·8필드 키로 비교합니다. 기본 32건 외에 4필드 키와 256 B 조합은 10만 건으로 키·조건 검색을 추가합니다. 각 시나리오에서 준비 실행 후 측정합니다. 1 MiB의 회차당 호출은 첫 역직렬화·반복·키 각각 32회, 조건 8회로 적습니다. 작은 차이나 회차별 편차가 큰 결과는 반복 검증이 필요합니다. 단일 프로세스 기준이며 UDP와 외부 DDS 전송은 포함하지 않습니다.
+
+```sh
+cmake -S tests/compare -B build/p1-boost -DCMAKE_BUILD_TYPE=Release \
+  -DDSS_REFERENCE_SOURCE=../DynamicType-original -DDSS_REFERENCE_HEADERS=../boost_1_87_0
+cmake -S tests/compare -B build/p1-p0 -DCMAKE_BUILD_TYPE=Release -DDSS_P0_SOURCE=../DynamicType-p0
+cmake -S tests/compare -B build/p1-native -DCMAKE_BUILD_TYPE=Release
+for backend in boost p0 native; do
+    cmake --build "build/p1-$backend" --config Release --target decode --parallel 2
+done
+python3 tools/run_decode.py build/p1-boost build/p1-p0 build/p1-native results
+```
+
+`decode-raw.csv`에는 630개 회차별 값, `decode.csv`에는 중앙값 126개, `decode.md`에는 대표 조건을 기록합니다. 각 연산의 CDR과 검색 결과를 검증합니다. `decode_reuse_test`는 잘린 입력, 여분 바이트, 실패 후 재시도, 입력과 대상 버퍼가 겹치는 경우, 상속과 명시적 멤버 ID, optional·union, 이전 검색 결과의 수명과 정적·동적 교차 접근을 검사합니다.

@@ -39,6 +39,7 @@ tests/Sensor.idl
 tests/Reading.idl
 tests/c_api_test.cpp
 tests/codec_cache_test.cpp
+tests/decode_reuse_test.cpp
 tests/registry_id_test.cpp
 tests/cdr_boundary_test.cpp
 tests/member_access_test.cpp

@@ -97,7 +97,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, windows-2022]
-        suite: [Boost vs native, P0 lookup]
+        suite: [Boost vs native, P0 lookup, P1 decode]
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -114,6 +114,13 @@ jobs:
         with:
           ref: d78b8336bb6c8c93f9eb0da1985be984802d1b6e
           path: previous
+          persist-credentials: false
+      - name: Check out the native decoder before P1
+        if: matrix.suite == 'P1 decode'
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: c8417dfcdc38b6c26dcb319e06b40d1fc3dddd49
+          path: p0
           persist-credentials: false
       - name: Verify and unpack Boost headers for the baseline only
         shell: bash
@@ -209,3 +216,36 @@ jobs:
             results/lookup.csv
             results/lookup-raw.csv
             results/lookup.md
+
+      - name: Build three isolated decode clients
+        if: matrix.suite == 'P1 decode'
+        shell: bash
+        run: |
+          set -euo pipefail
+          opts=(-DCMAKE_BUILD_TYPE=Release)
+          if [[ "$RUNNER_OS" == Windows ]]; then opts+=(-G "Visual Studio 17 2022" -A x64); fi
+          cmake -S tests/compare -B build/boost "${opts[@]}" -DDSS_REFERENCE_SOURCE=reference -DDSS_REFERENCE_HEADERS=boost_1_87_0
+          cmake -S tests/compare -B build/p0 "${opts[@]}" -DDSS_P0_SOURCE=p0
+          cmake -S tests/compare -B build/native "${opts[@]}"
+          for backend in boost p0 native; do
+            cmake --build "build/$backend" --config Release --target decode --parallel 2
+          done
+      - name: Compare first decode, reuse and dynamic lookup on the same runner
+        if: matrix.suite == 'P1 decode'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python tools/run_decode.py build/boost build/p0 build/native results
+          cat results/decode.md >> "$GITHUB_STEP_SUMMARY"
+          awk '{sub(/\r$/,""); print "DSS_DECODE," $0}' results/decode.csv
+          awk '{sub(/\r$/,""); print "DSS_DECODE_RAW," $0}' results/decode-raw.csv
+      - name: Save P1 trials and medians
+        if: matrix.suite == 'P1 decode'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: decode-${{ matrix.os }}
+          if-no-files-found: error
+          path: |
+            results/decode.csv
+            results/decode-raw.csv
+            results/decode.md
