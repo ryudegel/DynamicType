@@ -9,6 +9,10 @@
 extern "C" {
 #endif
 
+// Destroy each non-null handle exactly once with its matching destroy function.
+// A dependent handle retains the C++ objects it uses, so releasing a parent
+// handle early does not invalidate a live instance, store or agent.
+// Buffer lengths and array capacities must describe accessible caller storage.
 typedef struct DssRegistryOpaque* DssRegistryHandle;
 typedef struct DssInstanceOpaque* DssInstanceHandle;
 typedef struct DssStoreOpaque*    DssStoreHandle;
@@ -95,7 +99,7 @@ DSS_API void              dss_store_remove_segment(int domain_id);
 DSS_API size_t            dss_store_upsert(DssStoreHandle store, const char* topic_name, DssInstanceHandle inst,
                                            uint8_t* out_cdr_buf, size_t cdr_buf_cap);
 
-// Primary Key (@key) O(1) lookup. Caller must destroy returned handle with dss_instance_destroy().
+// Primary key (@key) hash lookup. Caller must destroy returned handle with dss_instance_destroy().
 DSS_API DssInstanceHandle dss_store_find_by_key(DssStoreHandle store, const char* topic_name, DssInstanceHandle key_probe);
 DSS_API int               dss_store_find_by_key_into(DssStoreHandle store, const char* topic_name, DssInstanceHandle key_probe, DssInstanceHandle reusable_out);
 DSS_API int               dss_store_find_first_by_cond_str_into(DssStoreHandle store, const char* topic_name, const char* fq_type_name,
@@ -105,7 +109,9 @@ DSS_API int               dss_store_find_first_by_cond_int_into(DssStoreHandle s
 
 // Secondary Index (@cond) lookup by string/enum/numeric value.
 // If out_handles == NULL, returns total matched count.
-// If out_handles != NULL, fills up to max_handles with newly allocated DssInstanceHandle objects (caller must destroy each).
+// A successful lookup returns the total match count and fills at most
+// max_handles entries. Destroy each returned handle with dss_instance_destroy.
+// Failure returns zero without publishing a partial array of handles.
 DSS_API size_t            dss_store_find_by_cond_str(DssStoreHandle store,
                                                      const char* topic_name,
                                                      const char* fq_type_name,
@@ -122,7 +128,16 @@ DSS_API size_t            dss_store_find_by_cond_int(DssStoreHandle store,
                                                      DssInstanceHandle* out_handles,
                                                      size_t max_handles);
 
-// Retrieve all instances in topic.
+// Delete all matching rows and remove their secondary index entries.
+// Returns the deleted count, or zero on invalid input, failure or no match.
+DSS_API size_t dss_store_erase_by_key(DssStoreHandle store, const char* topic_name,
+        DssInstanceHandle probe);
+DSS_API size_t dss_store_erase_by_cond_int(DssStoreHandle store, const char* topic_name,
+        const char* type, const char* field, int64_t value);
+DSS_API size_t dss_store_erase_by_cond_str(DssStoreHandle store, const char* topic_name,
+        const char* type, const char* field, const char* value);
+
+// Retrieve all instances using the same capacity and ownership rules as condition lookups.
 DSS_API size_t            dss_store_get_all(DssStoreHandle store,
                                             const char* topic_name,
                                             const char* fq_type_name,

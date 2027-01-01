@@ -1,4 +1,5 @@
-#pragma once
+#ifndef DSS_SHM_DATA_STORE_H
+#define DSS_SHM_DATA_STORE_H
 
 #include "DssExport.h"
 #include "CDynamicInstance.h"
@@ -7,7 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
-#include <iostream>
+#include <utility>
 #include <memory>
 #include <string>
 #include <vector>
@@ -16,7 +17,7 @@ DSS_PUSH_DLL_WARNINGS
 
 namespace DSS {
 
-constexpr size_t MAX_COND_FIELDS = 4;
+inline constexpr std::size_t MAX_COND_FIELDS{4U};
 
 class DSS_API DssDomainShmStore {
 public:
@@ -73,6 +74,26 @@ public:
 
     bool erase_raw_by_key(const std::string& topic_name, const std::vector<uint8_t>& pk_bytes);
 
+    // Removes every match and all of its index entries under one domain lock.
+    std::size_t erase_by_cond_slot(const std::string& topic_name,
+                                   std::size_t cond_slot,
+                                   const std::vector<std::uint8_t>& search_bytes);
+
+    template <typename ValType>
+    std::size_t erase_by_cond(const std::string& topic_name,
+                              const std::string& fq_type_name,
+                              const std::string& cond_field_name,
+                              const ValType& target_value)
+    {
+        int slot{-1};
+        const auto bytes = build_cond_key_for_type(fq_type_name, cond_field_name, target_value, slot);
+        std::size_t erased{0U};
+        if ((slot >= 0) && (!bytes.empty())) {
+            erased = erase_checked(topic_name, fq_type_name, static_cast<std::size_t>(slot), bytes);
+        }
+        return erased;
+    }
+
     size_t find_raw_cdr_by_cond_slot(const std::string& topic_name,
                                      size_t cond_slot,
                                      const std::vector<uint8_t>& search_bytes,
@@ -117,9 +138,11 @@ public:
         std::vector<std::vector<uint8_t>>& out_cdr_list)
     {
         out_cdr_list.clear();
-        int slot = -1;
+        int slot{-1};
         std::vector<uint8_t> search_bytes = build_cond_key_for_type(fq_type_name, cond_field_name, target_value, slot);
-        if (slot < 0 || search_bytes.empty()) return 0;
+        if ((slot < 0) || search_bytes.empty()) {
+            return 0U;
+        }
         return find_raw_cdr_by_cond_slot(topic_name, static_cast<size_t>(slot), search_bytes, out_cdr_list);
     }
 
@@ -131,7 +154,7 @@ public:
         const ValType& target_value)
     {
         std::vector<std::vector<uint8_t>> cdr_list;
-        find_raw_cdr_by_cond(topic_name, fq_type_name, cond_field_name, target_value, cdr_list);
+        static_cast<void>(find_raw_cdr_by_cond(topic_name, fq_type_name, cond_field_name, target_value, cdr_list));
         return cdr_list;
     }
 
@@ -144,9 +167,11 @@ public:
         CDynamicInstance& reusable_cursor,
         Callback&& cb)
     {
-        int slot = -1;
+        int slot{-1};
         std::vector<uint8_t> search_bytes = build_cond_key_for_type(fq_type_name, cond_field_name, target_value, slot);
-        if (slot < 0 || search_bytes.empty()) return 0;
+        if ((slot < 0) || search_bytes.empty()) {
+            return 0U;
+        }
         return for_each_by_cond_slot(
             topic_name,
             static_cast<size_t>(slot),
@@ -164,9 +189,13 @@ public:
         Callback&& cb)
     {
         const CTypeRegistry* reg = get_registry_ptr();
-        if (!reg) return 0;
+        if (reg == nullptr) {
+            return 0U;
+        }
         auto cursor = CDynamicInstance::create(*reg, fq_type_name);
-        if (!cursor) return 0;
+        if (cursor == nullptr) {
+            return 0U;
+        }
         return for_each_by_cond(topic_name, fq_type_name, cond_field_name, target_value, *cursor, std::forward<Callback>(cb));
     }
 
@@ -178,9 +207,11 @@ public:
         const ValType& target_value,
         CDynamicInstance& out_reusable_inst)
     {
-        int slot = -1;
+        int slot{-1};
         std::vector<uint8_t> search_bytes = build_cond_key_for_type(fq_type_name, cond_field_name, target_value, slot);
-        if (slot < 0 || search_bytes.empty()) return false;
+        if ((slot < 0) || search_bytes.empty()) {
+            return false;
+        }
         return find_first_by_cond_slot(topic_name, static_cast<size_t>(slot), search_bytes, out_reusable_inst);
     }
 
@@ -191,24 +222,29 @@ public:
         const std::string& cond_field_name,
         const ValType& target_value)
     {
-        int slot = -1;
+        int slot{-1};
         std::vector<uint8_t> search_bytes = build_cond_key_for_type(fq_type_name, cond_field_name, target_value, slot);
-        if (slot < 0 || search_bytes.empty()) return {};
+        if ((slot < 0) || search_bytes.empty()) {
+            return {};
+        }
         return find_by_cond_slot(topic_name, fq_type_name, static_cast<size_t>(slot), search_bytes);
     }
 
     template <typename StaticT>
     std::vector<uint8_t> upsert_static(const std::string& topic_name, const StaticT& obj) {
-        std::vector<uint8_t> pk_bytes = obj.extract_composite_key_bytes();
-        std::vector<uint8_t> cdr_bytes = obj.to_cdr_buffer();
-        const size_t num_conds = (static_cast<size_t>(StaticT::COND_COUNT) < MAX_COND_FIELDS)
-                                     ? static_cast<size_t>(StaticT::COND_COUNT)
-                                     : MAX_COND_FIELDS;
-        std::array<std::vector<uint8_t>, MAX_COND_FIELDS> conds;
-        for (size_t s = 0; s < num_conds; ++s) {
-            conds[s] = obj.extract_cond_slot_bytes(s);
+        const std::size_t num_conds{static_cast<std::size_t>(StaticT::COND_COUNT)};
+        if (num_conds > MAX_COND_FIELDS) {
+            return {};
         }
-        upsert_raw(topic_name, pk_bytes, conds, num_conds, cdr_bytes);
+        const auto pk_bytes = obj.extract_composite_key_bytes();
+        auto cdr_bytes = obj.to_cdr_buffer();
+        std::array<std::vector<uint8_t>, MAX_COND_FIELDS> conds{};
+        for (std::size_t s{0U}; s < num_conds; ++s) {
+            conds.at(s) = obj.extract_cond_slot_bytes(s);
+        }
+        if (!upsert_raw(topic_name, pk_bytes, conds, num_conds, cdr_bytes)) {
+            cdr_bytes.clear();
+        }
         return cdr_bytes;
     }
 
@@ -234,14 +270,14 @@ public:
         std::vector<StaticT>& out_list)
     {
         out_list.clear();
-        for_each_raw_cdr_by_cond_slot(
+        static_cast<void>(for_each_raw_cdr_by_cond_slot(
             topic_name, cond_slot, cond_key_bytes,
             [&out_list](const uint8_t* data, size_t len) {
                 StaticT item{};
                 if (item.from_cdr_buffer(data, len)) {
                     out_list.push_back(std::move(item));
                 }
-            });
+            }));
         return out_list.size();
     }
 
@@ -254,14 +290,14 @@ public:
     {
         size_t matched = 0;
         StaticT reusable{};
-        for_each_raw_cdr_by_cond_slot(
+        static_cast<void>(for_each_raw_cdr_by_cond_slot(
             topic_name, cond_slot, cond_key_bytes,
-            [&](const uint8_t* data, size_t len) {
+            [&reusable, &cb, &matched](const uint8_t* data, size_t len) {
                 if (reusable.from_cdr_buffer(data, len)) {
                     cb(reusable);
                     ++matched;
                 }
-            });
+            }));
         return matched;
     }
 
@@ -269,8 +305,8 @@ public:
     size_t get_all_static(const std::string& topic_name, std::vector<StaticT>& out_list) {
         out_list.clear();
         std::vector<std::vector<uint8_t>> raw_list;
-        get_all_raw_cdr(topic_name, raw_list);
-        out_list.reserve(raw_list.size());
+        const auto row_count{get_all_raw_cdr(topic_name, raw_list)};
+        out_list.reserve(row_count);
         for (const auto& cdr : raw_list) {
             StaticT item{};
             if (item.from_cdr_buffer(cdr.data(), cdr.size())) {
@@ -284,6 +320,8 @@ private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
 
+    std::size_t erase_checked(const std::string& topic, const std::string& type,
+                              std::size_t slot, const std::vector<std::uint8_t>& bytes);
     const CTypeRegistry* get_registry_ptr() const noexcept;
     const TypeDescriptor* resolve_cond_type_and_slot(const std::string& fq_type_name,
                                                      const std::string& cond_field_name,
@@ -298,7 +336,9 @@ private:
     {
         const CTypeRegistry* reg = get_registry_ptr();
         const TypeDescriptor* td = resolve_cond_type_and_slot(fq_type_name, cond_field_name, out_slot);
-        if (!reg || !td || out_slot < 0) return {};
+        if ((reg == nullptr) || (td == nullptr) || (out_slot < 0)) {
+            return {};
+        }
         return CDynamicInstance::make_cond_search_key_static(*reg, *td, out_slot, target_value);
     }
 };
@@ -306,3 +346,5 @@ private:
 } // namespace DSS
 
 DSS_POP_DLL_WARNINGS
+
+#endif // DSS_SHM_DATA_STORE_H

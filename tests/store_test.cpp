@@ -1,0 +1,309 @@
+// Integration test. Assertions remain active when built with NDEBUG.
+#include "CShmRobustMutex.h"
+#include "DssShmDataStore.h"
+#include "Sensor.hpp"
+
+#include <array>
+#include <cerrno>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+#if defined(_WIN32)
+#include <process.h>
+#else
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
+namespace {
+using Store = DSS::DssDomainShmStore;
+using Bytes = std::vector<std::uint8_t>;
+using Conditions = std::array<Bytes, DSS::MAX_COND_FIELDS>;
+constexpr std::size_t capacity = 4U * 1024U * 1024U;
+constexpr std::int32_t writer_rows = 48;
+static_assert(Sensor::KEY_COUNT == 2U && Sensor::COND_COUNT == 2U);
+
+void require(bool result, const char* message) {
+    if (!result) {
+        throw std::runtime_error(message);
+    }
+}
+
+class TestDomain final {
+public:
+    TestDomain() = default;
+    TestDomain(const TestDomain&) = delete;
+    TestDomain& operator=(const TestDomain&) = delete;
+    ~TestDomain() noexcept { static_cast<void>(Store::remove_segment(id)); }
+    const int id = 100000000 + static_cast<int>(DSS::CShmRobustMutex::current_pid() % 1000000) * 100
+                   + static_cast<int>(std::chrono::steady_clock::now().time_since_epoch().count() % 100);
+};
+
+void check_schema(int domain, Store& store, const DSS::CTypeRegistry& registry) {
+    std::string type;
+    std::uint64_t hash = 0U;
+    require(store.register_topic_type("Telemetry", "Sensor"), "register schema");
+    require(registry.is_type_frozen("Sensor"), "freeze type");
+    require(store.get_registered_topic_schema("Telemetry", type, hash) &&
+            type == "Sensor" && hash != 0U && hash == registry.compute_type_hash(type), "schema metadata");
+    require(store.register_topic_schema_raw("Telemetry", type, hash, Sensor::KEY_COUNT,
+            Sensor::COND_COUNT), "matching raw schema");
+    require(!store.register_topic_schema_raw("Telemetry", type, hash, 1U, Sensor::COND_COUNT) &&
+            !store.register_topic_schema_raw("Telemetry", type, hash, Sensor::KEY_COUNT, 1U),
+            "conflicting raw counts");
+    const Sensor sample{};
+    const auto payload = sample.to_cdr_buffer();
+    require(!store.upsert_raw("Telemetry", {}, {}, Sensor::COND_COUNT, payload) &&
+            !store.upsert_raw("Telemetry", sample.extract_composite_key_bytes(), {}, 1U, payload),
+            "raw write ignored registered schema");
+
+    bool rejected = false;
+    try {
+        Store mismatched(domain, capacity / 2U);
+    } catch (const std::exception&) {
+        rejected = true;
+    }
+    require(rejected, "smaller view accepted for existing domain");
+
+    DSS::CTypeRegistry incompatible;
+    require(incompatible.load_idl_string("struct Sensor { @key long site_id; double reading; };"),
+            "parse alternate schema");
+    Store other(domain, capacity, incompatible);
+    require(!other.register_topic_type("Telemetry", "Sensor"), "conflicting registration accepted");
+    auto wrong = DSS::CDynamicInstance::create(incompatible, "Sensor");
+    require(wrong && other.upsert("Telemetry", *wrong).empty(), "conflicting write accepted");
+    require(store.count("Telemetry") == 0U, "conflict modified topic");
+}
+
+void check_interop(int domain, Store& store, const DSS::CTypeRegistry& registry) {
+    Store statics(domain, capacity);
+    const std::string topic{"Telemetry"};
+    Sensor first{1, 1, 10, 1, 101, Bytes(100003U, 0xABU)};
+    first.payload.front() = 0U;
+    first.payload.back() = 0xEFU;
+    const Sensor second{1, 2, 10, 2, 102, {}};
+    const Sensor third{2, 1, 10, 1, 201, {}};
+    const Sensor fourth{2, 2, 20, 1, 202, {}};
+    for (const Sensor* row : std::array<const Sensor*, 4>{&first, &second, &third, &fourth}) {
+        require(statics.upsert_static(topic, *row) == row->to_cdr_buffer(), "static insert");
+    }
+    require(statics.upsert_static("Isolated", second) == second.to_cdr_buffer(), "other topic");
+    auto probe = DSS::CDynamicInstance::create(registry, "Sensor");
+    require(probe && probe->set_int64("site_id", 1) && probe->set_int64("sensor_id", 1), "key probe");
+    auto dynamic = store.find_by_key(topic, *probe);
+    require(dynamic && dynamic->to_cdr_buffer() == first.to_cdr_buffer() &&
+            dynamic->get_as_bytes("payload") == first.payload, "static to dynamic, large payload");
+    require(store.find_by_cond(topic, "Sensor", "zone", 10).size() == 3U, "zone duplicates");
+    require(store.find_by_cond(topic, "Sensor", "state", 1).size() == 3U, "state duplicates");
+
+    first.zone = 20;
+    first.state = 3;
+    first.reading = -99;
+    first.payload.resize(130007U, 0xCDU);
+    require(dynamic->set_int64("zone", first.zone) && dynamic->set_int64("state", first.state) &&
+            dynamic->set_int64("reading", first.reading) && dynamic->set("payload", first.payload),
+            "dynamic edit");
+    require(store.upsert(topic, *dynamic) == first.to_cdr_buffer(), "dynamic update");
+    Sensor obtained{};
+    require(statics.find_by_key_static(topic, first, obtained) &&
+            obtained.to_cdr_buffer() == first.to_cdr_buffer(), "dynamic to static");
+    require(store.count(topic) == 4U && store.get_all(topic, "Sensor").size() == 4U, "update cardinality");
+    require(store.find_by_cond(topic, "Sensor", "zone", 10).size() == 2U &&
+            store.find_by_cond(topic, "Sensor", "state", 1).size() == 2U, "stale condition indexes");
+    std::vector<Sensor> rows;
+    require(statics.find_by_cond_static(topic, Sensor::COND_SLOT_state,
+            Sensor::make_cond_key_state(3), rows) == 1U &&
+            rows.front().to_cdr_buffer() == first.to_cdr_buffer(), "new condition");
+    require(store.find_first_by_cond(topic, "Sensor", "state", 3, *probe) &&
+            probe->to_cdr_buffer() == first.to_cdr_buffer(), "reusable cursor");
+    std::size_t visited = 0U;
+    const auto matches = store.for_each_by_cond(topic, "Sensor", "zone", 20, *probe,
+        [&visited, &store, &topic](DSS::CDynamicInstance& row) {
+            require(store.count(topic) == 4U, "callback re-entry");
+            require(row.get_as_int64("zone") == 20, "callback on unrelated row");
+            ++visited;
+        });
+    require(visited == 2U && matches == visited, "callback count");
+
+    {
+        Sensor too_large{1, 1, 42, 42, 999, Bytes(capacity + 1U, 0x99U)};
+        require(statics.upsert_static(topic, too_large).empty(), "static failure not propagated");
+        require(dynamic->from_cdr_buffer(too_large.to_cdr_buffer()), "load oversized sample");
+        require(store.upsert(topic, *dynamic).empty(), "dynamic failure not propagated");
+        require(statics.find_by_key_static(topic, first, obtained) &&
+                obtained.to_cdr_buffer() == first.to_cdr_buffer() &&
+                store.find_by_cond(topic, "Sensor", "zone", 42).empty(), "typed failure changed store");
+    }
+
+    const auto zone = Sensor::make_cond_key_zone(10);
+    require(store.erase_by_cond_slot(topic, DSS::MAX_COND_FIELDS, zone) == 0U, "invalid slot");
+    require(store.erase_by_cond(topic, "Sensor", "zone", 10) == 2U, "delete by zone");
+    require(store.erase_by_cond_slot(topic, Sensor::COND_SLOT_zone, zone) == 0U, "repeat delete");
+    require(!statics.find_by_key_static(topic, second, obtained) &&
+            !statics.find_by_key_static(topic, third, obtained), "deleted keys remain");
+    require(store.find_by_cond(topic, "Sensor", "state", 2).empty() &&
+            store.find_by_cond(topic, "Sensor", "state", 1).size() == 1U, "state index after delete");
+    require(store.erase_by_cond(topic, "Sensor", "state", 1) == 1U, "delete by state");
+    require(store.find_by_cond(topic, "Sensor", "zone", 20).size() == 1U &&
+            statics.get_all_static(topic, rows) == 1U && rows.size() == 1U &&
+            rows.front().to_cdr_buffer() == first.to_cdr_buffer(), "zone index after delete");
+    require(store.erase_by_key(topic, *dynamic) && !store.erase_by_key(topic, *dynamic) &&
+            store.count(topic) == 0U, "delete by key");
+    require(statics.find_by_key_static("Isolated", second, obtained) &&
+            obtained.to_cdr_buffer() == second.to_cdr_buffer(), "topic isolation");
+}
+
+void check_capacity(Store& store) {
+    const std::string topic{"Capacity"};
+    const Bytes key{0x00U, 0x80U, 0x00U};
+    const Bytes payload(65537U, 0x33U);
+    const Conditions indexes{Bytes{1U}, Bytes{2U}, Bytes{3U}, Bytes{4U}};
+    require(store.upsert_raw(topic, key, indexes, indexes.size(), payload), "initial raw record");
+    const std::size_t before = store.free_shm_bytes();
+    auto changed = indexes;
+    changed.back() = Bytes{42U};
+    require(!store.upsert_raw(topic, key, changed, changed.size(), Bytes(capacity + 1U, 0xAAU)),
+            "oversized replacement accepted");
+    Bytes saved;
+    require(store.count(topic) == 1U && store.get_raw_cdr_by_key(topic, key, saved) &&
+            saved == payload && store.free_shm_bytes() == before, "failed update lost data or space");
+    for (std::size_t i = 0U; i < indexes.size(); ++i) {
+        require(store.find_first_raw_cdr_by_cond_slot(topic, i, indexes[i], saved) &&
+                saved == payload, "index lost after failed update");
+    }
+    require(!store.find_first_raw_cdr_by_cond_slot(topic, changed.size()-1U, changed.back(), saved),
+            "failed update published new index");
+
+    std::size_t inserted = 0U;
+    constexpr std::size_t bound = capacity / 65537U;
+    while (inserted < bound) {
+        const Bytes next{static_cast<std::uint8_t>(inserted)};
+        if (!store.upsert_raw(topic, next, indexes, indexes.size(), payload)) {
+            break;
+        }
+        ++inserted;
+    }
+    require(inserted > 0U && inserted < bound && store.count(topic) == inserted + 1U,
+            "capacity accounting");
+    require(store.get_raw_cdr_by_key(topic, key, saved) && saved == payload, "capacity rollback");
+    require(store.erase_raw_by_key(topic, Bytes{0U}) &&
+            store.upsert_raw(topic, Bytes{0xFFU}, indexes, indexes.size(), payload),
+            "reuse after deletion");
+    require(store.erase_by_cond_slot(topic, indexes.size()-1U, indexes.back()) == inserted + 1U &&
+            store.count(topic) == 0U, "delete all via fourth index");
+}
+
+void writer(int domain, std::int32_t site) {
+    Store store(domain, capacity);
+    Sensor partner{};
+    require(store.find_by_key_static("Isolated", Sensor{1, 2, 0, 0, 0, {}}, partner) &&
+            partner.reading == 102, "child reopen");
+    require(!store.upsert_static("Ready", Sensor{site, 0, 0, 0, 0, {}}).empty(), "writer ready");
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    while (store.count("Ready") != 2U) {
+        require(std::chrono::steady_clock::now() < deadline, "writer rendezvous timeout");
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    for (std::int32_t pass = 0; pass < 2; ++pass) {
+        for (std::int32_t id = 0; id < writer_rows; ++id) {
+            const Sensor sample{site, id, pass, site, 1000 * site + id + pass, {}};
+            require(store.upsert_static("Parallel", sample) == sample.to_cdr_buffer(), "writer upsert");
+        }
+    }
+}
+
+#if defined(_WIN32)
+using Process = std::intptr_t;
+#else
+using Process = pid_t;
+#endif
+
+Process launch(const std::string& program, int domain, std::int32_t site) {
+    auto id = std::to_string(domain);
+    auto number = std::to_string(site);
+#if defined(_WIN32)
+    const std::string quoted = "\"" + program + "\"";
+    const char* args[]{quoted.c_str(), "--writer", id.c_str(), number.c_str(), nullptr};
+    return _spawnvp(_P_NOWAIT, program.c_str(), args);
+#else
+    auto exe = program;
+    std::string action{"--writer"};
+    char* args[]{exe.data(), action.data(), id.data(), number.data(), nullptr};
+    Process pid = -1;
+    if (posix_spawnp(&pid, exe.c_str(), nullptr, nullptr, args, environ) != 0) {
+        pid = -1;
+    }
+    return pid;
+#endif
+}
+
+bool wait_for(Process pid) {
+    if (pid == -1) {
+        return false;
+    }
+    int status = 0;
+#if defined(_WIN32)
+    return (_cwait(&status, pid, _WAIT_CHILD) == pid) && (status == 0);
+#else
+    Process result = -1;
+    do {
+        result = waitpid(pid, &status, 0);
+    } while (result == -1 && errno == EINTR);
+    return result == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+#endif
+}
+
+void check_parallel(const std::string& program, int domain, Store& store) {
+    const auto a = launch(program, domain, 1);
+    const auto b = launch(program, domain, 2);
+    const bool a_ok = wait_for(a);
+    const bool b_ok = wait_for(b);
+    require(a_ok && b_ok, "writer subprocess failed");
+    constexpr std::size_t total = static_cast<std::size_t>(writer_rows) * 2U;
+    require(store.count("Parallel") == total, "lost concurrent update");
+    std::vector<Sensor> rows;
+    require(store.find_by_cond_static("Parallel", Sensor::COND_SLOT_zone,
+            Sensor::make_cond_key_zone(0), rows) == 0U, "stale writer index");
+    require(store.find_by_cond_static("Parallel", Sensor::COND_SLOT_zone,
+            Sensor::make_cond_key_zone(1), rows) == total, "writer index count");
+    for (std::int32_t site = 1; site <= 2; ++site) {
+        for (std::int32_t id = 0; id < writer_rows; ++id) {
+            const Sensor expected{site, id, 1, site, 1000 * site + id + 1, {}};
+            Sensor actual{};
+            require(store.find_by_key_static("Parallel", expected, actual) &&
+                    actual.to_cdr_buffer() == expected.to_cdr_buffer(), "torn writer record");
+        }
+    }
+}
+} // namespace
+
+int main(int argc, char* argv[]) {
+    try {
+        if (argc == 4 && std::string(argv[1]) == "--writer") {
+            writer(std::stoi(argv[2]), std::stoi(argv[3]));
+        } else {
+            require(argc == 1 || argc == 2, "usage: store_test [Sensor.idl]");
+            const TestDomain domain{};
+            DSS::CTypeRegistry registry;
+            require(registry.load_idl_file(argc == 2 ? argv[1] : "tests/Sensor.idl"), "load fixture");
+            Store store(domain.id, capacity, registry);
+            check_schema(domain.id, store, registry);
+            check_interop(domain.id, store, registry);
+            check_capacity(store);
+            check_parallel(argv[0], domain.id, store);
+            std::cout << "PASS  schema, static/dynamic, composite keys, condition indexes, "
+                         "capacity rollback, 2 independent writers\n";
+        }
+    } catch (const std::exception& e) {
+        std::cerr << "store_test failed: " << e.what() << '\n';
+        return 1;
+    }
+    return 0;
+}

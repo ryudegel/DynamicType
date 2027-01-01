@@ -1,12 +1,24 @@
-# DSS Shared Memory Multi-Language Library
+# DSS 공유메모리와 IPC · Native v2
+
+이 빌드는 DynamicType의 Boost.Interprocess와 Boost.MultiIndex를 대체하는 검증용 구현입니다. 저장소와 기본 IPC에는 외부 라이브러리 설치가 필요 없습니다. C++17, 64비트 환경, Linux 또는 Windows의 시스템 API를 사용합니다.
+
+**주의** 기존 Boost 세그먼트와 새 세그먼트는 별개입니다. 이 코드를 적용해도 기존 데이터가 자동으로 이전되지 않습니다. 기존 응용 프로그램은 기존 버전으로 운용하고, 시험 환경에서 모든 참여 프로그램을 함께 빌드해 검증하세요.
+
+- [설계 및 사용 예제](docs/NATIVE_STORE.md)에서 인덱스, 장애 복구, ShmIPC, XTypes, 이전 절차를 확인할 수 있습니다.
+- [검증 결과와 재현 절차](docs/VALIDATION.md)에 기존 Boost 구현과의 대조 시험 및 빌드 설정이 있습니다.
+- [MISRA C++ 검토 기록](docs/MISRA_REVIEW.md)에 검사한 범위와 남은 편차 후보를 적었습니다.
+
+Actions 구성은 Windows x64와 Linux의 기본 CTest 및 별도 회귀 시험을 실행합니다. 선택적 외부 모듈은 로컬 경로로만 연결합니다.
+
+## 기존 프로젝트 개요
 
 C++17 PIMPL 기반의 공유 라이브러리(`libdss_core.so` / `dss_core.dll`)와 Python · C# 바인딩, IDL/XML 스태틱 코드 생성기를 포함한 DSS 공유메모리 저장소 프로젝트입니다.
 
 ## 주요 특징
 
-- **ABI 안정 `.h` / `.cpp` 분리 (PIMPL + Thin Template Wrapper):**
-  - `src/*.cpp` 로직 패치 시 `dss_core` 공유 라이브러리만 재빌드하여 교체 배포 가능(응용 SW 재빌드 불필요).
-  - 클라이언트 헤더(`include/*.h`)에서 Boost 및 OS 네이티브 헤더(`<windows.h>`, `<pthread.h>`, `<winsock2.h>`)를 완전히 은닉.
+- **`.h` / `.cpp` 분리 (PIMPL + Thin Template Wrapper):**
+  - C++ 템플릿과 세그먼트 형식이 변경되었으므로 이 버전은 참여 프로그램 재빌드가 필요합니다.
+  - 클라이언트 헤더(`include/*.h`)에서 OS 네이티브 헤더(`<windows.h>`, `<pthread.h>`, `<winsock2.h>`)를 완전히 은닉.
   - Windows `windows.h`의 `min`/`max` 매크로 충돌(`C4003`, `C2589`) 방어 코드(`NOMINMAX` + `#undef min/max`) 전 `.cpp` 기본 반영.
 - **동적 & 스태틱 동일 SHM 토픽 상호운용:**
   - `CTypeRegistry` + `CDynamicInstance` 기반 동적 접근(OMG XCDR1 `CDR_LE`, `@key`, `@cond`, `@optional`, `union`, N차원 배열, `char[N]` 텍스트/바이너리 공존).
@@ -17,74 +29,25 @@ C++17 PIMPL 기반의 공유 라이브러리(`libdss_core.so` / `dss_core.dll`)�
 - **고속 스키마 로딩 캐시 (`CTypeRegistry`):**
   - `CacheValidationMode` (`DISABLED`, `FINGERPRINT`, `TRUST_CACHE`), OS 독립 Unix 초 지문, 커스텀 로컬 캐시 경로(`set_cache_file_path`) 지원.
 
-## 디렉터리 구조
+## 기본 빌드와 시험
 
-```text
-.
-├── CMakeLists.txt
-├── build_windows_dll.bat
-├── include/
-│   ├── DssExport.h
-│   ├── CShmRobustMutex.h
-│   ├── CShmEventBus.h
-│   ├── CTypeRegistry.h
-│   ├── CDynamicInstance.h
-│   ├── DssShmDataStore.h
-│   ├── DssUdpIpcAndAgent.h
-│   └── dss_c_api.h
-├── src/
-│   ├── CShmRobustMutex.cpp
-│   ├── CShmEventBus.cpp
-│   ├── CTypeRegistry.cpp
-│   ├── CDynamicInstance.cpp
-│   ├── DssShmDataStore.cpp
-│   ├── DssUdpIpcAndAgent.cpp
-│   └── dss_c_api.cpp
-├── tools/
-│   └── dss_idl_gen.py
-├── python/
-│   ├── dss_client.py
-│   └── verify_python_shm.py
-├── csharp/
-│   ├── DssClient.cs
-│   └── Program.cs
-├── main.cpp
-├── verify_all_rules.cpp
-└── bench.cpp
+Linux에서 CMake 3.16 이상을 사용합니다. 시험 및 정적 타입 생성에는 Python 3.10 이상이 필요합니다. 테스트를 빼려면 `DSS_BUILD_TESTS=OFF`로 구성하세요.
+
+```sh
+cmake -S . -B build/native -DCMAKE_BUILD_TYPE=Release -DDSS_BUILD_TESTS=ON -DDSS_STRICT=ON
+cmake --build build/native -j 3
+(cd build/native && ctest --output-on-failure)
 ```
 
-## 빌드 방법
+Windows에서는 Visual Studio x64 Native Tools Command Prompt에서 `build_windows_dll.bat`를 실행하거나 CMake로 빌드할 수 있습니다. 이 경로는 Windows 환경에서 추가 검증이 필요합니다.
 
-### Linux (CMake)
+## IDL/XML 파일로 C++ 구조체 생성
 
-```bash
-cmake -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j
-./build/verify_all_rules
+```sh
+python3 tools/dss_idl_gen.py tests/Sensor.idl -o build/native/Sensor.hpp -v
 ```
 
-### Windows (Visual Studio x64 Native Tools Command Prompt)
-
-```bat
-set BOOST_ROOT=C:\local\boost_1_84_0
-build_windows_dll.bat
-```
-
-> **참고:** Boost 헤더는 `src/DssShmDataStore.cpp`(`dss_core` 빌드)에만 필요합니다. `dss_core`를 링크하는 응용 SW는 Boost 헤더 없이 `include/`만으로 빌드됩니다.
-
-## IDL/XML → C++17 스태틱 타입 생성
-
-```bash
-python3 tools/dss_idl_gen.py ./schemas_dir -o generated_types.hpp -v
-```
-
-## ABI 무재빌드 패치 검증
-
-릴리스 전 공개 헤더 변경 여부를 아래 명령으로 확인할 수 있습니다. 출력이 비어 있으면 `dss_core` 바이너리(`.so`/`.dll`)만 교체 배포할 수 있습니다.
-
-```bash
-git diff <이전_태그>..HEAD -- include/
-```
+한 타입의 조건 필드는 최대 4개입니다. 초과하면 코드 생성과 새 저장소의 타입 등록을 거부합니다. 원시 데이터로 기록하는 경우 해시와 키 정보는 호출자가 검증해야 합니다.
 
 ## 런타임 타입 생성 · 등록 전 수정 · SHM 동결 (`v7`)
 

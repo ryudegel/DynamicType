@@ -1822,7 +1822,9 @@ class CppCodeGenerator:
             lines.append("")
 
         key_members = [m for m in td.members if m.is_key]
-        cond_members = [m for m in td.members if m.is_cond][:4]
+        cond_members = [m for m in td.members if m.is_cond]
+        if len(cond_members) > 4:
+            raise ValueError("DSS shared memory supports at most four @cond fields per type")
 
         lines.append(f'    static constexpr const char* dss_type_name() noexcept {{ return "{td.fq_name}"; }}')
         lines.append(f"    static constexpr size_t KEY_COUNT = {len(key_members)}u;")

@@ -543,6 +543,7 @@ public:
     }
 
 private:
+    friend class DssDomainShmStore;
     struct Impl;
     std::unique_ptr<Impl> impl_;
 

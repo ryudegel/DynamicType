@@ -10,20 +10,18 @@
 #include "CShmEventBus.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <climits>
 #include <cstring>
+#include <type_traits>
+#include <limits>
+#include <new>
 #include <stdexcept>
 #include <thread>
 #include <utility>
 
 #ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
 #include <windows.h>
 #else
 #include <cerrno>
@@ -36,19 +34,12 @@
 #include <unistd.h>
 #endif
 
-#ifdef max
-#undef max
-#endif
-#ifdef min
-#undef min
-#endif
-
 namespace DSS {
 
 namespace {
 
 static constexpr uint64_t SHM_EVBUS_MAGIC = 0x4453455642555331ULL; // "DSEVBUS1"
-static constexpr uint32_t SHM_EVBUS_VERSION = 1;
+static constexpr uint32_t SHM_EVBUS_VERSION = 2U;
 
 struct alignas(64) ShmEventBusHeader {
     uint64_t magic;
@@ -62,34 +53,78 @@ struct alignas(64) ShmEventBusHeader {
     std::atomic<uint64_t> in_progress_seq;
     std::atomic<uint32_t> doorbell_epoch;
     std::atomic<uint32_t> crashed_writer_recoveries;
-    uint64_t pad[7];
+    // Explicit tail storage keeps the V2 offsets and 128-byte extent on MSVC.
+    std::array<uint64_t, 9U> reserved_tail;
 };
 static_assert(sizeof(ShmEventBusHeader) == 128, "ShmEventBusHeader must be 128 bytes");
 
+// Readers do not hold the writer mutex. Sequence checks detect an overwrite,
+// but every overlapping field and byte access must also be atomic in C++17.
+using SharedByte = std::atomic<uint8_t>;
+static_assert(sizeof(std::atomic<uint32_t>) == 4U && alignof(std::atomic<uint32_t>) >= 4U,
+              "Futex requires an aligned 32-bit word");
+static_assert(sizeof(SharedByte) == 1U && alignof(SharedByte) == 1U &&
+              SharedByte::is_always_lock_free && std::atomic<uint16_t>::is_always_lock_free &&
+              std::atomic<uint32_t>::is_always_lock_free && std::atomic<uint64_t>::is_always_lock_free &&
+              std::atomic<int64_t>::is_always_lock_free, "IPC requires lock-free atomics");
+
 struct alignas(64) ShmEventSlotHeader {
     std::atomic<uint64_t> seq; // Seqlock: odd = writing, even = committed (event_seq * 2)
-    uint64_t event_seq;
-    uint64_t timestamp_ns;
-    int64_t  sender_pid;
-    uint64_t topic_hash;
-    uint16_t event_type;
-    uint16_t user_code;
-    uint32_t topic_len;
-    uint32_t key_len;
-    uint32_t payload_len;
+    std::atomic<uint64_t> event_seq;
+    std::atomic<uint64_t> timestamp_ns;
+    std::atomic<int64_t> sender_pid;
+    std::atomic<uint64_t> topic_hash;
+    std::atomic<uint16_t> event_type;
+    std::atomic<uint16_t> user_code;
+    std::atomic<uint32_t> topic_len;
+    std::atomic<uint32_t> key_len;
+    std::atomic<uint32_t> payload_len;
     uint64_t reserved;
 };
 static_assert(sizeof(ShmEventSlotHeader) == 64, "ShmEventSlotHeader must be 64 bytes");
 
+constexpr uint32_t max_capacity = uint32_t{1U} << 31U;
+constexpr uint32_t max_slot_bytes = std::numeric_limits<uint32_t>::max() -
+    static_cast<uint32_t>(sizeof(ShmEventSlotHeader)) - 63U;
+
+bool valid_layout(uint32_t capacity, uint32_t payload, uint32_t stride, uint64_t limit) noexcept {
+    const auto total = sizeof(ShmEventBusHeader) + static_cast<uint64_t>(capacity) * stride;
+    return (capacity >= CShmEventBus::MIN_CAPACITY) && ((capacity & (capacity - 1U)) == 0U) &&
+           (payload >= 64U) && (payload <= max_slot_bytes) && ((payload % 64U) == 0U) &&
+           (stride == (sizeof(ShmEventSlotHeader) + payload)) &&
+           (total <= limit) && (total <= std::numeric_limits<size_t>::max());
+}
+
+template<class Byte>
+void write_bytes(SharedByte* destination, const Byte* source, size_t length) noexcept {
+    static_assert(std::is_same_v<Byte, char> || std::is_same_v<Byte, uint8_t>);
+    for (size_t i = 0U; i < length; ++i) {
+        uint8_t value{0U};
+        std::memcpy(&value, &source[i], sizeof(value));
+        destination[i].store(value, std::memory_order_relaxed);
+    }
+}
+
+template<class Byte>
+void read_bytes(Byte* destination, const SharedByte* source, size_t length) noexcept {
+    static_assert(std::is_same_v<Byte, char> || std::is_same_v<Byte, uint8_t>);
+    for (size_t i = 0U; i < length; ++i) {
+        const uint8_t value{source[i].load(std::memory_order_relaxed)};
+        std::memcpy(&destination[i], &value, sizeof(value));
+    }
+}
+
 uint32_t next_power_of_two(uint32_t v) noexcept {
-    if (v <= 1) return 1;
+    if (v <= 1U) {
+        return 1U;
+    }
     --v;
     v |= v >> 1;
     v |= v >> 2;
     v |= v >> 4;
     v |= v >> 8;
     v |= v >> 16;
-    return v + 1;
+    return v + 1U;
 }
 
 uint32_t align_up_u32(uint32_t v, uint32_t align) noexcept {
@@ -102,12 +137,9 @@ uint64_t now_wall_ns() noexcept {
             std::chrono::system_clock::now().time_since_epoch()).count());
 }
 
-} // namespace
-
-struct CShmEventBus::Impl {
+struct EventBusState {
     std::string raw_name;
     std::string sanitized_name;
-    int64_t self_pid = 0;
     CShmRobustMutex write_mtx;
 
     uint32_t capacity = 0;
@@ -122,41 +154,77 @@ struct CShmEventBus::Impl {
 #ifdef _WIN32
     static constexpr size_t WIN_DOORBELL_PHASES = 8;
     HANDLE map_handle = nullptr;
-    HANDLE doorbell_events[WIN_DOORBELL_PHASES]{};
+    std::array<HANDLE, WIN_DOORBELL_PHASES> doorbell_events{};
 #else
     std::string shm_name;
     int fd = -1;
 #endif
 
-    Impl(const std::string& bus_name, uint32_t cap, uint32_t max_data)
+    EventBusState(const std::string& bus_name, uint32_t cap, uint32_t max_data)
         : raw_name(bus_name),
           sanitized_name(CShmRobustMutex::sanitize_name(bus_name)),
-          self_pid(CShmRobustMutex::current_pid()),
-          write_mtx(bus_name + "_evbus_wmtx")
+          write_mtx(bus_name + "_evbus_v2_wmtx")
     {
         if (sanitized_name.empty()) {
             throw std::invalid_argument("CShmEventBus: bus_name must not be empty");
         }
+        if ((cap > max_capacity) || (max_data > max_slot_bytes)) {
+            throw std::invalid_argument("CShmEventBus: capacity or slot size overflow");
+        }
         const uint32_t req_cap = next_power_of_two(std::max(cap, CShmEventBus::MIN_CAPACITY));
         const uint32_t req_data = align_up_u32(std::max<uint32_t>(max_data, 64u), 64u);
-        open_or_create(req_cap, req_data);
+        // If event creation or name allocation fails, the destructor of this
+        // partially constructed state will not run. Cleanup is idempotent.
+        try {
+            open_or_create(req_cap, req_data);
+        } catch (...) {
+            close_res();
+            throw;
+        }
     }
 
-    ~Impl() noexcept {
+    ~EventBusState() noexcept {
         close_res();
     }
 
     ShmEventSlotHeader* slot_at_seq(uint64_t event_seq) const noexcept {
         const size_t idx = static_cast<size_t>((event_seq - 1ULL) & static_cast<uint64_t>(capacity_mask));
-        return reinterpret_cast<ShmEventSlotHeader*>(slots_base + idx * static_cast<size_t>(slot_stride));
+        // valid_layout enforces the stride, range and 64-byte alignment.
+        void* const storage = &slots_base[idx * static_cast<size_t>(slot_stride)];
+        return static_cast<ShmEventSlotHeader*>(storage);
     }
 
-    static uint8_t* slot_data_ptr(ShmEventSlotHeader* slot) noexcept {
-        return reinterpret_cast<uint8_t*>(slot) + sizeof(ShmEventSlotHeader);
+    static SharedByte* slot_data_ptr(ShmEventSlotHeader* slot) noexcept {
+        void* const storage = slot + 1;
+        return static_cast<SharedByte*>(storage);
     }
 
-    static const uint8_t* slot_data_ptr(const ShmEventSlotHeader* slot) noexcept {
-        return reinterpret_cast<const uint8_t*>(slot) + sizeof(ShmEventSlotHeader);
+    static const SharedByte* slot_data_ptr(const ShmEventSlotHeader* slot) noexcept {
+        const void* const storage = slot + 1;
+        return static_cast<const SharedByte*>(storage);
+    }
+
+    void initialize_mapping() noexcept {
+        hdr = ::new (static_cast<void*>(hdr)) ShmEventBusHeader{};
+        for (uint32_t i = 0U; i < capacity; ++i) {
+            auto* slot = ::new (static_cast<void*>(slot_at_seq(i + 1ULL))) ShmEventSlotHeader{};
+            slot->seq.store(0U, std::memory_order_relaxed);
+            ::new (static_cast<void*>(slot_data_ptr(slot))) SharedByte[max_data_bytes]{};
+        }
+        hdr->magic = SHM_EVBUS_MAGIC;
+        hdr->version = SHM_EVBUS_VERSION;
+        hdr->capacity = capacity;
+        hdr->max_data_bytes = max_data_bytes;
+        hdr->slot_stride = slot_stride;
+        hdr->write_seq.store(0, std::memory_order_relaxed);
+        hdr->in_progress_seq.store(0, std::memory_order_relaxed);
+        hdr->doorbell_epoch.store(0, std::memory_order_relaxed);
+        hdr->crashed_writer_recoveries.store(0, std::memory_order_relaxed);
+        hdr->init_state.store(2U, std::memory_order_release);
+    }
+
+    uint64_t latest_seq() const noexcept {
+        return hdr->write_seq.load(std::memory_order_acquire);
     }
 
     uint32_t load_doorbell_epoch() const noexcept {
@@ -164,33 +232,39 @@ struct CShmEventBus::Impl {
     }
 
     void ring_doorbell() const noexcept {
-        if (!hdr) return;
-        const uint32_t new_epoch = hdr->doorbell_epoch.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+        if (!hdr) {
+            return;
+        }
+        const uint32_t previous = hdr->doorbell_epoch.fetch_add(1U, std::memory_order_acq_rel);
 #ifdef _WIN32
-        HANDLE h_reset = doorbell_events[(new_epoch + 4u) & (WIN_DOORBELL_PHASES - 1u)];
-        HANDLE h_set   = doorbell_events[new_epoch & (WIN_DOORBELL_PHASES - 1u)];
-        if (h_reset) ::ResetEvent(h_reset);
-        if (h_set)   ::SetEvent(h_set);
+        const auto phase = (static_cast<size_t>(previous) + 1U) % WIN_DOORBELL_PHASES;
+        const auto clear = (phase + (WIN_DOORBELL_PHASES / 2U)) % WIN_DOORBELL_PHASES;
+        static_cast<void>(::ResetEvent(doorbell_events.at(clear)));
+        static_cast<void>(::SetEvent(doorbell_events.at(phase)));
 #else
-        (void)new_epoch;
-        (void)::syscall(SYS_futex,
-                        reinterpret_cast<uint32_t*>(&hdr->doorbell_epoch),
+        static_cast<void>(previous);
+        static_cast<void>(::syscall(SYS_futex,
+                        static_cast<void*>(&hdr->doorbell_epoch),
                         FUTEX_WAKE,
                         INT_MAX,
                         nullptr,
                         nullptr,
-                        0);
+                        0));
 #endif
     }
 
     void wait_doorbell(uint32_t observed_epoch, int64_t wait_ms) const noexcept {
-        if (!hdr || wait_ms == 0) return;
+        if (!hdr || wait_ms == 0) {
+            return;
+        }
 #ifdef _WIN32
-        HANDLE h_wait = doorbell_events[(observed_epoch + 1u) & (WIN_DOORBELL_PHASES - 1u)];
-        if (!h_wait) return;
+        const auto phase = (static_cast<size_t>(observed_epoch) + 1U) % WIN_DOORBELL_PHASES;
+        HANDLE const h_wait = doorbell_events.at(phase);
         const DWORD slice_ms = (wait_ms < 0 || wait_ms > 2) ? 2u : static_cast<DWORD>(wait_ms);
-        if (hdr->doorbell_epoch.load(std::memory_order_acquire) != observed_epoch) return;
-        (void)::WaitForSingleObject(h_wait, slice_ms);
+        if (hdr->doorbell_epoch.load(std::memory_order_acquire) != observed_epoch) {
+            return;
+        }
+        static_cast<void>(::WaitForSingleObject(h_wait, slice_ms));
 #else
         struct timespec rel_ts{};
         const struct timespec* ts_ptr = nullptr;
@@ -199,13 +273,13 @@ struct CShmEventBus::Impl {
             rel_ts.tv_nsec = static_cast<long>((wait_ms % 1000LL) * 1000000LL);
             ts_ptr = &rel_ts;
         }
-        (void)::syscall(SYS_futex,
-                        reinterpret_cast<uint32_t*>(&hdr->doorbell_epoch),
+        static_cast<void>(::syscall(SYS_futex,
+                        static_cast<void*>(&hdr->doorbell_epoch),
                         FUTEX_WAIT,
                         observed_epoch,
                         ts_ptr,
                         nullptr,
-                        0);
+                        0));
 #endif
     }
 
@@ -219,10 +293,14 @@ struct CShmEventBus::Impl {
                                  uint64_t& out_dropped) const
     {
         out_dropped = 0;
-        if (!hdr) return false;
+        if (!hdr) {
+            return false;
+        }
 
+        // One call observes a bounded snapshot even under a continuous stream
+        // of unrelated topics. wait_pop can then honor cancellation and timeouts.
+        const uint64_t cur_write = latest_seq();
         for (;;) {
-            const uint64_t cur_write = hdr->write_seq.load(std::memory_order_acquire);
             if (cursor_seq > cur_write) {
                 return false;
             }
@@ -240,38 +318,33 @@ struct CShmEventBus::Impl {
 
             const uint64_t s1 = slot->seq.load(std::memory_order_acquire);
             if (s1 != expected_seqlock) {
-                if (s1 > expected_seqlock) {
-                    ++out_dropped;
-                    ++cursor_seq;
-                    continue;
-                }
-                std::this_thread::yield();
+                // A committed sequence cannot refer to an unfinished older slot.
+                ++out_dropped;
+                ++cursor_seq;
                 continue;
             }
 
-            const uint64_t ev_seq = slot->event_seq;
-            const uint64_t ev_ts  = slot->timestamp_ns;
-            const int64_t  ev_pid = slot->sender_pid;
-            const uint64_t ev_th  = slot->topic_hash;
-            const uint16_t ev_ty  = slot->event_type;
-            const uint16_t ev_uc  = slot->user_code;
-            const uint32_t t_len  = slot->topic_len;
-            const uint32_t k_len  = slot->key_len;
-            const uint32_t p_len  = slot->payload_len;
+            const uint64_t ev_seq = slot->event_seq.load(std::memory_order_relaxed);
+            const uint64_t ev_ts  = slot->timestamp_ns.load(std::memory_order_relaxed);
+            const int64_t  ev_pid = slot->sender_pid.load(std::memory_order_relaxed);
+            const uint64_t ev_th  = slot->topic_hash.load(std::memory_order_relaxed);
+            const uint16_t ev_ty  = slot->event_type.load(std::memory_order_relaxed);
+            const uint16_t ev_uc  = slot->user_code.load(std::memory_order_relaxed);
+            const uint32_t t_len  = slot->topic_len.load(std::memory_order_relaxed);
+            const uint32_t k_len  = slot->key_len.load(std::memory_order_relaxed);
+            const uint32_t p_len  = slot->payload_len.load(std::memory_order_relaxed);
 
-            bool skip_this = false;
-            if (ev_ty == static_cast<uint16_t>(ShmEventType::INTERNAL_SKIP)) {
-                skip_this = true;
-            } else if (ignore_self && ev_pid == reader_pid) {
-                skip_this = true;
-            } else if (has_topic_filter && (ev_th != filter_hash || t_len != filter_topic.size())) {
-                skip_this = true;
-            }
+            const bool skip_this =
+                (ev_ty == static_cast<uint16_t>(ShmEventType::INTERNAL_SKIP)) ||
+                (ignore_self && (ev_pid == reader_pid)) ||
+                (has_topic_filter && ((ev_th != filter_hash) || (t_len != filter_topic.size())));
 
             if (skip_this) {
                 std::atomic_thread_fence(std::memory_order_acquire);
                 const uint64_t s2 = slot->seq.load(std::memory_order_acquire);
-                if (s2 != s1) continue;
+                if (s2 != s1) {
+                    continue;
+                }
                 ++cursor_seq;
                 continue;
             }
@@ -280,15 +353,22 @@ struct CShmEventBus::Impl {
                                        static_cast<uint64_t>(k_len) +
                                        static_cast<uint64_t>(p_len);
             if (total_len > static_cast<uint64_t>(max_data_bytes)) {
-                if (slot->seq.load(std::memory_order_acquire) != s1) continue;
+                std::atomic_thread_fence(std::memory_order_acquire);
+                if (slot->seq.load(std::memory_order_acquire) != s1) {
+                    continue;
+                }
                 ++cursor_seq;
                 continue;
             }
 
-            const uint8_t* data_src = slot_data_ptr(slot);
-            if (has_topic_filter && t_len > 0 && std::memcmp(data_src, filter_topic.data(), t_len) != 0) {
+            const SharedByte* data_src = slot_data_ptr(slot);
+            std::string topic(t_len, '\0');
+            read_bytes(topic.data(), data_src, t_len);
+            if (has_topic_filter && (topic != filter_topic)) {
                 std::atomic_thread_fence(std::memory_order_acquire);
-                if (slot->seq.load(std::memory_order_acquire) != s1) continue;
+                if (slot->seq.load(std::memory_order_acquire) != s1) {
+                    continue;
+                }
                 ++cursor_seq;
                 continue;
             }
@@ -298,9 +378,11 @@ struct CShmEventBus::Impl {
             out_event.sender_pid = ev_pid;
             out_event.type = static_cast<ShmEventType>(ev_ty);
             out_event.user_code = ev_uc;
-            out_event.topic.assign(reinterpret_cast<const char*>(data_src), t_len);
-            out_event.key_bytes.assign(data_src + t_len, data_src + t_len + k_len);
-            out_event.payload_bytes.assign(data_src + t_len + k_len, data_src + t_len + k_len + p_len);
+            out_event.topic = std::move(topic);
+            out_event.key_bytes.resize(k_len);
+            out_event.payload_bytes.resize(p_len);
+            read_bytes(out_event.key_bytes.data(), data_src + t_len, k_len);
+            read_bytes(out_event.payload_bytes.data(), data_src + t_len + k_len, p_len);
 
             std::atomic_thread_fence(std::memory_order_acquire);
             const uint64_t s2 = slot->seq.load(std::memory_order_acquire);
@@ -317,6 +399,9 @@ struct CShmEventBus::Impl {
 
     void open_or_create(uint32_t req_cap, uint32_t req_data) {
         const uint32_t req_stride = align_up_u32(static_cast<uint32_t>(sizeof(ShmEventSlotHeader)) + req_data, 64u);
+        if (!valid_layout(req_cap, req_data, req_stride, std::numeric_limits<int64_t>::max())) {
+            throw std::invalid_argument("CShmEventBus: mapping size overflow");
+        }
         const size_t req_total = sizeof(ShmEventBusHeader) + static_cast<size_t>(req_cap) * static_cast<size_t>(req_stride);
 
         CShmRobustLockGuard init_guard(write_mtx);
@@ -331,7 +416,7 @@ struct CShmEventBus::Impl {
             prefix = "Local\\";
             base_name = CShmRobustMutex::sanitize_name(raw_name.substr(6));
         }
-        const std::string win_shm_name = prefix + "dss_evbus_" + base_name;
+        const std::string win_shm_name = prefix + "dss_evbus_v2_" + base_name;
 
         bool opened_existing = false;
         map_handle = ::OpenFileMappingA(FILE_MAP_ALL_ACCESS, FALSE, win_shm_name.c_str());
@@ -339,10 +424,14 @@ struct CShmEventBus::Impl {
             void* view = ::MapViewOfFile(map_handle, FILE_MAP_ALL_ACCESS, 0, 0, 0);
             if (view) {
                 auto* existing_hdr = static_cast<ShmEventBusHeader*>(view);
-                if (existing_hdr->magic == SHM_EVBUS_MAGIC &&
+                MEMORY_BASIC_INFORMATION region{};
+                if ((::VirtualQuery(view, &region, sizeof(region)) != 0U) &&
+                    (region.RegionSize >= sizeof(ShmEventBusHeader)) &&
+                    existing_hdr->magic == SHM_EVBUS_MAGIC &&
                     existing_hdr->version == SHM_EVBUS_VERSION &&
                     existing_hdr->init_state.load(std::memory_order_acquire) == 2u &&
-                    existing_hdr->capacity >= CShmEventBus::MIN_CAPACITY)
+                    valid_layout(existing_hdr->capacity, existing_hdr->max_data_bytes,
+                                 existing_hdr->slot_stride, region.RegionSize))
                 {
                     capacity = existing_hdr->capacity;
                     capacity_mask = capacity - 1u;
@@ -350,15 +439,15 @@ struct CShmEventBus::Impl {
                     slot_stride = existing_hdr->slot_stride;
                     mapped_bytes = sizeof(ShmEventBusHeader) + static_cast<size_t>(capacity) * static_cast<size_t>(slot_stride);
                     hdr = existing_hdr;
-                    slots_base = reinterpret_cast<uint8_t*>(view) + sizeof(ShmEventBusHeader);
+                    slots_base = static_cast<uint8_t*>(view) + sizeof(ShmEventBusHeader);
                     opened_existing = true;
                 } else {
-                    ::UnmapViewOfFile(view);
-                    ::CloseHandle(map_handle);
+                    static_cast<void>(::UnmapViewOfFile(view));
+                    static_cast<void>(::CloseHandle(map_handle));
                     map_handle = nullptr;
                 }
             } else {
-                ::CloseHandle(map_handle);
+                static_cast<void>(::CloseHandle(map_handle));
                 map_handle = nullptr;
             }
         }
@@ -366,51 +455,47 @@ struct CShmEventBus::Impl {
         if (!opened_existing) {
             const DWORD hi = static_cast<DWORD>((static_cast<uint64_t>(req_total) >> 32) & 0xFFFFFFFFULL);
             const DWORD lo = static_cast<DWORD>(static_cast<uint64_t>(req_total) & 0xFFFFFFFFULL);
+            ::SetLastError(ERROR_SUCCESS);
             map_handle = ::CreateFileMappingA(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, hi, lo, win_shm_name.c_str());
-            if (!map_handle) {
+            const DWORD creation_result = ::GetLastError();
+            if (map_handle == nullptr) {
                 throw std::runtime_error("CShmEventBus: CreateFileMappingA failed (err=" +
-                                         std::to_string(::GetLastError()) + ")");
+                                         std::to_string(creation_result) + ")");
+            }
+            if (creation_result == ERROR_ALREADY_EXISTS) {
+                close_res();
+                throw std::runtime_error("CShmEventBus: refused to overwrite existing mapping");
             }
             void* view = ::MapViewOfFile(map_handle, FILE_MAP_ALL_ACCESS, 0, 0, req_total);
             if (!view) {
                 const DWORD err = ::GetLastError();
-                ::CloseHandle(map_handle);
+                static_cast<void>(::CloseHandle(map_handle));
                 map_handle = nullptr;
                 throw std::runtime_error("CShmEventBus: MapViewOfFile failed (err=" + std::to_string(err) + ")");
             }
-            std::memset(view, 0, req_total);
             capacity = req_cap;
             capacity_mask = capacity - 1u;
             max_data_bytes = req_data;
             slot_stride = req_stride;
             mapped_bytes = req_total;
             hdr = static_cast<ShmEventBusHeader*>(view);
-            slots_base = reinterpret_cast<uint8_t*>(view) + sizeof(ShmEventBusHeader);
+            slots_base = static_cast<uint8_t*>(view) + sizeof(ShmEventBusHeader);
 
-            hdr->magic = SHM_EVBUS_MAGIC;
-            hdr->version = SHM_EVBUS_VERSION;
-            hdr->capacity = capacity;
-            hdr->max_data_bytes = max_data_bytes;
-            hdr->slot_stride = slot_stride;
-            hdr->write_seq.store(0, std::memory_order_relaxed);
-            hdr->in_progress_seq.store(0, std::memory_order_relaxed);
-            hdr->doorbell_epoch.store(0, std::memory_order_relaxed);
-            hdr->crashed_writer_recoveries.store(0, std::memory_order_relaxed);
-            hdr->init_state.store(2u, std::memory_order_release);
+            initialize_mapping();
         }
 
         for (size_t i = 0; i < WIN_DOORBELL_PHASES; ++i) {
-            const std::string ev_name = prefix + "dss_evdb_" + base_name + "_" + std::to_string(i);
-            doorbell_events[i] = ::CreateEventA(nullptr, TRUE, FALSE, ev_name.c_str());
-            if (!doorbell_events[i]) {
+            const std::string ev_name = prefix + "dss_evdb_v2_" + base_name + "_" + std::to_string(i);
+            doorbell_events.at(i) = ::CreateEventA(nullptr, TRUE, FALSE, ev_name.c_str());
+            if (!doorbell_events.at(i)) {
                 const DWORD err = ::GetLastError();
                 close_res();
                 throw std::runtime_error("CShmEventBus: CreateEventA failed (err=" + std::to_string(err) + ")");
             }
         }
 #else
-        shm_name = "/dss_evbus_" + sanitized_name;
-        fd = ::shm_open(shm_name.c_str(), O_CREAT | O_RDWR, 0666);
+        shm_name = "/dss_evbus_v2_" + sanitized_name;
+        fd = ::shm_open(shm_name.c_str(), O_CREAT | O_RDWR, S_IRUSR | S_IWUSR);
         if (fd < 0) {
             throw std::runtime_error("CShmEventBus: shm_open failed for '" + shm_name +
                                      "' (errno=" + std::to_string(errno) + ")");
@@ -419,7 +504,7 @@ struct CShmEventBus::Impl {
         struct stat st{};
         if (::fstat(fd, &st) != 0) {
             const int err = errno;
-            ::close(fd);
+            static_cast<void>(::close(fd));
             fd = -1;
             throw std::runtime_error("CShmEventBus: fstat failed (errno=" + std::to_string(err) + ")");
         }
@@ -432,14 +517,17 @@ struct CShmEventBus::Impl {
 
         if (static_cast<size_t>(st.st_size) >= sizeof(ShmEventBusHeader)) {
             void* probe = ::mmap(nullptr, sizeof(ShmEventBusHeader), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-            if (probe != MAP_FAILED) {
+            if (probe == MAP_FAILED) {
+                close_res();
+                throw std::runtime_error("CShmEventBus: could not inspect existing mapping");
+            }
+            {
                 auto* ph = static_cast<ShmEventBusHeader*>(probe);
                 if (ph->magic == SHM_EVBUS_MAGIC &&
                     ph->version == SHM_EVBUS_VERSION &&
                     ph->init_state.load(std::memory_order_acquire) == 2u &&
-                    ph->capacity >= CShmEventBus::MIN_CAPACITY &&
-                    (ph->capacity & (ph->capacity - 1u)) == 0u &&
-                    ph->slot_stride >= sizeof(ShmEventSlotHeader) + ph->max_data_bytes)
+                    valid_layout(ph->capacity, ph->max_data_bytes, ph->slot_stride,
+                                 static_cast<uint64_t>(st.st_size)))
                 {
                     const size_t existing_total = sizeof(ShmEventBusHeader) +
                                                   static_cast<size_t>(ph->capacity) * static_cast<size_t>(ph->slot_stride);
@@ -451,24 +539,39 @@ struct CShmEventBus::Impl {
                         needs_init = false;
                     }
                 }
-                (void)::munmap(probe, sizeof(ShmEventBusHeader));
+                // Leave committed but incompatible/corrupt mappings untouched.
+                const bool invalid = needs_init && (ph->init_state.load(std::memory_order_acquire) == 2U);
+                static_cast<void>(::munmap(probe, sizeof(ShmEventBusHeader)));
+                if (invalid) {
+                    close_res();
+                    throw std::runtime_error("CShmEventBus: incompatible event mapping");
+                }
             }
         }
 
         if (needs_init) {
+            if (static_cast<uint64_t>(final_total) > static_cast<uint64_t>(std::numeric_limits<off_t>::max())) {
+                close_res();
+                throw std::invalid_argument("CShmEventBus: object is too large for off_t");
+            }
             if (::ftruncate(fd, static_cast<off_t>(final_total)) != 0) {
                 const int err = errno;
-                ::close(fd);
+                static_cast<void>(::close(fd));
                 fd = -1;
                 throw std::runtime_error("CShmEventBus: ftruncate failed (errno=" + std::to_string(err) + ")");
             }
-            (void)::fchmod(fd, 0666);
+            // Reserve backing storage before writes, so a full tmpfs fails here instead of SIGBUS.
+            const int allocation = ::posix_fallocate(fd, 0, static_cast<off_t>(final_total));
+            if (allocation != 0) {
+                close_res();
+                throw std::runtime_error("CShmEventBus: cannot reserve shared memory");
+            }
         }
 
         void* mapped = ::mmap(nullptr, final_total, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         if (mapped == MAP_FAILED) {
             const int err = errno;
-            ::close(fd);
+            static_cast<void>(::close(fd));
             fd = -1;
             throw std::runtime_error("CShmEventBus: mmap failed (errno=" + std::to_string(err) + ")");
         }
@@ -482,17 +585,7 @@ struct CShmEventBus::Impl {
         slots_base = static_cast<uint8_t*>(mapped) + sizeof(ShmEventBusHeader);
 
         if (needs_init) {
-            std::memset(mapped, 0, final_total);
-            hdr->magic = SHM_EVBUS_MAGIC;
-            hdr->version = SHM_EVBUS_VERSION;
-            hdr->capacity = capacity;
-            hdr->max_data_bytes = max_data_bytes;
-            hdr->slot_stride = slot_stride;
-            hdr->write_seq.store(0, std::memory_order_relaxed);
-            hdr->in_progress_seq.store(0, std::memory_order_relaxed);
-            hdr->doorbell_epoch.store(0, std::memory_order_relaxed);
-            hdr->crashed_writer_recoveries.store(0, std::memory_order_relaxed);
-            hdr->init_state.store(2u, std::memory_order_release);
+            initialize_mapping();
         }
 #endif
     }
@@ -500,50 +593,58 @@ struct CShmEventBus::Impl {
     void close_res() noexcept {
 #ifdef _WIN32
         for (size_t i = 0; i < WIN_DOORBELL_PHASES; ++i) {
-            if (doorbell_events[i]) {
-                ::CloseHandle(doorbell_events[i]);
-                doorbell_events[i] = nullptr;
+            if (doorbell_events.at(i)) {
+                static_cast<void>(::CloseHandle(doorbell_events.at(i)));
+                doorbell_events.at(i) = nullptr;
             }
         }
         if (hdr) {
-            ::UnmapViewOfFile(hdr);
+            static_cast<void>(::UnmapViewOfFile(hdr));
             hdr = nullptr;
             slots_base = nullptr;
         }
         if (map_handle) {
-            ::CloseHandle(map_handle);
+            static_cast<void>(::CloseHandle(map_handle));
             map_handle = nullptr;
         }
 #else
         if (hdr && mapped_bytes > 0) {
-            (void)::munmap(hdr, mapped_bytes);
+            static_cast<void>(::munmap(hdr, mapped_bytes));
             hdr = nullptr;
             slots_base = nullptr;
             mapped_bytes = 0;
         }
         if (fd >= 0) {
-            ::close(fd);
+            static_cast<void>(::close(fd));
             fd = -1;
         }
 #endif
     }
 };
 
-struct CShmEventSubscriber::Impl {
-    const CShmEventBus* bus = nullptr;
+} // namespace
+
+struct CShmEventBus::Impl {
+    Impl(const std::string& name, uint32_t capacity, uint32_t max_data_bytes)
+        : state(std::make_shared<EventBusState>(name, capacity, max_data_bytes)) {}
+    std::shared_ptr<EventBusState> state;
+};
+
+namespace {
+struct Subscription {
+    std::shared_ptr<EventBusState> bus;
     std::string topic_filter;
     uint64_t topic_filter_hash = 0;
     bool has_topic_filter = false;
     bool ignore_self = false;
     int64_t self_pid = 0;
-    uint64_t next_read_seq = 1;
-    uint64_t total_dropped = 0;
+    std::atomic<uint64_t> next_read_seq{1};
+    std::atomic<uint64_t> total_dropped{0};
 
     std::atomic<bool> stop_flag{false};
-    std::thread listener_thread;
 
-    Impl(const CShmEventBus& b, std::string tf, bool from_latest, bool ign_self)
-        : bus(&b),
+    Subscription(std::shared_ptr<EventBusState> owner, std::string tf, bool from_latest, bool ign_self)
+        : bus(std::move(owner)),
           topic_filter(std::move(tf)),
           has_topic_filter(!topic_filter.empty() && topic_filter != "*"),
           ignore_self(ign_self),
@@ -556,18 +657,37 @@ struct CShmEventSubscriber::Impl {
             next_read_seq = bus->latest_seq() + 1ULL;
         } else {
             const uint64_t latest = bus->latest_seq();
-            const uint64_t cap = static_cast<uint64_t>(bus->capacity());
+            const uint64_t cap = static_cast<uint64_t>(bus->capacity);
             next_read_seq = (latest >= cap) ? (latest - cap + 1ULL) : 1ULL;
         }
     }
 
+    bool try_pop(ShmEvent& out_event, uint64_t* out_dropped);
+    bool wait_pop(ShmEvent& out_event, int64_t timeout_ms, uint64_t* out_dropped,
+                  const std::atomic<bool>* cancel_flag);
+
+};
+} // namespace
+
+struct CShmEventSubscriber::Impl {
+    std::shared_ptr<Subscription> state;
+    std::thread listener_thread;
+
+    Impl(const CShmEventBus& bus, std::string filter, bool from_latest, bool ignore_self)
+        : state(std::make_shared<Subscription>(bus.impl_->state, std::move(filter), from_latest, ignore_self)) {}
+
     ~Impl() noexcept {
         stop_listener();
+        if (listener_thread.joinable()) {
+            // A callback may destroy its own subscriber. The worker holds a
+            // reference to its subscription until the callback returns.
+            listener_thread.detach();
+        }
     }
 
     void stop_listener() noexcept {
-        stop_flag.store(true, std::memory_order_release);
-        if (listener_thread.joinable()) {
+        state->stop_flag.store(true, std::memory_order_release);
+        if (listener_thread.joinable() && (listener_thread.get_id() != std::this_thread::get_id())) {
             listener_thread.join();
         }
     }
@@ -586,11 +706,16 @@ uint64_t CShmEventBus::publish(ShmEventType type,
                                size_t payload_len,
                                uint16_t user_code)
 {
-    if (!impl_ || !impl_->hdr || type == ShmEventType::INTERNAL_SKIP) return 0;
-    if ((key_len > 0 && !key_data) || (payload_len > 0 && !payload_data)) return 0;
+    if (!impl_ || !impl_->state->hdr || type == ShmEventType::INTERNAL_SKIP) {
+        return 0;
+    }
+    if ((key_len > 0 && !key_data) || (payload_len > 0 && !payload_data)) {
+        return 0;
+    }
 
-    const size_t total_data_len = topic.size() + key_len + payload_len;
-    if (total_data_len > static_cast<size_t>(impl_->max_data_bytes)) {
+    const size_t available = impl_->state->max_data_bytes;
+    if ((topic.size() > available) || (key_len > (available - topic.size())) ||
+        (payload_len > ((available - topic.size()) - key_len))) {
         return 0;
     }
 
@@ -599,69 +724,75 @@ uint64_t CShmEventBus::publish(ShmEventType type,
     uint64_t assigned_seq = 0;
 
     {
-        CShmRobustLockGuard guard(impl_->write_mtx);
+        CShmRobustLockGuard guard(impl_->state->write_mtx);
 
-        const uint64_t aborted_seq = impl_->hdr->in_progress_seq.load(std::memory_order_relaxed);
-        if (aborted_seq != 0) {
-            ShmEventSlotHeader* aborted_slot = impl_->slot_at_seq(aborted_seq);
-            aborted_slot->event_seq = aborted_seq;
-            aborted_slot->timestamp_ns = ts_ns;
-            aborted_slot->sender_pid = 0;
-            aborted_slot->topic_hash = 0;
-            aborted_slot->event_type = static_cast<uint16_t>(ShmEventType::INTERNAL_SKIP);
-            aborted_slot->user_code = 0;
-            aborted_slot->topic_len = 0;
-            aborted_slot->key_len = 0;
-            aborted_slot->payload_len = 0;
+        const uint64_t aborted_seq = impl_->state->hdr->in_progress_seq.load(std::memory_order_relaxed);
+        const auto committed = impl_->state->latest_seq();
+        if (committed >= (std::numeric_limits<uint64_t>::max() / 2U) - 1U) {
+            return 0U;
+        }
+        if (aborted_seq == (committed + 1U)) {
+            ShmEventSlotHeader* aborted_slot = impl_->state->slot_at_seq(aborted_seq);
+            aborted_slot->seq.store(aborted_seq * 2ULL - 1ULL, std::memory_order_release);
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            aborted_slot->event_seq.store(aborted_seq, std::memory_order_relaxed);
+            aborted_slot->timestamp_ns.store(ts_ns, std::memory_order_relaxed);
+            aborted_slot->sender_pid.store(0, std::memory_order_relaxed);
+            aborted_slot->topic_hash.store(0, std::memory_order_relaxed);
+            aborted_slot->event_type.store(static_cast<uint16_t>(ShmEventType::INTERNAL_SKIP), std::memory_order_relaxed);
+            aborted_slot->user_code.store(0, std::memory_order_relaxed);
+            aborted_slot->topic_len.store(0, std::memory_order_relaxed);
+            aborted_slot->key_len.store(0, std::memory_order_relaxed);
+            aborted_slot->payload_len.store(0, std::memory_order_relaxed);
             aborted_slot->seq.store(aborted_seq * 2ULL, std::memory_order_release);
-            if (impl_->hdr->write_seq.load(std::memory_order_relaxed) < aborted_seq) {
-                impl_->hdr->write_seq.store(aborted_seq, std::memory_order_release);
+            if (impl_->state->hdr->write_seq.load(std::memory_order_relaxed) < aborted_seq) {
+                impl_->state->hdr->write_seq.store(aborted_seq, std::memory_order_release);
             }
-            impl_->hdr->in_progress_seq.store(0, std::memory_order_relaxed);
-            impl_->hdr->crashed_writer_recoveries.fetch_add(1, std::memory_order_relaxed);
+            impl_->state->hdr->in_progress_seq.store(0, std::memory_order_relaxed);
+            impl_->state->hdr->crashed_writer_recoveries.fetch_add(1, std::memory_order_relaxed);
         } else if (guard.recovered()) {
-            impl_->hdr->crashed_writer_recoveries.fetch_add(1, std::memory_order_relaxed);
+            impl_->state->hdr->crashed_writer_recoveries.fetch_add(1, std::memory_order_relaxed);
         }
 
-        const uint64_t next_seq = impl_->hdr->write_seq.load(std::memory_order_relaxed) + 1ULL;
-        ShmEventSlotHeader* slot = impl_->slot_at_seq(next_seq);
-        uint8_t* data_dst = Impl::slot_data_ptr(slot);
+        const uint64_t next_seq = impl_->state->hdr->write_seq.load(std::memory_order_relaxed) + 1ULL;
+        ShmEventSlotHeader* slot = impl_->state->slot_at_seq(next_seq);
+        SharedByte* data_dst = EventBusState::slot_data_ptr(slot);
 
-        impl_->hdr->in_progress_seq.store(next_seq, std::memory_order_relaxed);
+        impl_->state->hdr->in_progress_seq.store(next_seq, std::memory_order_relaxed);
 
         slot->seq.store(next_seq * 2ULL - 1ULL, std::memory_order_release);
         std::atomic_thread_fence(std::memory_order_seq_cst);
 
-        slot->event_seq = next_seq;
-        slot->timestamp_ns = ts_ns;
-        slot->sender_pid = impl_->self_pid;
-        slot->topic_hash = t_hash;
-        slot->event_type = static_cast<uint16_t>(type);
-        slot->user_code = user_code;
-        slot->topic_len = static_cast<uint32_t>(topic.size());
-        slot->key_len = static_cast<uint32_t>(key_len);
-        slot->payload_len = static_cast<uint32_t>(payload_len);
+        slot->event_seq.store(next_seq, std::memory_order_relaxed);
+        slot->timestamp_ns.store(ts_ns, std::memory_order_relaxed);
+        slot->sender_pid.store(CShmRobustMutex::current_pid(), std::memory_order_relaxed);
+        slot->topic_hash.store(t_hash, std::memory_order_relaxed);
+        slot->event_type.store(static_cast<uint16_t>(type), std::memory_order_relaxed);
+        slot->user_code.store(user_code, std::memory_order_relaxed);
+        slot->topic_len.store(static_cast<uint32_t>(topic.size()), std::memory_order_relaxed);
+        slot->key_len.store(static_cast<uint32_t>(key_len), std::memory_order_relaxed);
+        slot->payload_len.store(static_cast<uint32_t>(payload_len), std::memory_order_relaxed);
 
         size_t off = 0;
         if (!topic.empty()) {
-            std::memcpy(data_dst + off, topic.data(), topic.size());
+            write_bytes(data_dst + off, topic.data(), topic.size());
             off += topic.size();
         }
         if (key_len > 0) {
-            std::memcpy(data_dst + off, key_data, key_len);
+            write_bytes(data_dst + off, key_data, key_len);
             off += key_len;
         }
         if (payload_len > 0) {
-            std::memcpy(data_dst + off, payload_data, payload_len);
+            write_bytes(data_dst + off, payload_data, payload_len);
         }
 
         slot->seq.store(next_seq * 2ULL, std::memory_order_release);
-        impl_->hdr->write_seq.store(next_seq, std::memory_order_release);
-        impl_->hdr->in_progress_seq.store(0, std::memory_order_relaxed);
+        impl_->state->hdr->write_seq.store(next_seq, std::memory_order_release);
+        impl_->state->hdr->in_progress_seq.store(0, std::memory_order_relaxed);
         assigned_seq = next_seq;
     }
 
-    impl_->ring_doorbell();
+    impl_->state->ring_doorbell();
     return assigned_seq;
 }
 
@@ -696,43 +827,49 @@ CShmEventSubscriber CShmEventBus::create_subscriber(std::string topic_filter,
 }
 
 void CShmEventBus::wake_all() const noexcept {
-    if (impl_) impl_->ring_doorbell();
+    if (impl_) {
+        impl_->state->ring_doorbell();
+    }
 }
 
 uint64_t CShmEventBus::latest_seq() const noexcept {
-    return (impl_ && impl_->hdr) ? impl_->hdr->write_seq.load(std::memory_order_acquire) : 0;
+    return (impl_ && impl_->state->hdr) ? impl_->state->hdr->write_seq.load(std::memory_order_acquire) : 0;
 }
 
 uint32_t CShmEventBus::capacity() const noexcept {
-    return impl_ ? impl_->capacity : 0;
+    return impl_ ? impl_->state->capacity : 0;
 }
 
 uint32_t CShmEventBus::max_data_bytes() const noexcept {
-    return impl_ ? impl_->max_data_bytes : 0;
+    return impl_ ? impl_->state->max_data_bytes : 0;
 }
 
 const std::string& CShmEventBus::name() const noexcept {
     static const std::string kEmpty;
-    return impl_ ? impl_->raw_name : kEmpty;
+    return impl_ ? impl_->state->raw_name : kEmpty;
 }
 
 uint64_t CShmEventBus::writer_recovery_count() const noexcept {
-    return (impl_ && impl_->hdr)
-               ? static_cast<uint64_t>(impl_->hdr->crashed_writer_recoveries.load(std::memory_order_relaxed))
+    return (impl_ && impl_->state->hdr)
+               ? static_cast<uint64_t>(impl_->state->hdr->crashed_writer_recoveries.load(std::memory_order_relaxed))
                : 0;
 }
 
-bool CShmEventBus::remove(const std::string& bus_name) noexcept {
-    const bool ok_mtx = CShmRobustMutex::remove(bus_name + "_evbus_wmtx");
+bool CShmEventBus::remove(const std::string& bus_name) noexcept try {
+    const bool ok_mtx = CShmRobustMutex::remove(bus_name + "_evbus_v2_wmtx");
 #ifdef _WIN32
     return ok_mtx;
 #else
     const std::string san = CShmRobustMutex::sanitize_name(bus_name);
-    if (san.empty()) return false;
-    const std::string shm_p = "/dss_evbus_" + san;
+    if (san.empty()) {
+        return false;
+    }
+    const std::string shm_p = "/dss_evbus_v2_" + san;
     const bool ok_bus = (::shm_unlink(shm_p.c_str()) == 0 || errno == ENOENT);
     return ok_mtx && ok_bus;
 #endif
+} catch (...) {
+    return false;
 }
 
 uint64_t CShmEventBus::fnv1a_64(const char* data, size_t len) noexcept {
@@ -755,70 +892,90 @@ CShmEventSubscriber::CShmEventSubscriber(CShmEventSubscriber&& other) noexcept =
 CShmEventSubscriber& CShmEventSubscriber::operator=(CShmEventSubscriber&& other) noexcept = default;
 
 void CShmEventSubscriber::seek_to_latest() noexcept {
-    if (!impl_ || !impl_->bus) return;
-    impl_->next_read_seq = impl_->bus->latest_seq() + 1ULL;
+    if (!impl_ || !impl_->state->bus) {
+        return;
+    }
+    impl_->state->next_read_seq = impl_->state->bus->latest_seq() + 1ULL;
 }
 
 void CShmEventSubscriber::seek_to_oldest() noexcept {
-    if (!impl_ || !impl_->bus) return;
-    const uint64_t latest = impl_->bus->latest_seq();
-    const uint64_t cap = static_cast<uint64_t>(impl_->bus->capacity());
-    impl_->next_read_seq = (latest >= cap) ? (latest - cap + 1ULL) : 1ULL;
+    if (!impl_ || !impl_->state->bus) {
+        return;
+    }
+    const uint64_t latest = impl_->state->bus->latest_seq();
+    const uint64_t cap = static_cast<uint64_t>(impl_->state->bus->capacity);
+    impl_->state->next_read_seq = (latest >= cap) ? (latest - cap + 1ULL) : 1ULL;
 }
 
-bool CShmEventSubscriber::try_pop(ShmEvent& out_event, uint64_t* out_dropped) {
-    if (!impl_ || !impl_->bus || !impl_->bus->impl_) {
-        if (out_dropped) *out_dropped = 0;
+bool Subscription::try_pop(ShmEvent& out_event, uint64_t* out_dropped) {
+    if (!bus) {
+        if (out_dropped) {
+            *out_dropped = 0;
+        }
         return false;
     }
     uint64_t dropped = 0;
-    const bool ok = impl_->bus->impl_->try_read_next_lock_free(
-        impl_->next_read_seq,
-        impl_->has_topic_filter,
-        impl_->topic_filter_hash,
-        impl_->topic_filter,
-        impl_->ignore_self,
-        impl_->self_pid,
+    uint64_t cursor = next_read_seq.load(std::memory_order_relaxed);
+    const bool ok = bus->try_read_next_lock_free(
+        cursor,
+        has_topic_filter,
+        topic_filter_hash,
+        topic_filter,
+        ignore_self,
+        self_pid,
         out_event,
         dropped);
-    impl_->total_dropped += dropped;
-    if (out_dropped) *out_dropped = dropped;
+    next_read_seq.store(cursor, std::memory_order_relaxed);
+    total_dropped.fetch_add(dropped, std::memory_order_relaxed);
+    if (out_dropped) {
+        *out_dropped = dropped;
+    }
     return ok;
 }
 
-bool CShmEventSubscriber::wait_pop(ShmEvent& out_event,
+bool Subscription::wait_pop(ShmEvent& out_event,
                                    int64_t timeout_ms,
                                    uint64_t* out_dropped,
                                    const std::atomic<bool>* cancel_flag)
 {
-    if (!impl_ || !impl_->bus || !impl_->bus->impl_) {
-        if (out_dropped) *out_dropped = 0;
+    if (!bus) {
+        if (out_dropped) {
+            *out_dropped = 0;
+        }
         return false;
     }
 
     uint64_t dropped_accum = 0;
     const bool infinite = (timeout_ms < 0);
-    const auto deadline = infinite
-                              ? std::chrono::steady_clock::time_point::max()
-                              : (std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms));
+    const auto start = std::chrono::steady_clock::now();
+    const auto last = std::chrono::steady_clock::time_point::max();
+    const auto max_ms = std::chrono::duration_cast<std::chrono::milliseconds>(last - start).count();
+    const auto deadline = (infinite || (timeout_ms > max_ms))
+                              ? last : (start + std::chrono::milliseconds(timeout_ms));
 
     for (;;) {
-        const uint32_t observed_epoch = impl_->bus->impl_->load_doorbell_epoch();
+        const uint32_t observed_epoch = bus->load_doorbell_epoch();
 
         uint64_t d = 0;
         if (try_pop(out_event, &d)) {
             dropped_accum += d;
-            if (out_dropped) *out_dropped = dropped_accum;
+            if (out_dropped) {
+                *out_dropped = dropped_accum;
+            }
             return true;
         }
         dropped_accum += d;
 
         if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
-            if (out_dropped) *out_dropped = dropped_accum;
+            if (out_dropped) {
+                *out_dropped = dropped_accum;
+            }
             return false;
         }
         if (timeout_ms == 0) {
-            if (out_dropped) *out_dropped = dropped_accum;
+            if (out_dropped) {
+                *out_dropped = dropped_accum;
+            }
             return false;
         }
 
@@ -826,18 +983,37 @@ bool CShmEventSubscriber::wait_pop(ShmEvent& out_event,
         if (!infinite) {
             const auto now = std::chrono::steady_clock::now();
             if (now >= deadline) {
-                if (out_dropped) *out_dropped = dropped_accum;
+                if (out_dropped) {
+                    *out_dropped = dropped_accum;
+                }
                 return false;
             }
             wait_slice_ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
-            if (wait_slice_ms <= 0) wait_slice_ms = 1;
+            if (wait_slice_ms <= 0) {
+                wait_slice_ms = 1;
+            }
         }
         if (cancel_flag && (wait_slice_ms < 0 || wait_slice_ms > 20)) {
             wait_slice_ms = 20;
         }
 
-        impl_->bus->impl_->wait_doorbell(observed_epoch, wait_slice_ms);
+        bus->wait_doorbell(observed_epoch, wait_slice_ms);
     }
+}
+
+bool CShmEventSubscriber::try_pop(ShmEvent& event, uint64_t* dropped) {
+    if (dropped != nullptr) {
+        *dropped = 0U;
+    }
+    return impl_ && impl_->state->try_pop(event, dropped);
+}
+
+bool CShmEventSubscriber::wait_pop(ShmEvent& event, int64_t timeout_ms, uint64_t* dropped,
+                                   const std::atomic<bool>* cancel_flag) {
+    if (dropped != nullptr) {
+        *dropped = 0U;
+    }
+    return impl_ && impl_->state->wait_pop(event, timeout_ms, dropped, cancel_flag);
 }
 
 size_t CShmEventSubscriber::drain(std::vector<ShmEvent>& out_events,
@@ -856,50 +1032,64 @@ size_t CShmEventSubscriber::drain(std::vector<ShmEvent>& out_events,
         dropped_sum += d;
         out_events.push_back(std::move(ev));
     }
-    if (out_dropped) *out_dropped = dropped_sum;
+    if (out_dropped) {
+        *out_dropped = dropped_sum;
+    }
     return out_events.size();
 }
 
 uint64_t CShmEventSubscriber::next_seq() const noexcept {
-    return impl_ ? impl_->next_read_seq : 0;
+    return impl_ ? impl_->state->next_read_seq.load(std::memory_order_relaxed) : 0U;
 }
 
 uint64_t CShmEventSubscriber::total_dropped() const noexcept {
-    return impl_ ? impl_->total_dropped : 0;
+    return impl_ ? impl_->state->total_dropped.load(std::memory_order_relaxed) : 0U;
 }
 
 const std::string& CShmEventSubscriber::topic_filter() const noexcept {
     static const std::string kEmpty;
-    return impl_ ? impl_->topic_filter : kEmpty;
+    return impl_ ? impl_->state->topic_filter : kEmpty;
 }
 
 void CShmEventSubscriber::start_listener(std::function<void(const ShmEvent&)> cb,
                                          std::function<void(uint64_t)> on_lag)
 {
-    if (!impl_) return;
+    if (!impl_) {
+        return;
+    }
     impl_->stop_listener();
-    if (!cb) return;
-    impl_->stop_flag.store(false, std::memory_order_release);
-    impl_->listener_thread = std::thread([this, cb = std::move(cb), on_lag = std::move(on_lag)]() {
-        ShmEvent ev;
-        while (!impl_->stop_flag.load(std::memory_order_acquire)) {
-            uint64_t dropped = 0;
-            if (wait_pop(ev, 50, &dropped, &impl_->stop_flag)) {
-                if (dropped > 0 && on_lag) on_lag(dropped);
-                cb(ev);
-            } else if (dropped > 0 && on_lag) {
-                on_lag(dropped);
+    if (!cb || impl_->listener_thread.joinable()) {
+        return;
+    }
+    impl_->state->stop_flag.store(false, std::memory_order_release);
+    impl_->listener_thread = std::thread([state = impl_->state, cb = std::move(cb), on_lag = std::move(on_lag)]() {
+        try {
+            ShmEvent ev;
+            while (!state->stop_flag.load(std::memory_order_acquire)) {
+                uint64_t dropped = 0;
+                const bool received = state->wait_pop(ev, 50, &dropped, &state->stop_flag);
+                if ((dropped > 0U) && on_lag) {
+                    on_lag(dropped);
+                }
+                if (received && !state->stop_flag.load(std::memory_order_acquire)) {
+                    cb(ev);
+                }
             }
+        } catch (...) {
+            // Exceptions must never cross the listener thread boundary.
+            state->stop_flag.store(true, std::memory_order_release);
         }
     });
 }
 
 void CShmEventSubscriber::stop_listener() noexcept {
-    if (impl_) impl_->stop_listener();
+    if (impl_) {
+        impl_->stop_listener();
+    }
 }
 
 bool CShmEventSubscriber::is_listening() const noexcept {
-    return impl_ && impl_->listener_thread.joinable();
+    return impl_ && !impl_->state->stop_flag.load(std::memory_order_acquire) && impl_->listener_thread.joinable();
 }
 
 } // namespace DSS

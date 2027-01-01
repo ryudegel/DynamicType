@@ -1,0 +1,49 @@
+name: Native shared memory and IPC
+on:
+  push:
+    branches:
+      - codex/native-shm-ipc-windows-misra
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    name: ${{ matrix.os }} / ${{ matrix.config }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2022
+            config: Release
+            options: -G "Visual Studio 17 2022" -A x64
+          - os: ubuntu-24.04
+            config: Release
+            options: -DCMAKE_BUILD_TYPE=Release
+          - os: ubuntu-24.04
+            config: Debug
+            options: -DCMAKE_BUILD_TYPE=Debug -DDSS_SANITIZE=ON
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Configure native C++17 build
+        run: cmake -S . -B build ${{ matrix.options }} -DDSS_BUILD_TESTS=ON -DDSS_STRICT=ON
+      - name: Build DLL or shared library and tests
+        run: cmake --build build --config ${{ matrix.config }} --parallel 2
+      - name: Test storage, C API, code generation, IPC and process recovery
+        env:
+          ASAN_OPTIONS: detect_leaks=1:abort_on_error=1
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        run: ctest --test-dir build -C ${{ matrix.config }} --no-tests=error --output-on-failure --verbose
+      - name: Legacy regression on isolated Windows runner
+        if: runner.os == 'Windows'
+        working-directory: build
+        run: .\Release\verify_all_rules.exe
+      - name: Legacy regression on isolated Linux runner
+        if: runner.os == 'Linux' && matrix.config == 'Release'
+        working-directory: build
+        run: ./verify_all_rules

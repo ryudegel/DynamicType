@@ -1,0 +1,10 @@
+@annotation cond {};
+@final
+struct Sensor {
+    @key long site_id;
+    @key long sensor_id;
+    @cond long zone;
+    @cond long state;
+    long reading;
+    sequence<octet> payload;
+};
