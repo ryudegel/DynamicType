@@ -447,6 +447,9 @@ public:
 
     bool freeze_type(const std::string& fq_type_name) const {
         const std::lock_guard<std::mutex> guard{freeze_mtx_};
+        if (frozen_types_.count(fq_type_name) != 0U) {
+            return true;
+        }
         const auto* const td = get_type(fq_type_name);
         if (!td) { return false; }
         if (frozen_types_.count(td->fq_name) == 0U) {
@@ -560,6 +563,12 @@ public:
 
     uint64_t compute_type_hash(const std::string& fq_type_name) const {
         const std::lock_guard<std::mutex> guard{freeze_mtx_};
+        // Exact canonical names dominate typed lookups. Keep the slow path
+        // for aliases, newly frozen types and invalidated dependent schemas.
+        const auto cached = frozen_types_.find(fq_type_name);
+        if ((cached != frozen_types_.end()) && (cached->second != 0U)) {
+            return cached->second;
+        }
         const auto* const td = get_type(fq_type_name);
         if (!td) { return 0; }
         const auto frozen = frozen_types_.find(td->fq_name);

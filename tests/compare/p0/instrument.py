@@ -28,8 +28,10 @@ def client_header(text):
     text = part(text, "bool find_by_key_static(", "bool erase_by_key_static(",
                 lambda s: timed(s, Encode="key_probe.extract_composite_key_bytes()",
                                 Decode="out_obj.from_cdr_buffer(raw_cdr.data(), raw_cdr.size())"))
+    decode = ("item.from_cdr_buffer(bytes.data(), bytes.size())" if "visit_condition_rows(" in text
+              else "item.from_cdr_buffer(data, len)")
     return part(text, "size_t find_by_cond_static(", "size_t for_each_by_cond_static(",
-                lambda s: timed(s, Decode="item.from_cdr_buffer(data, len)",
+                lambda s: timed(s, Decode=decode,
                                 Append="out_list.push_back(std::move(item))"))
 
 
@@ -73,10 +75,10 @@ def native_store(text):
     def key(s):
         # Include all schema checks for both input and output registries.
         start = "if ((key.schema == nullptr)"
-        end = "if (impl_->table.select("
+        end = "key.extract_key_into(lease.key())"
         s = replace(s, start, "{ const p0::Scope schemaScope{p0::SchemaCheck};\n        " + start)
         s = replace(s, end, "}\n        " + end)
-        return timed(guard(s), Encode="key.extract_composite_key_bytes()",
+        return timed(guard(s), Encode=end,
                      Decode="out.from_snapshot(header.bytes.data(), header.length, bytes, impl_->profile)")
 
     text = part(text, "bool DssDomainShmStore::find_by_key(", "std::shared_ptr<CDynamicInstance> DssDomainShmStore::find_by_key(", key)

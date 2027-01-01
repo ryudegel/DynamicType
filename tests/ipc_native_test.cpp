@@ -119,6 +119,29 @@ void udp_limits(Node& receiver) {
     check(!receiver.send_cdr_frame(receiver.port(),large),"datagram size");
 }
 
+#ifndef _WIN32
+void inherited_owner_test(const Names& names) {
+    Mutex mutex(names.mutex);
+    mutex.lock();
+    mutex.unlock();
+    const auto pid = ::fork();
+    check(pid >= 0, "fork inherited mutex");
+    if (pid == 0) {
+        mutex.lock();
+        ::_exit(0);
+    }
+    int status{0};
+    pid_t reaped;
+    do {
+        reaped = ::waitpid(pid, &status, 0);
+    } while ((reaped < 0) && (errno == EINTR));
+    check((reaped == pid) && WIFEXITED(status) && (WEXITSTATUS(status) == 0), "inherited owner exit");
+    const bool recovered{mutex.lock_and_check_recovered()};
+    mutex.unlock();
+    check(recovered && (mutex.last_dead_owner_pid() == pid), "inherited mutex reported parent PID");
+}
+#endif
+
 void process_test(const char* exe, const Names& names) {
     Bus bus(names.name,16U,256U);
     Mutex mutex(names.mutex);
@@ -232,6 +255,9 @@ int main(int argc, char** argv) try {
     const Names names("native_ipc_" + std::to_string(Mutex::current_pid()));
     check(Bus::remove(names.name) && Mutex::remove(names.mutex),"initial cleanup");
     process_test(argv[0],names);
+#ifndef _WIN32
+    inherited_owner_test(names);
+#endif
     subscriber_test(names.name);
     check(Bus::remove(names.name) && Mutex::remove(names.mutex) &&
           Bus::remove(names.name) && Mutex::remove(names.mutex),"repeat removal");

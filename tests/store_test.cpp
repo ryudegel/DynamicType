@@ -225,6 +225,12 @@ void check_snapshots(Store& store, const DSS::CTypeRegistry& registry) {
     auto key = DSS::CDynamicInstance::create(registry, "Sensor");
     auto result = DSS::CDynamicInstance::create(registry, "Sensor");
     require(key && result && key->from_cdr_buffer(largeBytes), "snapshot probe");
+    std::vector<Sensor> typed;
+    require(store.find_by_cond_static(topic, slot, outer, typed) == 2U &&
+            store.find_by_cond_static(topic, slot, inner, typed) == 1U &&
+            typed.front().to_cdr_buffer() == largeBytes, "static result reused stale entries");
+    require(store.find_by_cond_static(topic, slot, Sensor::make_cond_key_zone(3), typed) == 0U &&
+            typed.empty(), "static miss retained earlier rows");
     std::vector<Bytes> expected{a.to_cdr_buffer(), b.to_cdr_buffer()};
     const auto count = store.for_each_raw_cdr_by_cond_slot(topic, slot, outer,
         [&](const std::uint8_t* data, std::size_t length) {

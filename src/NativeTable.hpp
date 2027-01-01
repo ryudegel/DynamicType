@@ -92,7 +92,6 @@ private:
         const char* text{nullptr};
         std::size_t size{0U};
         const void* address(std::size_t offset) const;
-        std::uint8_t octet(std::size_t offset) const;
     };
     using Inputs = std::array<Input, columns>;
     struct Cursor final {
@@ -122,7 +121,7 @@ private:
     static std::size_t length(const Row& row) noexcept;
     static std::size_t needed(std::size_t size) noexcept;
     static void require(bool valid);
-    Id bucketOf(Input topic, Input field) const;
+    static Id hashPart(Id seed, Input part);
     Query query(const std::string& topic, std::size_t column, Input value) const;
     std::size_t address(Id page) const;
     std::size_t payload(Id page) const;
@@ -143,8 +142,8 @@ private:
     void claim(Id page, const Row& row);
     Id allocate(std::size_t& remaining);
     void release(Id head);
-    void addIndexes(Id page, Row& row);
-    void removeIndexes(Id page, const Row& row);
+    void addIndexes(Id page, Row& row, Id oldPage = 0U);
+    void redirect(Id page, const Row& row, std::size_t column, Id replacement);
     void advance(Cursor& cursor, std::size_t size) const;
     void put(Cursor& cursor, Input input, std::size_t& remaining);
     std::size_t readable(Cursor& cursor) const;

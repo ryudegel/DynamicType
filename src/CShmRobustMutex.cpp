@@ -45,6 +45,28 @@ struct alignas(64) ShmRobustMutexBlock {
     std::atomic<uint64_t> recovery_count;
     pthread_mutex_t mtx;
 };
+
+// PID is diagnostic data only. Keep the kernel robust lock and its owner
+// death protocol unchanged. A forked child may use an inherited mapping
+// without ever constructing another mutex, so invalidate in the child.
+std::atomic<int64_t> processId{0};
+
+void forgetParent() noexcept {
+    processId.store(0, std::memory_order_relaxed);
+}
+
+int64_t ownerPid() noexcept {
+    static const bool installed{::pthread_atfork(nullptr, nullptr, forgetParent) == 0};
+    if (!installed) {
+        return CShmRobustMutex::current_pid();
+    }
+    auto pid{processId.load(std::memory_order_relaxed)};
+    if (pid == 0) {
+        pid = CShmRobustMutex::current_pid();
+        processId.store(pid, std::memory_order_relaxed);
+    }
+    return pid;
+}
 } // namespace
 #endif
 
@@ -113,7 +135,7 @@ struct CShmRobustMutex::Impl {
 #ifndef _WIN32
     bool handle_posix_lock_result(int rc, const char* fn_name) {
         if (rc == 0) {
-            block->owner_pid.store(CShmRobustMutex::current_pid(), std::memory_order_relaxed);
+            block->owner_pid.store(ownerPid(), std::memory_order_relaxed);
             record_normal_lock();
             return false;
         }
@@ -124,7 +146,7 @@ struct CShmRobustMutex::Impl {
                 throw std::runtime_error(std::string("CShmRobustMutex: pthread_mutex_consistent failed (errno=") +
                                          std::to_string(c_rc) + ")");
             }
-            const int64_t dead_pid = block->owner_pid.exchange(CShmRobustMutex::current_pid(), std::memory_order_relaxed);
+            const int64_t dead_pid = block->owner_pid.exchange(ownerPid(), std::memory_order_relaxed);
             block->recovery_count.fetch_add(1, std::memory_order_relaxed);
             record_recovered_lock(dead_pid);
             return true;

@@ -97,7 +97,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, windows-2022]
-        suite: [Boost vs native, P0 lookup, P1 decode, P2 key read]
+        suite: [Boost vs native, P0 lookup, P1 decode, P2 key read, P3 small CRUD]
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -128,6 +128,13 @@ jobs:
         with:
           ref: 9a9a3c6947fe09bdc0afead5dae24d9d98292f86
           path: p1
+          persist-credentials: false
+      - name: Check out the native store before P3
+        if: matrix.suite == 'P3 small CRUD'
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: 37dca4c65420514661451af39af20e66c5962413
+          path: p2
           persist-credentials: false
       - name: Verify and unpack Boost headers for the baseline only
         shell: bash
@@ -293,3 +300,36 @@ jobs:
             results/key-read.md
             results/key-phases.csv
             results/key-phases-raw.csv
+
+      - name: Build three isolated small-record clients
+        if: matrix.suite == 'P3 small CRUD'
+        shell: bash
+        run: |
+          set -euo pipefail
+          opts=(-DCMAKE_BUILD_TYPE=Release)
+          if [[ "$RUNNER_OS" == Windows ]]; then opts+=(-G "Visual Studio 17 2022" -A x64); fi
+          cmake -S tests/compare -B build/boost "${opts[@]}" -DDSS_REFERENCE_SOURCE=reference -DDSS_REFERENCE_HEADERS=boost_1_87_0
+          cmake -S tests/compare -B build/p2 "${opts[@]}" -DDSS_P2_SOURCE=p2
+          cmake -S tests/compare -B build/native "${opts[@]}"
+          for backend in boost p2 native; do
+            cmake --build "build/$backend" --config Release --target small_crud --parallel 2
+          done
+      - name: Compare typed inserts, updates, searches and deletes on the same runner
+        if: matrix.suite == 'P3 small CRUD'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python tools/run_small_crud.py build/boost build/p2 build/native results
+          cat results/small-crud.md >> "$GITHUB_STEP_SUMMARY"
+          awk '{sub(/\r$/,""); print "DSS_SMALL," $0}' results/small-crud.csv
+          awk '{sub(/\r$/,""); print "DSS_SMALL_RAW," $0}' results/small-crud-raw.csv
+      - name: Save P3 trials and medians
+        if: matrix.suite == 'P3 small CRUD'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: small-crud-${{ matrix.os }}
+          if-no-files-found: error
+          path: |
+            results/small-crud.csv
+            results/small-crud-raw.csv
+            results/small-crud.md

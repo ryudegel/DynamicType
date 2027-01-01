@@ -187,6 +187,43 @@ void check_large_chains() {
             "large and small page reclamation");
 }
 
+void check_update_collisions() {
+    // The 5216 B arena has five buckets per column. These one-byte keys
+    // and both values of slot 1 collide in the revision 1/2 hash.
+    const Segment segment{segment_name()};
+    Table writer;
+    Table reader;
+    writer.open(segment.name, 5216U);
+    reader.open(segment.name, 5216U);
+    const auto initial = writer.available();
+    const std::string topic{"T"};
+    const Conditions a{Bytes{1U}, Bytes{9U}, {}, {}};
+    const Conditions b{Bytes{6U}, Bytes{10U}, {}, {}};
+    for (const auto id : {1U, 6U, 11U}) {
+        const auto byte = static_cast<std::uint8_t>(id);
+        require(writer.upsert(topic, {byte}, a, 2U, {byte}), "seed colliding rows");
+    }
+    Bytes found;
+    const Bytes expanded = patterned(2048U, 12U);
+    require(writer.upsert(topic, {6U}, b, 2U, expanded), "replace middle and move condition");
+    require(reader.select(topic, 1U, a[0], nullptr, nullptr) == 2U &&
+            reader.select(topic, 1U, b[0], nullptr, &found) == 1U && found == expanded &&
+            reader.select(topic, 2U, a[1], nullptr, nullptr) == 2U &&
+            reader.select(topic, 2U, b[1], nullptr, &found) == 1U && found == expanded,
+            "changed value in same and different buckets");
+    require(writer.upsert(topic, {6U}, b, 2U, {8U}), "same-index shrink");
+    require(reader.select(topic, Table::primary, {6U}, nullptr, &found) == 1U &&
+            found == Bytes{8U}, "stale body after shrink");
+    require(writer.upsert(topic, {11U}, {}, 0U, {9U}), "drop indexes at head");
+    require(writer.upsert(topic, {1U}, b, 2U, {10U}), "replace tail");
+    require(reader.select(topic, 2U, a[1], nullptr, nullptr) == 0U &&
+            reader.erase(topic, 1U, b[0]) == 2U &&
+            reader.select(topic, Table::primary, {11U}, nullptr, &found) == 1U &&
+            found == Bytes{9U}, "collision damaged neighbouring keys");
+    require(writer.erase(topic, Table::primary, {11U}) == 1U &&
+            reader.available() == initial, "replacement page accounting");
+}
+
 void check_split_reads() {
     const Segment segment{segment_name()};
     Table table;
@@ -378,6 +415,7 @@ int main() {
         check_open_guards();
         check_lifetime();
         check_versions();
+        check_update_collisions();
         check_split_reads();
         check_large_chains();
         std::mt19937 random(seed);

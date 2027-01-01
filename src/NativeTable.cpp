@@ -23,6 +23,7 @@ constexpr std::size_t smallHead{12U};
 constexpr std::uint32_t largeRun{64U};
 constexpr std::size_t signatureOffset{16U};
 constexpr std::size_t headerSize{64U};
+constexpr std::uint32_t hashSeed{5381U};
 constexpr std::size_t nextOffset{4U};
 constexpr std::uint32_t format{0x44535332U};
 constexpr std::uint32_t legacyRevision{1U};
@@ -81,16 +82,6 @@ const void* Table::Input::address(const std::size_t offset) const
     }
     Table::require(binary != nullptr);
     return &binary[offset];
-}
-
-std::uint8_t Table::Input::octet(const std::size_t offset) const
-{
-    Table::require(offset < size);
-    if (text != nullptr) {
-        return static_cast<std::uint8_t>(text[offset]);
-    }
-    Table::require(binary != nullptr);
-    return binary[offset];
 }
 
 Table::Input Table::view(const Bytes& value) noexcept
@@ -439,23 +430,28 @@ std::size_t Table::available()
     return static_cast<std::size_t>(count) * (pageSize - prefix);
 }
 
-Table::Id Table::bucketOf(const Input topic, const Input field) const
+Table::Id Table::hashPart(const Id seed, const Input part)
 {
-    // Bounded arithmetic. Exact byte comparison resolves all collisions.
-    std::uint64_t hash{5381U};
-    for (const auto part : {topic, field}) {
+    // Include the same delimiter after each part as both stored revisions.
+    // Dispatch once per field. Widen the multiply before masking to 32 bits.
+    std::uint64_t hash{seed};
+    if (part.text != nullptr) {
         for (std::size_t i{0U}; i < part.size; ++i) {
-            hash = ((hash * 33U) + part.octet(i)) & 0xFFFFFFFFULL;
+            hash = ((hash * 33U) + static_cast<std::uint8_t>(part.text[i])) & 0xFFFFFFFFULL;
         }
-        hash = ((hash * 33U) + 257U) & 0xFFFFFFFFULL;
+    } else {
+        require((part.binary != nullptr) || (part.size == 0U));
+        for (std::size_t i{0U}; i < part.size; ++i) {
+            hash = ((hash * 33U) + part.binary[i]) & 0xFFFFFFFFULL;
+        }
     }
-    return static_cast<Id>(hash % buckets_);
+    return static_cast<Id>(((hash * 33U) + 257U) & 0xFFFFFFFFULL);
 }
 
 Table::Query Table::query(const std::string& topic, const std::size_t column, const Input value) const
 {
     const Input name{view(topic)};
-    return {name, value, column, bucketOf(name, value)};
+    return {name, value, column, hashPart(hashPart(hashSeed, name), value) % buckets_};
 }
 
 bool Table::indexed(const Row& row, const std::size_t column) noexcept
@@ -464,10 +460,29 @@ bool Table::indexed(const Row& row, const std::size_t column) noexcept
            ((column == all) || (column <= row.conditionCount));
 }
 
-void Table::addIndexes(const Id page, Row& row)
+void Table::addIndexes(const Id page, Row& row, const Id oldPage)
 {
+    Row old{};
+    if (oldPage != 0U) {
+        old = readRow(oldPage);
+        mark(oldPage, State::Retiring);
+        writeId(payload(oldPage) + offsetof(Row, retiredNext), 0U);
+    }
     for (std::size_t i{0U}; i < columns; ++i) {
-        if (indexed(row, i)) {
+        const bool added{indexed(row, i)};
+        const bool removed{(oldPage != 0U) && indexed(old, i)};
+        // A bucket chain has no ordering contract. Keep the position for
+        // equal buckets, even on a hash collision: matches checks full bytes.
+        const bool same{removed && added && (old.buckets.at(i) == row.buckets.at(i))};
+        if (removed) {
+            redirect(oldPage, old, i, same ? page : 0U);
+#if defined(DSS_NATIVE_FAULT_TEST)
+            interruptAt("redirect");
+#endif
+        }
+        if (same) {
+            row.links.at(i) = old.links.at(i);
+        } else if (added) {
             const auto location{bucketAddress(i, row.buckets.at(i))};
             const Id head{readId(location)};
             if (head != 0U) {
@@ -482,28 +497,27 @@ void Table::addIndexes(const Id page, Row& row)
     writeLinks(page, row);
 }
 
-void Table::removeIndexes(const Id page, const Row& row)
+void Table::redirect(const Id page, const Row& row, const std::size_t column, const Id replacement)
 {
-    for (std::size_t i{0U}; i < columns; ++i) {
-        if (indexed(row, i)) {
-            const Link link{row.links.at(i)};
-            if (link.previous == 0U) {
-                const auto location{bucketAddress(i, row.buckets.at(i))};
-                require(readId(location) == page);
-                writeId(location, link.next);
-            } else {
-                Row before{readRow(link.previous)};
-                require(before.links.at(i).next == page);
-                before.links.at(i).next = link.next;
-                writeLinks(link.previous, before);
-            }
-            if (link.next != 0U) {
-                Row after{readRow(link.next)};
-                require(after.links.at(i).previous == page);
-                after.links.at(i).previous = link.previous;
-                writeLinks(link.next, after);
-            }
-        }
+    // Replace one page number or splice out the row when replacement is null.
+    // Staging still owns both payloads; recovery derives all links from scratch.
+    const Link link{row.links.at(column)};
+    const Id forward{(replacement == 0U) ? link.next : replacement};
+    if (link.previous == 0U) {
+        const auto location{bucketAddress(column, row.buckets.at(column))};
+        require(readId(location) == page);
+        writeId(location, forward);
+    } else {
+        Row before{readRow(link.previous)};
+        require(before.links.at(column).next == page);
+        before.links.at(column).next = forward;
+        writeLinks(link.previous, before);
+    }
+    if (link.next != 0U) {
+        Row after{readRow(link.next)};
+        require(after.links.at(column).previous == page);
+        after.links.at(column).previous = (replacement == 0U) ? link.previous : replacement;
+        writeLinks(link.next, after);
     }
 }
 
@@ -567,17 +581,26 @@ bool Table::equal(Cursor& cursor, const Input input) const
 
 void Table::body(const Id page, const Row& row, Bytes& result, Prefix* const prefixOut) const
 {
-    Cursor cursor{page, sizeof(Row)};
+    constexpr std::size_t minimumSplit{32U * 1024U};
     std::size_t size{row.lengths.at(bodyField)};
-    advance(cursor, length(row) - sizeof(Row) - size);
+    const std::size_t total{length(row)};
+    if ((prefixOut != nullptr) &&
+        ((size < minimumSplit) || (prefixOut->length > prefixOut->bytes.size()) ||
+         (prefixOut->length >= size))) {
+        prefixOut->length = 0U;
+    }
+    // Most records fit in one extent. Keep ownership local while avoiding
+    // a page walk and the clear/reserve/insert sequence for each lookup.
+    if (((prefixOut == nullptr) || (prefixOut->length == 0U)) && (total <= capacity(page))) {
+        const auto* const data{mapping_.data()};
+        const auto end{payload(page) + total};
+        result.assign(&data[end - size], &data[end]);
+        return;
+    }
+    Cursor cursor{page, sizeof(Row)};
+    advance(cursor, total - sizeof(Row) - size);
     // Both parts come from the same locked snapshot, even across extents.
-    // Use only trusted schema offsets here. Validate wire lengths after unlock.
     if (prefixOut != nullptr) {
-        constexpr std::size_t minimumSplit{32U * 1024U};
-        if ((size < minimumSplit) || (prefixOut->length > prefixOut->bytes.size()) ||
-            (prefixOut->length >= size)) {
-            prefixOut->length = 0U;
-        }
         std::size_t copied{0U};
         while (copied < prefixOut->length) {
             const auto n{std::min(prefixOut->length - copied, readable(cursor))};
@@ -603,24 +626,38 @@ bool Table::matches(const Id page, const Row& row, const Query& request) const
 {
     require((state(page) == State::Live) && indexed(row, request.column) &&
             (row.buckets.at(request.column) == request.bucket));
-    Cursor cursor{page, sizeof(Row)};
-    bool same{row.lengths.at(topicField) == request.topic.size};
-    if (same) {
-        same = equal(cursor, request.topic);
+    if (row.lengths.at(topicField) != request.topic.size) {
+        return false;
     }
-    if (same && (request.column < all)) {
+    const bool byValue{request.column < all};
+    std::size_t skip{0U};
+    if (byValue) {
         const auto field{keyField + request.column};
-        std::size_t skip{0U};
+        if (row.lengths.at(field) != request.value.size) {
+            return false;
+        }
         for (std::size_t i{keyField}; i < field; ++i) {
             skip += row.lengths.at(i);
         }
-        advance(cursor, skip);
-        same = row.lengths.at(field) == request.value.size;
-        if (same) {
-            same = equal(cursor, request.value);
-        }
     }
-    return same;
+    const std::size_t offset{sizeof(Row) + request.topic.size + skip};
+    // Metadata lengths were checked by readRow. A colliding bucket still
+    // requires byte-for-byte equality for both the topic and indexed value.
+    if ((offset + request.value.size) <= capacity(page)) {
+        const auto* const data{&mapping_.data()[payload(page)]};
+        return (std::memcmp(&data[sizeof(Row)], request.topic.address(0U), request.topic.size) == 0) &&
+               ((!byValue) || (request.value.size == 0U) ||
+                (std::memcmp(&data[offset], request.value.address(0U), request.value.size) == 0));
+    }
+    Cursor cursor{page, sizeof(Row)};
+    if (!equal(cursor, request.topic)) {
+        return false;
+    }
+    advance(cursor, skip);
+    if (byValue) {
+        return equal(cursor, request.value);
+    }
+    return true;
 }
 
 Table::Id Table::find(const Query& request) const
@@ -643,10 +680,24 @@ Table::Id Table::stage(const Row& row, const Inputs& input)
 {
     std::size_t remaining{needed(length(row))};
     const Id page{allocate(remaining)};
-    Cursor cursor{page, sizeof(Row)};
-    static_cast<void>(std::memcpy(&mapping_.data()[payload(page)], &row, sizeof(row)));
-    for (const Input field : input) {
-        put(cursor, field, remaining);
+    const auto start{payload(page)};
+    auto* const data{mapping_.data()};
+    static_cast<void>(std::memcpy(&data[start], &row, sizeof(row)));
+    if (remaining == 0U) {
+        // The first extent fits the complete, prevalidated row. Each input
+        // span contributes exactly the length used for the reservation.
+        std::size_t offset{start + sizeof(row)};
+        for (const auto& field : input) {
+            if (field.size != 0U) {
+                static_cast<void>(std::memcpy(&data[offset], field.address(0U), field.size));
+                offset += field.size;
+            }
+        }
+    } else {
+        Cursor cursor{page, sizeof(Row)};
+        for (const auto& field : input) {
+            put(cursor, field, remaining);
+        }
     }
     require(remaining == 0U);
     mark(page, State::Adding);
@@ -657,7 +708,11 @@ void Table::retire(const Id page, const Row& row, const Id previous)
 {
     mark(page, State::Retiring);
     writeId(payload(page) + offsetof(Row, retiredNext), previous);
-    removeIndexes(page, row);
+    for (std::size_t i{0U}; i < columns; ++i) {
+        if (indexed(row, i)) {
+            redirect(page, row, i, 0U);
+        }
+    }
 }
 
 void Table::commit(const Id added, const Id removed)
@@ -697,17 +752,9 @@ bool Table::replace(const Id oldPage, Row& row, const Inputs& input)
     if (needed(length(row)) > count) {
         return false;
     }
-    for (std::size_t i{0U}; i < columns; ++i) {
-        if (indexed(row, i)) {
-            row.buckets.at(i) = bucketOf(input.at(topicField), (i < all) ? input.at(keyField + i) : empty());
-        }
-    }
     phase(Phase::Staging);
     const Id added{stage(row, input)};
-    if (oldPage != 0U) {
-        retire(oldPage, readRow(oldPage), 0U);
-    }
-    addIndexes(added, row);
+    addIndexes(added, row, oldPage);
     commit(added, oldPage);
     return true;
 }
@@ -718,7 +765,8 @@ bool Table::registerSchema(const std::string& topic, const Schema& value)
     if (topic.empty() || (value.conditions > 4U)) {
         return false;
     }
-    const Id existing{find(query(topic, directory, empty()))};
+    const Query request{query(topic, directory, empty())};
+    const Id existing{find(request)};
     if (existing != 0U) {
         const Row old{readRow(existing)};
         if (value.hash == 0U) {
@@ -737,6 +785,7 @@ bool Table::registerSchema(const std::string& topic, const Schema& value)
     }
     Row row{};
     row.isSchema = 1U;
+    row.buckets.at(directory) = request.bucket;
     row.schemaHash = value.hash;
     row.schemaKeys = value.keys;
     row.conditionCount = value.conditions;
@@ -770,7 +819,12 @@ bool Table::upsert(const std::string& topic, const Bytes& key, const Conditions&
     if (topic.empty() || (count > conditions.size()) || payload.empty()) {
         return false;
     }
-    const Id descriptor{find(query(topic, directory, empty()))};
+    // Schema and topic enumeration use the same empty field in distinct
+    // columns. Reuse the directory and primary bucket numbers on publication.
+    const auto name{view(topic)};
+    const Id topicHash{hashPart(hashSeed, name)};
+    const Id topicBucket{hashPart(topicHash, empty()) % buckets_};
+    const Id descriptor{find({name, empty(), directory, topicBucket})};
     if (descriptor != 0U) {
         const Row registration{readRow(descriptor)};
         if ((registration.schemaHash != 0U) &&
@@ -781,13 +835,20 @@ bool Table::upsert(const std::string& topic, const Bytes& key, const Conditions&
     Row row{};
     Inputs input{};
     row.conditionCount = static_cast<Id>(count);
-    input.at(topicField) = view(topic);
+    input.at(topicField) = name;
     input.at(keyField) = view(key);
+    row.buckets.at(all) = topicBucket;
+    row.buckets.at(primary) = hashPart(topicHash, input.at(keyField)) % buckets_;
     for (std::size_t i{0U}; i < count; ++i) {
-        input.at(keyField + 1U + i) = view(conditions.at(i));
+        const auto condition{view(conditions.at(i))};
+        if (condition.size > mapping_.size()) {
+            return false;
+        }
+        input.at(keyField + 1U + i) = condition;
+        row.buckets.at(1U + i) = hashPart(topicHash, condition) % buckets_;
     }
     input.at(bodyField) = view(payload);
-    const Id old{find(query(topic, primary, view(key)))};
+    const Id old{find({name, input.at(keyField), primary, row.buckets.at(primary)})};
     return replace(old, row, input);
 }
 

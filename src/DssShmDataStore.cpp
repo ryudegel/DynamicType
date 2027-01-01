@@ -44,12 +44,16 @@ bool describe(const CTypeRegistry& registry, const TypeDescriptor& type, Schema&
 // One process-local scratch area per store. Its capacity is bounded after
 // each read. No shared-memory pointer escapes the domain lock.
 struct ReadBuffers final {
+    Bytes key{};
     Bytes first{};
     Results rows{};
     void trim(const bool usedRows) noexcept
     {
         constexpr std::size_t maxRows{256U};
         constexpr std::size_t maxBytes{4U * 1024U * 1024U};
+        if (key.capacity() > 2048U) {
+            Bytes{}.swap(key);
+        }
         if (first.capacity() > (1024U * 1024U)) {
             Bytes{}.swap(first);
         }
@@ -92,6 +96,11 @@ public:
             cache_->buffers.trim(usedRows_);
             cache_->busy.clear(std::memory_order_release);
         }
+    }
+
+    Bytes& key() noexcept
+    {
+        return (cache_ == nullptr) ? local_.key : cache_->buffers.key;
     }
 
     Bytes& first() noexcept
@@ -169,8 +178,15 @@ struct DssDomainShmStore::Impl final {
             }
             known = registered.emplace(topic, std::move(stored)).first;
         }
-        Schema actual{};
-        return describe(*types, *descriptor, actual) && matches(actual, known->second) &&
+        // Compare the immutable metadata directly without allocating a type
+        // name. Query the caller's registry on every read, including after
+        // a dependency reload or reuse of a registry address.
+        const auto& stored{known->second};
+        return (descriptor->fq_name == stored.type) &&
+               (descriptor->key_member_indices.size() == stored.keys) &&
+               (descriptor->cond_member_indices.size() == stored.conditions) &&
+               (stored.hash != 0U) &&
+               (types->compute_type_hash(descriptor->fq_name) == stored.hash) &&
                types->freeze_type(descriptor->fq_name);
     }
 
@@ -394,7 +410,8 @@ bool DssDomainShmStore::find_by_key(const std::string& topic, const CDynamicInst
         if ((inputTypes != outputTypes) && !impl_->compatible(topic, outputTypes, out.schema->fq_name)) {
             return false;
         }
-        if (impl_->table.select(topic, Table::primary, key.extract_composite_key_bytes(),
+        key.extract_key_into(lease.key());
+        if (impl_->table.select(topic, Table::primary, lease.key(),
                                 nullptr, &bytes, &header) == 0U) {
             return false;
         }
@@ -434,6 +451,17 @@ std::size_t DssDomainShmStore::for_each_raw_cdr_by_cond_slot(
     if (!cb) {
         return 0U;
     }
+    return visit_condition_rows(topic, slot, key, [&cb](const Results& rows, std::size_t count) {
+        for (std::size_t i{0U}; i < count; ++i) {
+            const auto& row{rows.at(i)};
+            cb(row.data(), row.size());
+        }
+    });
+}
+
+std::size_t DssDomainShmStore::visit_condition_rows(const std::string& topic, const std::size_t slot,
+                                                    const Bytes& key, const RowVisitor& visit)
+{
     if (slot >= MAX_COND_FIELDS) {
         return 0U;
     }
@@ -445,9 +473,9 @@ std::size_t DssDomainShmStore::for_each_raw_cdr_by_cond_slot(
         count = impl_->table.select(topic, slot + 1U, key, &rows, nullptr);
     }
     // Snapshot before invoking application code. Callbacks may re-enter the store.
-    for (std::size_t i{0U}; i < count; ++i) {
-        const auto& row{rows.at(i)};
-        cb(row.data(), row.size());
+    // Earlier reads may have left spare entries beyond the active prefix.
+    if (count > 0U) {
+        visit(rows, count);
     }
     return count;
 }

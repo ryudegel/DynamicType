@@ -293,12 +293,15 @@ public:
     {
         out_list.clear();
         if (detail::StaticProfile<StaticT>::value != profile()) { return 0U; }
-        static_cast<void>(for_each_raw_cdr_by_cond_slot(
-            topic_name, cond_slot, cond_key_bytes,
-            [&out_list](const uint8_t* data, size_t len) {
-                StaticT item{};
-                if (item.from_cdr_buffer(data, len)) {
-                    out_list.push_back(std::move(item));
+        static_cast<void>(visit_condition_rows(topic_name, cond_slot, cond_key_bytes,
+            [&out_list](const std::vector<std::vector<uint8_t>>& rows, size_t count) {
+                out_list.reserve(count);
+                for (size_t i{0U}; i < count; ++i) {
+                    const auto& bytes{rows.at(i)};
+                    StaticT item{};
+                    if (item.from_cdr_buffer(bytes.data(), bytes.size())) {
+                        out_list.push_back(std::move(item));
+                    }
                 }
             }));
         return out_list.size();
@@ -345,6 +348,9 @@ private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
 
+    using RowVisitor = std::function<void(const std::vector<std::vector<uint8_t>>&, std::size_t)>;
+    std::size_t visit_condition_rows(const std::string& topic, std::size_t slot,
+                                     const std::vector<uint8_t>& key, const RowVisitor& visit);
     std::size_t erase_checked(const std::string& topic, const std::string& type,
                               std::size_t slot, const std::vector<std::uint8_t>& bytes);
     const CTypeRegistry* get_registry_ptr() const noexcept;

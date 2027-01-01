@@ -114,6 +114,8 @@ int main(int argc, char* argv[]) try {
         require(table.upsert("data", Bytes{0U}, oldIndex, 2U, good), "insert");
         require(table.upsert("data", Bytes{1U}, oldIndex, 2U, good), "insert");
     }
+    interrupt(argv[0], names, "redirect", false);
+    verify(table, mutex, false);
     interrupt(argv[0], names, "chain", false);
     verify(table, mutex, false);
     interrupt(argv[0], names, "before", false);
@@ -149,7 +151,7 @@ int main(int argc, char* argv[]) try {
         require(lock.recovered() && table.available() == initial, "post-publication cleanup");
         require(table.select("data", Table::all, {}, nullptr, nullptr) == 0U, "committed erase");
     }
-    std::cout << "PASS  10 interrupted transactions/recoveries, no torn reads or page loss\n";
+    std::cout << "PASS  11 interrupted transactions/recoveries, no torn reads or page loss\n";
 } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';
     return 1;

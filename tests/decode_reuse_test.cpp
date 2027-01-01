@@ -68,6 +68,48 @@ void check_sequence(const DSS::CTypeRegistry& registry, Profile profile) {
             holder->to_cdr_buffer(profile) == full, "aliased first decode");
 }
 
+void check_word_layout(Profile profile) {
+    DSS::CTypeRegistry registry;
+    require(registry.load_idl_string(
+        "enum Mode { Off, On }; typedef unsigned long Count;"
+        "@final struct Config { @key long site; @cond Mode mode; @key Count tag; float gain; };"
+        "@final struct Message : Config { sequence<octet,3> body; };"
+        "@final struct ByteKey { @key long site; @key sequence<octet,3> code; };"),
+        "scalar layout IDL");
+    const Bytes fixed{0U, 1U, 0U, 0U, 0xfeU, 0xffU, 0xffU, 0xffU, 1U, 0U, 0U, 0U,
+                      0x67U, 0x45U, 0x23U, 0xf1U, 0U, 0U, 0xc0U, 0x3fU};
+    Bytes message{fixed};
+    message.insert(message.end(), {3U, 0U, 0U, 0U, 11U, 12U, 13U});
+    const Bytes key{0xfeU, 0xffU, 0xffU, 0xffU, 0x67U, 0x45U, 0x23U, 0xf1U};
+    const auto item = Data::create(registry, "Message");
+    require(item && item->from_cdr_buffer(message, profile) &&
+            item->calculate_cdr_size(profile) == message.size() &&
+            item->get_as_int64("site") == -2 && item->get_as_uint64("tag") == 0xf1234567U &&
+            item->get_as_double("gain") == 1.5 && item->get_as_int64("mode") == 1 &&
+            item->extract_composite_key_bytes() == key &&
+            item->extract_cond_slot_bytes(0U) == Bytes{1U, 0U, 0U, 0U} &&
+            item->to_cdr_buffer(profile) == message, "mixed words, inherited keys and bounded tail");
+    auto bad = message;
+    bad.at(4U) = 42U;
+    bad.at(fixed.size()) = 4U;
+    bad.push_back(14U);
+    reject(*item, bad, profile); // matching wire count but beyond the IDL bound
+    reject(*item, fixed, profile);
+    require(item->to_cdr_buffer(profile) == message, "word rollback");
+    const auto config = Data::create(registry, "Config");
+    require(config && config->from_cdr_buffer(fixed, profile) &&
+            config->to_cdr_buffer(profile) == fixed, "fixed scalar record");
+    reject(*config, message, profile);
+    bad = fixed;
+    bad.pop_back();
+    reject(*config, bad, profile);
+
+    const auto variable = Data::create(registry, "ByteKey");
+    const Bytes variableKey{12U, 0U, 0U, 0U, 2U, 0U, 0U, 0U, 44U, 55U};
+    require(variable && variable->set("site", 12) && variable->set("code", Bytes{44U, 55U}) &&
+            variable->extract_composite_key_bytes() == variableKey, "variable key fallback");
+}
+
 void check_schema_slots() {
     DSS::CTypeRegistry registry;
     require(!registry.load_idl_string("union Bad switch(long) { case 1: long _d; };"),
@@ -170,6 +212,7 @@ int main(int argc, char** argv) try {
     require(argc == 2 && registry.load_idl_file(argv[1]), "Sensor IDL");
     for (const auto profile : {Profile::DssLegacy, Profile::Xcdr1Final}) {
         check_sequence(registry, profile);
+        check_word_layout(profile);
         check_nested(profile);
     }
     check_schema_slots();

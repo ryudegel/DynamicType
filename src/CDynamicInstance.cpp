@@ -127,17 +127,26 @@ struct CDynamicInstance::Impl {
     // Computed only on a store read. The registry freezes the effective schema.
     std::optional<std::size_t> octet_prefix_{};
 
+    // A frozen STRUCT can have a run of required 32-bit scalars, optionally
+    // followed by one octet sequence. No alignment gaps or optional headers
+    // occur in this layout under either profile. Zero selects the general codec.
+    std::size_t words_{0U};
+    std::vector<std::uint8_t> pending_bytes_;
+
     Impl() = default;
     Impl(const Impl& other)
         : registry(other.registry),
           schema(other.schema),
           fields_(other.fields_),
           present_optional_fields(other.present_optional_fields),
-          union_discriminator_value(other.union_discriminator_value) {}
+          union_discriminator_value(other.union_discriminator_value),
+          words_(other.words_) {}
     Impl& operator=(const Impl& other) {
         if (this != &other) {
             pending_.reset();
             octet_prefix_.reset();
+            words_ = other.words_;
+            pending_bytes_.clear();
             registry = other.registry;
             schema = other.schema;
             fields_ = other.fields_;
@@ -555,8 +564,21 @@ struct CDynamicInstance::Impl {
         }
 
         if (td->resolved_members.size() != td->members.size()) { return nullptr; }
-        for (const auto& member : td->resolved_members) {
+        bool flat{td->category == TypeDescriptor::Category::STRUCT};
+        std::size_t words{0U};
+        for (std::size_t i{0U}; i < td->resolved_members.size(); ++i) {
+            const auto& member = td->resolved_members.at(i);
             if (!member.valid_array_size()) { return nullptr; }
+            if (!flat || td->members.at(i).is_optional || member.is_array()) {
+                flat = false;
+            } else if (member.is_sequence()) {
+                flat = (member.kind == FieldKind::BYTE) && ((i + 1U) == td->members.size());
+            } else {
+                flat = (member.kind == FieldKind::INT32) || (member.kind == FieldKind::UINT32) ||
+                       (member.kind == FieldKind::ENUM) ||
+                       ((member.kind == FieldKind::FLOAT32) && (sizeof(float) == sizeof(uint32_t)));
+                ++words;
+            }
         }
         if (depth == 0) {
             if (!reg.freeze_type(td->fq_name)) { return nullptr; }
@@ -567,6 +589,7 @@ struct CDynamicInstance::Impl {
         Impl& dst = *inst->impl_;
         dst.registry = &reg;
         dst.schema = td;
+        dst.words_ = flat ? words : 0U;
         const bool is_union = (td->category == TypeDescriptor::Category::UNION);
         dst.fields_.resize(td->members.size() + (is_union ? 1U : 0U));
 
@@ -2437,9 +2460,31 @@ struct CDynamicInstance::Impl {
         os << "  +=====================================================================\n";
     }
 
-    std::vector<uint8_t> extract_composite_key_bytes() const {
-        std::vector<uint8_t> out;
-        if (!schema || !registry) { return out; }
+    // Creation fixes the variant alternative of each scalar slot. Read and
+    // write the held scalar, never the variant object or its padding.
+    template<class Slot>
+    static auto word_address(Slot& field)
+        -> std::conditional_t<std::is_const_v<Slot>, const void*, void*> {
+        if (auto* value = std::get_if<int32_t>(&field)) { return value; }
+        if (auto* value = std::get_if<uint32_t>(&field)) { return value; }
+        return &std::get<float>(field);
+    }
+
+    void extract_key_into(std::vector<uint8_t>& out) const {
+        out.clear();
+        if (!schema || !registry) { return; }
+        if (words_ != 0U) {
+            const auto& keys = schema->key_member_indices;
+            out.resize(keys.size() * sizeof(uint32_t));
+            std::size_t offset{0U};
+            for (const auto slot : keys) {
+                if (slot >= words_) { break; } // A sequence in the key needs its count.
+                static_cast<void>(std::memcpy(&out.at(offset), word_address(fields_.at(slot)), sizeof(uint32_t)));
+                offset += sizeof(uint32_t);
+            }
+            if (offset == out.size()) { return; }
+            out.clear();
+        }
         out.reserve(64);
         for (size_t idx : schema->key_member_indices) {
             const MemberDescriptor& resolved = get_resolved_member(idx);
@@ -2448,14 +2493,18 @@ struct CDynamicInstance::Impl {
                 serialize_cdr_field(*fv, resolved, out, 0);
             }
         }
-        return out;
     }
 
     std::vector<uint8_t> extract_cond_slot_bytes(size_t cond_slot) const {
         std::vector<uint8_t> out;
         if (!schema || !registry || cond_slot >= schema->cond_member_indices.size()) { return out; }
+        const auto member_idx = schema->cond_member_indices[cond_slot];
+        if (member_idx < words_) {
+            out.resize(sizeof(uint32_t));
+            static_cast<void>(std::memcpy(out.data(), word_address(fields_.at(member_idx)), sizeof(uint32_t)));
+            return out;
+        }
         out.reserve(32);
-        size_t member_idx = schema->cond_member_indices[cond_slot];
         const auto& raw = schema->members.at(member_idx);
         if (raw.is_optional && !is_optional_present(raw.name)) { return {}; }
         const MemberDescriptor& resolved = get_resolved_member(member_idx);
@@ -2484,6 +2533,20 @@ struct CDynamicInstance::Impl {
         if (count == 0U) { return 0U; }
         out_buf.reserve(count);
         CdrStream::write_header(out_buf);
+        if (words_ != 0U) {
+            auto offset = CdrStream::ENCAPSULATION_HEADER_SIZE;
+            out_buf.resize(offset + (words_ * sizeof(uint32_t)));
+            for (std::size_t i{0U}; i < words_; ++i) {
+                static_cast<void>(std::memcpy(&out_buf.at(offset), word_address(fields_.at(i)), sizeof(uint32_t)));
+                offset += sizeof(uint32_t);
+            }
+            if (words_ != fields_.size()) {
+                const auto& bytes = std::get<std::vector<uint8_t>>(fields_.back());
+                append_cdr_scalar(out_buf, cdr_count(bytes.size()));
+                out_buf.insert(out_buf.end(), bytes.begin(), bytes.end());
+            }
+            return out_buf.size();
+        }
         serialize_struct_body(out_buf, CdrStream::ENCAPSULATION_HEADER_SIZE, profile == CdrProfile::Xcdr1Final);
         return out_buf.size();
     }
@@ -2492,6 +2555,13 @@ struct CDynamicInstance::Impl {
         if (!schema || !registry || ((profile != CdrProfile::DssLegacy) &&
                                       (profile != CdrProfile::Xcdr1Final))) { return 0U; }
         size_t offset{CdrStream::ENCAPSULATION_HEADER_SIZE};
+        if (words_ != 0U) {
+            offset += fields_.size() * sizeof(uint32_t); // Includes any sequence count.
+            if (words_ != fields_.size()) {
+                offset += std::get<std::vector<uint8_t>>(fields_.back()).size();
+            }
+            return offset;
+        }
         calculate_struct_cdr_size(offset, CdrStream::ENCAPSULATION_HEADER_SIZE, profile == CdrProfile::Xcdr1Final);
         return offset;
     }
@@ -2548,6 +2618,38 @@ struct CDynamicInstance::Impl {
         return offset + sizeof(std::uint32_t);
     }
 
+    bool decode_words(const uint8_t* data, const std::size_t size, std::vector<uint8_t>* owned_tail) {
+        auto offset = CdrStream::ENCAPSULATION_HEADER_SIZE;
+        const auto prefix = offset + (fields_.size() * sizeof(uint32_t));
+        if (size < prefix) { return false; }
+        auto* bytes = &pending_bytes_;
+        if (words_ == fields_.size()) {
+            if ((size != prefix) || owned_tail) { return false; }
+        } else {
+            uint32_t count{0U};
+            static_cast<void>(std::memcpy(&count, &data[prefix - sizeof(count)], sizeof(count)));
+            const auto limit = schema->resolved_members.back().sequence_max_length;
+            if ((limit > 0) && (count > static_cast<uint32_t>(limit))) { return false; }
+            if (owned_tail) {
+                if ((size != prefix) || (count != owned_tail->size())) { return false; }
+                bytes = owned_tail;
+            } else {
+                if (count != (size - prefix)) { return false; }
+                pending_bytes_.assign(data + prefix, data + size);
+            }
+        }
+        // Validate the complete frame and finish all allocation first. The
+        // input may be borrowed from the current sequence, so swap it last.
+        for (std::size_t i{0U}; i < words_; ++i) {
+            static_cast<void>(std::memcpy(word_address(fields_.at(i)), &data[offset], sizeof(uint32_t)));
+            offset += sizeof(uint32_t);
+        }
+        if (words_ != fields_.size()) {
+            std::get<std::vector<uint8_t>>(fields_.back()).swap(*bytes);
+        }
+        return true;
+    }
+
     bool from_cdr_buffer(const uint8_t* data, size_t size, CdrProfile profile = CdrProfile::DssLegacy,
                          std::vector<uint8_t>* owned_tail = nullptr) {
         if (!schema || !registry || ((profile != CdrProfile::DssLegacy) &&
@@ -2556,6 +2658,7 @@ struct CDynamicInstance::Impl {
         if (!CdrStream::verify_and_skip_header(data, size, offset)) { return false; }
         const bool framed{profile == CdrProfile::Xcdr1Final};
         if (framed && ((data[2] != 0U) || (data[3] != 0U))) { return false; }
+        if (words_ != 0U) { return decode_words(data, size, owned_tail); }
         if (!pending_) { pending_ = std::make_unique<Impl>(*this); }
         if (!pending_->detach_children(0U)) { return false; }
         if (!pending_->deserialize_struct_body(data, size, offset, CdrStream::ENCAPSULATION_HEADER_SIZE,
@@ -3650,7 +3753,15 @@ bool CDynamicInstance::equals_int64_array(const std::string& path, const int64_t
 bool CDynamicInstance::equals_uint64_array(const std::string& path, const uint64_t* data, size_t count) const { return impl_ ? impl_->equals_typed_array(path, data, count) : false; }
 bool CDynamicInstance::equals_double_array(const std::string& path, const double* data, size_t count) const { return impl_ ? impl_->equals_typed_array(path, data, count) : false; }
 
-std::vector<uint8_t> CDynamicInstance::extract_composite_key_bytes() const { return impl_ ? impl_->extract_composite_key_bytes() : std::vector<uint8_t>{}; }
+void CDynamicInstance::extract_key_into(std::vector<std::uint8_t>& out) const {
+    if (impl_) { impl_->extract_key_into(out); } else { out.clear(); }
+}
+
+std::vector<uint8_t> CDynamicInstance::extract_composite_key_bytes() const {
+    std::vector<uint8_t> out;
+    extract_key_into(out);
+    return out;
+}
 std::vector<uint8_t> CDynamicInstance::extract_cond_slot_bytes(size_t cond_slot) const { return impl_ ? impl_->extract_cond_slot_bytes(cond_slot) : std::vector<uint8_t>{}; }
 std::vector<uint8_t> CDynamicInstance::to_cdr_buffer(CdrProfile profile) const {
     return impl_ ? impl_->to_cdr_buffer(profile) : std::vector<uint8_t>{};
