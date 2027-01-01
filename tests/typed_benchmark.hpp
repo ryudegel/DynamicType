@@ -87,6 +87,27 @@ public:
         }
     }
 
+    void prepareQueries() {
+        fill();
+        require(store_.count(topic) == rows_.size(), "insert count");
+    }
+
+    void queries(bool condition, bool verify) {
+        if (condition) {
+            for (const auto g : groups_) {
+                findGroup(static_cast<std::int32_t>(g), verify);
+            }
+        } else {
+            for (const auto i : keys_) {
+                require(find(i), "key lookup");
+                if (verify) {
+                    const auto bytes = result_ ? result_->to_cdr_buffer() : output_.to_cdr_buffer();
+                    require(bytes == rows_[i].to_cdr_buffer(), "wrong key result");
+                }
+            }
+        }
+    }
+
     void cycle(Times& times, bool verify) {
         times.insert += elapsed([this] { fill(); });
         require(store_.count(topic) == rows_.size(), "insert count");
@@ -95,20 +116,8 @@ public:
             require(remaining < free_, "no shared-memory allocation");
             times.usedBytes = free_ - remaining;
         }
-        times.keyFind += elapsed([this, verify] {
-            for (const auto i : keys_) {
-                require(find(i), "key lookup");
-                if (verify) {
-                    const auto bytes = result_ ? result_->to_cdr_buffer() : output_.to_cdr_buffer();
-                    require(bytes == rows_[i].to_cdr_buffer(), "wrong key result");
-                }
-            }
-        });
-        times.condFind += elapsed([this, verify] {
-            for (const auto g : groups_) {
-                findGroup(static_cast<std::int32_t>(g), verify);
-            }
-        });
+        times.keyFind += elapsed([this, verify] { queries(false, verify); });
+        times.condFind += elapsed([this, verify] { queries(true, verify); });
         times.keyErase += elapsed([this] {
             for (const auto i : keys_) {
                 require(result_ ? store_.erase_by_key(topic, *instances_[i])

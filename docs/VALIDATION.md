@@ -137,3 +137,36 @@ python3 tools/compare_sizes.py results/boost-raw.csv results/native-raw.csv resu
 python3 tools/run_keys.py build/boost build/native results
 python3 tools/compare_keys.py results/boost-keys-raw.csv results/native-keys-raw.csv results/keys.csv results/keys.md
 ```
+
+## P0 검색 구간별 성능시험
+
+기준은 Boost 저장소 `8cb26cde218ff5fbc67a12ca5886a5c6e9c62d91`과 현재 독립형입니다. GitHub Actions의 각 OS별 P0 작업은 두 구현을 같은 러너에서 순차 실행합니다. 시험을 켜면 원본 라이브러리에 연결한 `lookup`과 시험용 별도 DLL 또는 SO에 연결한 `lookup_trace`를 빌드합니다. `tests/compare/p0/instrument.py`가 확인한 소스 위치에만 계측을 삽입하고 빌드 디렉터리에 씁니다. 위치 수가 달라지면 빌드가 실패합니다. 원본 저장소와 고객용 라이브러리에는 계측 코드를 적용하지 않습니다.
+
+- 위 복합키 시험과 같은 정적·동적 데이터, 크기 16종과 건수 4종, 키 필드 수 5종을 사용합니다. 구성마다 새 128 MiB 도메인에서 삽입을 마친 뒤 모든 조회 결과의 CDR을 예열 중 대조합니다. 검색에는 생성, 등록, 삽입과 예열 비용을 넣지 않습니다.
+- 키 검색은 성공 1건을 기존 출력 객체에 복원합니다. 조건 검색은 `zone`이 일치하는 4건을 매번 새 결과 목록에 담고 해제합니다. 인덱스 접근 순서는 고정 시드로 섞습니다. 한 배치의 반복 횟수는 `max(1, min(8192, 32 MiB / CDR 크기) / 건수)`의 정수 몫입니다. 단일 프로세스의 직렬 호출이므로 다른 프로세스와의 잠금 경합과 IPC 발행·수신은 포함하지 않습니다.
+- 네 실행 파일의 순서와 키 필드 수의 순서를 바꾸어 5회 측정합니다. `lookup-raw.csv`의 4,000개 행에는 같은 회차의 일반 실행과 계측 실행이 나란히 있습니다. `lookup.csv`의 800개 행에는 지표별 중앙값이 있습니다. 각 시간은 **호출당 ns**이며 조건 검색 한 번은 4건입니다. 합성 데이터와 해당 러너에서의 결과입니다.
+
+| CSV 열 | 측정 범위 |
+|---|---|
+| wall_ns | 계측하지 않은 공개 API 호출 배치의 총 경과 시간 ÷ 호출 수. 구현 간 성능 비교용 |
+| trace_ns | 같은 배치를 별도 계측 빌드로 실행한 시간 ÷ 호출 수 |
+| encode_ns | 복합키 추출 또는 조건 키 생성. 동적 조건은 필드 이름과 슬롯 확인을 포함 |
+| schema_ns | 동적 타입의 스키마 확인 |
+| acquire_ns / release_ns | 기존 잠금 가드 생성 및 해제. 획득 시간에는 뮤텍스 자체 비용 포함 |
+| hash_ns | Boost 바이트 해시 또는 독립형의 토픽·키 질의와 버킷 계산 |
+| index_ns | Boost 토픽 컨테이너 조회와 인덱스 순회, 또는 독립형 복구 확인과 버킷 탐색·일치 판정. 중첩 측정 시간 제외 |
+| copy_ns | 공유메모리에서 별도 로컬 CDR로 꺼내는 작업. 독립형 본문 위치 계산과 버퍼 처리 또는 Boost 정적 키 조회의 벡터 복사 포함 |
+| create_ns / decode_ns / append_ns | 동적 조건 결과 객체 생성, CDR 역직렬화, 조건 결과 목록에 추가 |
+| other_ns | 계측 전체에서 위 구간을 뺀 나머지. 반복문, 임시 객체 해제, 계측 부대 비용 등 포함 |
+| held_ns | 획득 직후부터 해제 직전까지의 잠금 유지 시간. 위 구간과 겹치므로 합산 제외 |
+
+Boost의 동적 검색과 정적 조건 검색은 잠근 상태에서 저장된 CDR을 직접 역직렬화합니다. 별도 CDR 복사가 없는 경우에도 역직렬화 내부에는 필드 복사 비용이 있을 수 있습니다. 독립형은 잠금 안에서 CDR을 복사한 뒤 잠금을 풀고 역직렬화합니다. 해당 작업이 없는 열은 공란입니다. 각 구간의 실행 횟수와 중첩 구간 차감 후 회차별 합계를 검사합니다. 구간별 중앙값은 서로 다른 회차에서 나올 수 있습니다. 계측 시간은 시계 호출 등 관측 비용을 포함하며 특히 수십 ns의 차이는 주의해서 해석합니다.
+
+```sh
+cmake -S tests/compare -B build/boost -DCMAKE_BUILD_TYPE=Release -DDSS_LOOKUP_PROFILE=ON \
+  -DDSS_REFERENCE_SOURCE=../DynamicType-original -DDSS_REFERENCE_HEADERS=../boost_1_87_0
+cmake -S tests/compare -B build/native -DCMAKE_BUILD_TYPE=Release -DDSS_LOOKUP_PROFILE=ON
+cmake --build build/boost --config Release --target lookup lookup_trace --parallel 2
+cmake --build build/native --config Release --target lookup lookup_trace --parallel 2
+python3 tools/run_lookup.py build/boost build/native results
+```
