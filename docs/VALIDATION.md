@@ -4,7 +4,7 @@
 
 [브랜치별 실행 기록](https://github.com/ryudegel/DynamicType/actions/workflows/native-shm-ipc.yml)에서 대상 커밋의 결과를 확인할 수 있습니다. [첫 Windows 성공 실행](https://github.com/ryudegel/DynamicType/actions/runs/53116662683)은 MSVC 19.44 x64 Release의 CTest 6개와 `verify_all_rules`를 통과했습니다. Linux Release 및 Linux Debug의 ASan, UBSan 및 누수 검사도 통과했습니다.
 
-현재 구성은 독립 시험 7개를 각 환경에서 실행합니다. 새 `codec_cache_test`가 다차원 배열의 CDR 왕복, 길이 초과와 문자열 종단 오류, 캐시의 모든 잘림 위치와 동결 타입 보호를 검사합니다. Windows에서는 CMake와 독립 배치 빌드를, Linux Release에서는 선택한 clang-tidy 진단도 확인합니다. 선택 외부 모듈의 소스는 Actions에서 가져오지 않습니다.
+[후속 실행](https://github.com/ryudegel/DynamicType/actions/runs/53117315074)에서는 독립 시험 7개, Windows 배치 빌드 및 Linux 정적 검사까지 통과했습니다. 현재 구성은 코어 9개 구현 파일 모두에 엄격한 경고 검사를 적용합니다. 새 `codec_cache_test`가 다차원 배열의 CDR 왕복, 배열 차원의 곱과 CDR 길이 초과, 문자열 종단 오류, 캐시의 모든 잘림 위치와 동결 타입 보호를 검사합니다. Windows에서는 CMake와 독립 배치 빌드를, Linux Release에서는 선택한 clang-tidy 진단도 확인합니다. 선택 외부 모듈의 소스는 Actions에서 가져오지 않습니다.
 
 로컬 Linux 후속 검증에서 독립 구성은 7/7, ShmIPC와 XTypes 및 CDR을 함께 연결한 구성은 9/9 통과했습니다. 잘린 캐시 208개에서 원래 타입 및 출력 개수를 보존했습니다. 기존 Boost 인덱스 구현과 5만 건씩 다섯 차례 비교해 각 회의 바이트가 일치했습니다.
 

@@ -11,7 +11,7 @@ if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
     message(FATAL_ERROR "The native storage format requires a 64-bit build")
 endif()
 option(DSS_BUILD_TESTS "Build the isolated native store and IPC tests" OFF)
-option(DSS_STRICT "Require additional warning checks for native storage and IPC" OFF)
+option(DSS_STRICT "Require additional warning checks for all dss_core translation units" OFF)
 option(DSS_SANITIZE "Instrument Linux test builds with ASan and UBSan" OFF)
 set(DSS_SHMIPC_SOURCE "" CACHE PATH "Optional local ryudegel/ShmIPC checkout, V4 ABI v5")
 set(DSS_XTYPES_SOURCE "" CACHE PATH "Optional local dds-xtypes checkout for the integration test")
@@ -32,7 +32,8 @@ else()
 endif()
 
 set(storage src/NativeMapping.cpp src/NativeTable.cpp)
-set(native_sources ${storage} src/CShmRobustMutex.cpp src/CShmEventBus.cpp
+set(native_sources src/CTypeRegistry.cpp src/CDynamicInstance.cpp
+    ${storage} src/CShmRobustMutex.cpp src/CShmEventBus.cpp
     src/DssShmDataStore.cpp src/DssUdpIpcAndAgent.cpp src/dss_c_api.cpp)
 if(DSS_STRICT)
     if(MSVC)
@@ -43,8 +44,7 @@ if(DSS_STRICT)
             -Wold-style-cast -Werror)
     endif()
 endif()
-add_library(dss_core SHARED ${native_sources} src/CTypeRegistry.cpp
-    src/CDynamicInstance.cpp)
+add_library(dss_core SHARED ${native_sources})
 target_compile_definitions(dss_core PRIVATE DSS_CORE_EXPORTS)
 target_include_directories(dss_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_link_libraries(dss_core PRIVATE Threads::Threads)

@@ -83,6 +83,31 @@ void test_truncation(const fs::path& cache, const fs::path& broken) {
     std::cout << "PASS " << bytes.size() << " truncated caches\n";
 }
 
+void test_array_sizes() {
+    Registry registry;
+    require(registry.create_struct("Limits"), "create array schema");
+    DSS::MemberDescriptor m;
+    m.name = "matrix";
+    m.kind = DSS::FieldKind::INT16;
+    m.array_dimensions = {65536U, 65537U};
+    require(!registry.add_member("Limits", m), "reject wrapped nonzero array length");
+    m.array_dimensions = {0U, 2U};
+    require(!registry.add_member("Limits", m), "reject zero extent");
+    m.array_dimensions = {2U, 3U};
+    require(registry.add_member("Limits", m), "accept valid dimensions");
+    m.array_dimensions = {65536U, 65536U};
+    require(!registry.update_member("Limits", "matrix", m), "reject overflow on update");
+    require(registry.get_type("Limits")->members.at(0U).total_array_elements() == 6U,
+        "preserve original array on invalid update");
+    Registry parsed;
+    require(!parsed.load_idl_string("struct Bad { short matrix[65536][65537]; };"),
+        "reject oversized array in IDL");
+    require(!DSS::CDynamicInstance::create(parsed, "Bad"), "refuse invalid instance");
+    Registry combined;
+    require(!combined.load_idl_string("typedef short Row[65536]; struct Bad { Row grid[65536]; };"),
+        "reject overflow after typedef resolution");
+}
+
 void test_static_cdr() {
     std::vector<std::uint8_t> bytes;
     DSS::StaticCdr::write_string(bytes, "abc", 0U);
@@ -106,6 +131,7 @@ int main() {
     const auto cache = scratch.dir / "grid.bin";
     test_registry(cache);
     test_truncation(cache, scratch.dir / "broken.bin");
+    test_array_sizes();
     test_static_cdr();
     return 0;
 }

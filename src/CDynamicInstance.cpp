@@ -532,8 +532,11 @@ struct CDynamicInstance::Impl {
             return nullptr;
         }
 
+        for (const auto& member : td->resolved_members) {
+            if (!member.valid_array_size()) { return nullptr; }
+        }
         if (depth == 0) {
-            reg.freeze_type(td->fq_name);
+            if (!reg.freeze_type(td->fq_name)) { return nullptr; }
         }
 
         auto inst = std::make_shared<CDynamicInstance>();
@@ -2762,8 +2765,9 @@ public:
                     os << "  | " << tag_str << " " << std::left << std::setw(28) << full_name
                        << " = <Sequence count=" << count << ">\n";
                     for (size_t i = 0; i < count; ++i) {
-                        std::vector<uint8_t> slice(byte_vec->begin() + i * elem_size,
-                                                   byte_vec->begin() + (i + 1) * elem_size);
+                        // count is the number of complete elements in byte_vec.
+                        std::vector<uint8_t> slice(elem_size);
+                        static_cast<void>(std::memcpy(slice.data(), &byte_vec->at(i * elem_size), elem_size));
                         FieldValue slice_fv = std::move(slice);
                         std::string indexed_name = full_name + "[" + std::to_string(i) + "]";
                         os << "  | " << tag_str << " " << std::left << std::setw(28) << indexed_name
@@ -2989,12 +2993,15 @@ public:
                                            ? (resolved.total_array_elements() * primitive_byte_size(resolved.kind))
                                            : primitive_byte_size(resolved.kind);
                     if (elem_size == 0) { elem_size = 1; }
+                    if ((arg.size() % elem_size) != 0U) {
+                        throw std::length_error{"DSS CDR sequence has an incomplete element"};
+                    }
                     const auto count = cdr_count(arg.size() / elem_size);
                     append_cdr_scalar(buf, count);
                     if (count > 0) {
                         size_t elem_align = primitive_byte_size(resolved.kind);
                         CdrStream::align_write(buf, elem_align, base_offset);
-                        buf.insert(buf.end(), arg.begin(), arg.begin() + static_cast<size_t>(count) * elem_size);
+                        buf.insert(buf.end(), arg.begin(), arg.end());
                     }
                 } else {
                     size_t elem_align = primitive_byte_size(resolved.kind);

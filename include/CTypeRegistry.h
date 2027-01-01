@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -49,10 +50,19 @@ struct MemberDescriptor {
     bool is_sequence() const noexcept { return sequence_max_length != 0; }
     bool is_array() const noexcept { return !array_dimensions.empty(); }
     uint32_t total_array_elements() const noexcept {
-        if (array_dimensions.empty()) { return 0; }
-        uint32_t total = 1;
-        for (uint32_t d : array_dimensions) { total *= d; }
-        return total;
+        // Zero denotes a scalar or an invalid extent. Array users must
+        // reject the latter before allocating storage or computing offsets.
+        uint32_t total{1U};
+        for (const uint32_t extent : array_dimensions) {
+            if ((extent == 0U) || (total > ((std::numeric_limits<uint32_t>::max)() / extent))) {
+                return 0U;
+            }
+            total *= extent;
+        }
+        return array_dimensions.empty() ? 0U : total;
+    }
+    bool valid_array_size() const noexcept {
+        return !is_array() || (total_array_elements() != 0U);
     }
 };
 

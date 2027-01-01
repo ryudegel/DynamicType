@@ -131,19 +131,6 @@ template<class Integer>
     return valid;
 }
 
-bool valid_extents(const std::vector<uint32_t>& dimensions) noexcept {
-    uint32_t elements{1U};
-    bool valid{true};
-    for (const uint32_t extent : dimensions) {
-        if ((extent == 0U) || (elements > (std::numeric_limits<uint32_t>::max() / extent))) {
-            valid = false;
-            break;
-        }
-        elements *= extent;
-    }
-    return valid;
-}
-
 // [Optimization] Contiguous small vector attribute list instead of std::unordered_map
 struct MiniXmlNode {
     std::string tag;
@@ -223,7 +210,7 @@ public:
             is_bulk_loading_ = false;
             bool ok = load_file_internal(target_path);
             resolve_all_inheritance();
-            return ok ? 1 : 0;
+            return (ok && valid_array_sizes()) ? 1U : 0U;
         }
 
         // 2) Batch load directory (fast path + automatic binary schema cache)
@@ -300,6 +287,7 @@ public:
             is_bulk_loading_ = false;
 
             resolve_all_inheritance();
+            if (!valid_array_sizes()) { return 0U; }
 
             if (use_binary_cache_ && count > 0) {
                 save_binary_cache(cache_file, all_schema_files.size(), fingerprint);
@@ -316,7 +304,7 @@ public:
         is_bulk_loading_ = false;
         bool ok = load_file_internal(file_path);
         resolve_all_inheritance();
-        return ok;
+        return ok && valid_array_sizes();
     }
 
     bool load_xml_file(const fs::path& xml_path) { return load_file(xml_path); }
@@ -331,14 +319,14 @@ public:
             }
         }
         resolve_all_inheritance();
-        return !hit_frozen_error_;
+        return (!hit_frozen_error_) && valid_array_sizes();
     }
 
     bool load_idl_string(std::string_view idl_content, const fs::path& current_file_dir = ".") {
         hit_frozen_error_ = false;
         parse_idl_document(idl_content, current_file_dir);
         resolve_all_inheritance();
-        return !hit_frozen_error_;
+        return (!hit_frozen_error_) && valid_array_sizes();
     }
 
     static std::string extract_short_name(const std::string& fq_name) {
@@ -606,6 +594,7 @@ public:
         if (!td.typedef_target.non_basic_type_name.empty()) {
             td.typedef_target.non_basic_type_name = resolve_type_fqn(td.typedef_target.non_basic_type_name, extract_scope(norm));
         }
+        if (!resolve_typedef(td.typedef_target).valid_array_size()) { return false; }
         short_name_to_fqn_[td.short_name] = td.fq_name;
         types_[td.fq_name] = std::move(td);
         resolve_all_inheritance();
@@ -650,6 +639,7 @@ public:
         if (!m.non_basic_type_name.empty()) {
             m.non_basic_type_name = resolve_type_fqn(m.non_basic_type_name, scope);
         }
+        if (!resolve_typedef(m).valid_array_size()) { return false; }
         if (own_members_cache_.count(td->fq_name)) {
             own_members_cache_[td->fq_name].push_back(m);
         }
@@ -686,6 +676,7 @@ public:
         if (!m.non_basic_type_name.empty()) {
             m.non_basic_type_name = resolve_type_fqn(m.non_basic_type_name, scope);
         }
+        if (!resolve_typedef(m).valid_array_size()) { return false; }
         if (auto oit = own_members_cache_.find(td->fq_name); oit != own_members_cache_.end()) {
             for (auto& om : oit->second) {
                 if (om.name == member_name) { om = m; break; }
@@ -1066,7 +1057,7 @@ private:
         }
 
         rebuild_resolved_member_cache();
-        return true;
+        return valid_array_sizes();
     }
 
     struct SchemaFileMeta {
@@ -1180,7 +1171,7 @@ private:
         write_integer(os, static_cast<uint8_t>(flags));
         write_integer(os, m.string_max_length);
         write_integer(os, m.sequence_max_length);
-        if (!valid_extents(m.array_dimensions)) {
+        if (!m.valid_array_size()) {
             os.setstate(std::ios::failbit);
         }
         write_cache_vector(os, m.array_dimensions);
@@ -1213,7 +1204,7 @@ private:
         if (!read_integer(is, m.sequence_max_length)) {
             return false;
         }
-        if ((!read_cache_vector(is, m.array_dimensions)) || (!valid_extents(m.array_dimensions))) {
+        if ((!read_cache_vector(is, m.array_dimensions)) || (!m.valid_array_size())) {
             return false;
         }
         return read_cache_vector(is, m.case_discriminators);
@@ -2318,6 +2309,21 @@ private:
             }
         }
         inheritance_resolved_.insert(fq_name);
+    }
+
+    // A typedef and its use can each have valid bounds, while their
+    // combined extent does not fit the public 32-bit element count.
+    bool valid_array_sizes() const {
+        for (const auto& item : types_) {
+            const auto& td = item.second;
+            if (td.category == TypeDescriptor::Category::TYPEDEF) {
+                if (!resolve_typedef(td.typedef_target).valid_array_size()) { return false; }
+            }
+            for (const auto& member : td.resolved_members) {
+                if (!member.valid_array_size()) { return false; }
+            }
+        }
+        return true;
     }
 
     void rebuild_resolved_member_cache() {
