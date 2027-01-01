@@ -121,18 +121,35 @@ int main(int argc, char* argv[]) try {
     verify(table, mutex, false);
     interrupt(argv[0], names, "after", false);
     verify(table, mutex, true);
+    // The old 65k hole is too small for the next 70k value. Crash once
+    // while linking a fragmented write, then while retiring its predecessor.
+    interrupt(argv[0], names, "linked", false);
+    verify(table, mutex, true);
+    interrupt(argv[0], names, "release", false);
+    verify(table, mutex, true);
     interrupt(argv[0], names, "during-erase", true);
     verify(table, mutex, true);
     interrupt(argv[0], names, "before", true);
     verify(table, mutex, true);
-    interrupt(argv[0], names, "after", true);
+    interrupt(argv[0], names, "release", true);
     {
         const CShmRobustLockGuard lock{mutex};
         require(lock.recovered(), "erase owner death");
         require(table.select("data", Table::all, {}, nullptr, nullptr) == 0U, "batch delete");
         require(table.available() == initial, "lost pages");
     }
-    std::cout << "PASS  7 interrupted transactions/recoveries, no torn reads or page loss\n";
+    {
+        const CShmRobustLockGuard lock{mutex};
+        require(table.upsert("data", Bytes{0U}, oldIndex, 2U, good), "reuse recovered range");
+        require(table.upsert("data", Bytes{1U}, oldIndex, 2U, good), "reuse recovered range");
+    }
+    interrupt(argv[0], names, "after", true);
+    {
+        const CShmRobustLockGuard lock{mutex};
+        require(lock.recovered() && table.available() == initial, "post-publication cleanup");
+        require(table.select("data", Table::all, {}, nullptr, nullptr) == 0U, "committed erase");
+    }
+    std::cout << "PASS  10 interrupted transactions/recoveries, no torn reads or page loss\n";
 } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';
     return 1;

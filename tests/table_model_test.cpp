@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <iostream>
 #include <map>
 #include <random>
@@ -123,6 +124,117 @@ Bytes primary_key(std::size_t id) {
     return result;
 }
 
+Bytes patterned(std::size_t length, std::uint32_t salt) {
+    Bytes data(length);
+    std::mt19937 random(salt);
+    for (auto& octet : data) {
+        octet = static_cast<std::uint8_t>(random());
+    }
+    return data;
+}
+
+void check_large_chains() {
+    const Segment segment{segment_name()};
+    constexpr std::size_t mib = 1024U * 1024U;
+    Table writer;
+    Table peer;
+    writer.open(segment.name, 4U * mib);
+    peer.open(segment.name, 4U * mib);
+    const auto initial = writer.available();
+    const auto expect = [&peer](const Bytes& key, const Bytes& bytes) {
+        Bytes found;
+        require(peer.select("T", Table::primary, key, nullptr, &found) == 1U &&
+                found == bytes, "reused chain content");
+    };
+    // Leave five occupied islands. No contiguous hole can hold a 1 MiB row.
+    std::array<Bytes, 10U> blocks{};
+    for (std::size_t i = 0U; i < blocks.size(); ++i) {
+        blocks[i] = patterned(320U * 1024U, static_cast<std::uint32_t>(i));
+        require(writer.upsert("T", primary_key(i), {}, 0U, blocks[i]), "seed fragmentation");
+    }
+    for (std::size_t i = 0U; i < blocks.size(); i += 2U) {
+        require(peer.erase("T", Table::primary, primary_key(i)) == 1U, "open hole");
+    }
+    const auto fragmented = peer.available();
+    const Conditions group{Bytes{73U}, {}, {}, {}};
+    for (std::uint32_t trial = 0U; trial < 3U; ++trial) {
+        const auto a = patterned(mib + trial, 40U + trial);
+        const auto b = patterned(mib + 248U - trial, 50U + trial);
+        require(writer.upsert("T", {21U}, group, 1U, a) &&
+                writer.upsert("T", {22U}, group, 1U, b), "fragmented large insert");
+        expect({21U}, a);
+        expect({22U}, b);
+        require(peer.erase("T", 1U, group[0]) == 2U && writer.available() == fragmented,
+                "fragmented batch release");
+    }
+    for (std::size_t i = 1U; i < blocks.size(); i += 2U) {
+        expect(primary_key(i), blocks[i]);
+        require(writer.erase("T", Table::primary, primary_key(i)) == 1U, "release island");
+    }
+    // The mapped row header occupies 136 bytes, plus a one-byte topic and key.
+    const auto full = patterned(initial - 138U, 61U);
+    require(writer.upsert("T", {30U}, {}, 0U, full) && peer.available() == 0U, "full arena");
+    require(!peer.upsert("T", {30U}, {}, 0U, {1U}), "replacement without spare pages");
+    expect({30U}, full);
+    require(peer.erase("T", Table::primary, {30U}) == 1U, "release full arena");
+    for (std::uint8_t i = 0U; i < 64U; ++i) {
+        require(writer.upsert("T", {i}, group, 1U, {i}), "split reclaimed chain");
+    }
+    for (std::uint8_t i = 0U; i < 64U; ++i) {
+        expect({i}, {i});
+    }
+    require(peer.erase("T", 1U, group[0]) == 64U && writer.available() == initial,
+            "large and small page reclamation");
+}
+
+void check_versions() {
+    const Segment segment{segment_name()};
+    constexpr std::size_t size = 65536U;
+    constexpr std::size_t version = 16U + 12U; // Signature offset + bytes and magic
+    Mapping mapping;
+    std::size_t initial = 0U;
+    {
+        Table creator;
+        creator.open(segment.name, size);
+        mapping.open(segment.name, size); // Keep Windows mapping alive across reopens.
+    }
+    const std::uint32_t legacy = 1U;
+    const auto data = patterned(30001U, 91U);
+    std::memcpy(&mapping.data()[version], &legacy, sizeof(legacy));
+    // Force the v1 recovery path to rebuild an empty arena from its own layout.
+    mapping.data()[0] = 2U; // Phase::Staging
+    std::memset(&mapping.data()[64U], 0, size - 64U);
+    {
+        Table writer;
+        writer.open(segment.name, size);
+        initial = writer.available();
+        require(writer.upsert("T", {1U}, {}, 0U, data), "legacy insert");
+        require(std::memcmp(&mapping.data()[version], &legacy, sizeof(legacy)) == 0,
+                "legacy segment upgraded on write");
+    }
+    const std::uint32_t unsupported = 999U;
+    std::memcpy(&mapping.data()[version], &unsupported, sizeof(unsupported));
+    Bytes snapshot(size);
+    std::memcpy(snapshot.data(), mapping.data(), size);
+    bool rejected = false;
+    try {
+        Table incompatible;
+        incompatible.open(segment.name, size);
+    } catch (const std::runtime_error&) {
+        rejected = true;
+    }
+    require(rejected && std::memcmp(mapping.data(), snapshot.data(), size) == 0,
+            "unknown version must fail without changes");
+    std::memcpy(&mapping.data()[version], &legacy, sizeof(legacy));
+    Table reader;
+    reader.open(segment.name, size);
+    Bytes found;
+    require(reader.select("T", Table::primary, {1U}, nullptr, &found) == 1U &&
+            found == data, "legacy reopen");
+    require(reader.erase("T", Table::primary, {1U}) == 1U && reader.available() == initial &&
+            std::memcmp(&mapping.data()[version], &legacy, sizeof(legacy)) == 0, "legacy release");
+}
+
 void write_row(Table& table, Rows& rows, const std::string& topic, const Bytes& key,
                std::mt19937& random, std::size_t step) {
     Sample next{};
@@ -237,6 +349,8 @@ int main() {
     try {
         check_open_guards();
         check_lifetime();
+        check_versions();
+        check_large_chains();
         std::mt19937 random(seed);
         for (const auto capacity : std::array<std::size_t, 3U>{4096U, 20613U, 524288U}) {
             exercise(capacity, random);

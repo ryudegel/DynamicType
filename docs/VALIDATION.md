@@ -98,25 +98,27 @@ Windows의 외부 모듈 통합, ARM64, 실제 RTI DDS 통신, 전체 XTypes 문
 
 ## Boost 기준 버전과 독립형의 크기별 비교
 
-GitHub Actions의 `Boost vs native` 작업에서 Windows와 Linux가 각각 기준 커밋 `8cb26cde218ff5fbc67a12ca5886a5c6e9c62d91`과 현재 커밋을 별도 디렉터리에 빌드합니다. Boost 1.87.0 헤더는 기준 라이브러리에만 지정합니다. 비교 프로젝트와 이전 버전의 소스는 고객용 소스에 포함되지 않습니다.
+GitHub Actions의 `Boost vs native` 작업에서 Windows와 Linux가 각각 기존 Boost 커밋 `8cb26cde218ff5fbc67a12ca5886a5c6e9c62d91`, 최적화 전 독립형 `d78b8336bb6c8c93f9eb0da1985be984802d1b6e`과 현재 커밋을 별도 디렉터리에 빌드합니다. Boost 1.87.0 헤더는 기준 라이브러리에만 지정합니다. 비교 프로젝트와 이전 버전의 소스는 고객용 소스에 포함되지 않습니다.
 
-동일한 정적 코드를 생성해 일치 여부를 확인하고, 같은 C++17 시험 클라이언트를 각 라이브러리에 연결합니다. 먼저 두 토픽과 네 개의 조건 인덱스를 사용해 고정 시드의 50,000개 원시 연산을 재생합니다. 키 갱신, 값·조건 변경, 성공 및 실패 조회, 키 삭제, 전체 조회가 포함됩니다. 순서가 보장되지 않는 결과는 정렬한 뒤 반환 건수와 데이터가 들어 있는 두 기록 파일을 바이트 단위로 대조합니다.
+동일한 정적 코드를 생성해 일치 여부를 확인하고, 같은 C++17 시험 클라이언트를 각 라이브러리에 연결합니다. 먼저 두 토픽과 네 개의 조건 인덱스를 사용해 고정 시드의 50,000개 원시 연산을 재생합니다. 키 갱신, 값·조건 변경, 성공 및 실패 조회, 키 삭제, 전체 조회가 포함됩니다. 순서가 보장되지 않는 결과는 정렬한 뒤 반환 건수와 데이터가 들어 있는 세 기록 파일을 바이트 단위로 대조합니다. 두 독립형 버전을 별도 프로세스로 실행해 리비전 1의 데이터를 새 프로그램이 읽고 수정·삭제하는지, 리비전 2의 매핑을 구형 프로그램이 변경 없이 거부하는지도 검증합니다.
 
-성능 비교는 같은 러너에서 두 프로세스를 순차 실행합니다. 다섯 회차에 걸쳐 실행 순서를 교대하며 각 프로세스는 새 128 MiB 세그먼트를 엽니다. 기존 60 MiB 기본 시험과 달리 양쪽 모두 10만 건과 인덱스를 담을 여유를 둡니다. 크기와 건수는 [독립형 시험](INDEPENDENT_BUILD.md)과 같습니다. 사용한 컴파일러와 저장소 내부 동작, 직렬화와 결과 복원 비용이 반영된 **버전별 공개 API** 시간입니다. 저장 엔진만의 차이로 단정할 수 없습니다.
+성능 비교는 같은 러너에서 세 프로그램을 순차 실행합니다. 다섯 회차에 걸쳐 실행 순서를 교대하며 각 프로세스는 새 128 MiB 세그먼트를 엽니다. 기존 60 MiB 기본 시험과 달리 세 버전 모두 10만 건과 인덱스를 담을 여유를 둡니다. 크기와 건수는 [독립형 시험](INDEPENDENT_BUILD.md)과 같습니다. 사용한 컴파일러와 저장소 내부 동작, 직렬화와 결과 복원 비용이 반영된 **버전별 공개 API** 시간입니다. 저장 엔진만의 차이로 단정할 수 없습니다.
 
 - 공통 지표는 빈 토픽에 삽입, 복합 키 조회, `zone` 조건으로 4건 조회, 복합 키 삭제입니다. 기존 API에 직접 조건 삭제가 없어 해당 칸은 비워 둡니다. 독립형의 조건 삭제는 별도 재삽입 후 측정합니다.
 - 예열 때 모든 키와 조건의 실제 조회 결과를 기대하는 CDR 바이트와 비교합니다. 매 주기마다 삽입·삭제 결과 건수, 삭제 후 조회 실패, 여유 공간 복구를 확인합니다. Boost의 해시 버킷은 삭제 후 유지되므로 예열 직후의 빈 상태를 회수 기준으로 둡니다.
 - `used_bytes`는 각 회차 예열 후 첫 삽입 묶음이 소비한 추가 공유메모리입니다. 이미 할당된 버킷과 초기 인덱스, 프로세스의 힙 공간은 빠져 있으므로 전체 메모리 사용량과 다릅니다.
-- 표의 시간 변화율은 (독립형 시간 ÷ Boost 시간 − 1) × 100입니다. 양수는 시간 증가를 나타냅니다. 성능 수치에는 합격 기준을 두지 않습니다. 원시 연산 결과가 다르거나 유효한 측정치가 누락되면 작업이 실패합니다.
+- 각 표의 시간 변화율은 (현재 시간 ÷ 해당 기준 버전 시간 − 1) × 100입니다. 양수는 시간 증가를 나타냅니다. 성능 수치에는 합격 기준을 두지 않습니다. 원시 연산 결과가 다르거나 유효한 측정치가 누락되면 작업이 실패합니다.
 
-같은 버전의 이전 소스와 Boost 헤더가 로컬에 있으면 다음과 같이 재현할 수 있습니다. Windows에서는 두 구성 명령에 `-G "Visual Studio 17 2022" -A x64`를 추가하고 Python 실행 파일 이름을 환경에 맞춥니다.
+두 기준 커밋의 소스와 Boost 헤더가 로컬에 있으면 다음과 같이 재현할 수 있습니다. Windows에서는 두 구성 명령에 `-G "Visual Studio 17 2022" -A x64`를 추가하고 Python 실행 파일 이름을 환경에 맞춥니다.
 
 ```sh
 cmake -S tests/compare -B build/boost -DCMAKE_BUILD_TYPE=Release \
   -DDSS_REFERENCE_SOURCE=../DynamicType-original -DDSS_REFERENCE_HEADERS=../boost_1_87_0
+cmake -S tests/compare -B build/previous -DCMAKE_BUILD_TYPE=Release -DDSS_PREVIOUS_SOURCE=../DynamicType-previous
 cmake -S tests/compare -B build/native -DCMAKE_BUILD_TYPE=Release
 cmake --build build/boost --config Release --parallel 2
+cmake --build build/previous --config Release --parallel 2
 cmake --build build/native --config Release --parallel 2
-python3 tools/run_comparison.py build/boost build/native results
-python3 tools/compare_sizes.py results/boost-raw.csv results/native-raw.csv results/comparison.csv results/comparison.md
+python3 tools/run_comparison.py build/boost build/native results --previous build/previous
+python3 tools/compare_sizes.py results/boost-raw.csv results/native-raw.csv results/comparison.csv results/comparison.md --previous results/previous-raw.csv
 ```

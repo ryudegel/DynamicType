@@ -101,6 +101,7 @@ private:
 
     Mapping mapping_{};
     bool ready_{false};
+    bool packed_{false};
     Id pages_{0U};
     Id buckets_{0U};
     std::size_t base_{0U};
@@ -115,6 +116,10 @@ private:
     Id bucketOf(Input topic, Input field) const;
     Query query(const std::string& topic, std::size_t column, Input value) const;
     std::size_t address(Id page) const;
+    std::size_t payload(Id page) const;
+    Id span(Id page) const;
+    void setSpan(Id page, Id count);
+    std::size_t capacity(Id page) const;
     std::size_t bucketAddress(std::size_t column, Id bucket) const;
     Id readId(std::size_t address) const;
     void writeId(std::size_t address, Id value);
@@ -127,12 +132,13 @@ private:
     void recover();
     void rebuild(bool published);
     void claim(Id page, const Row& row);
-    Id allocate();
+    Id allocate(std::size_t& remaining);
     void release(Id head);
     void addIndexes(Id page, Row& row);
     void removeIndexes(Id page, const Row& row);
     void advance(Cursor& cursor, std::size_t size) const;
-    void put(Cursor& cursor, Input input);
+    void put(Cursor& cursor, Input input, std::size_t& remaining);
+    std::size_t readable(Cursor& cursor) const;
     bool equal(Cursor& cursor, Input input) const;
     Bytes body(Id page, const Row& row) const;
     bool matches(Id page, const Row& row, const Query& request) const;

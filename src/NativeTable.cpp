@@ -17,11 +17,16 @@ namespace {
 constexpr std::size_t phaseOffset{0U};
 constexpr std::size_t freeHead{4U};
 constexpr std::size_t freeCount{8U};
+// Revision 2 separates short runs so a large write need not consume a
+// long chain of recently freed single-page rows while a large hole exists.
+constexpr std::size_t smallHead{12U};
+constexpr std::uint32_t largeRun{64U};
 constexpr std::size_t signatureOffset{16U};
 constexpr std::size_t headerSize{64U};
 constexpr std::size_t nextOffset{4U};
 constexpr std::uint32_t format{0x44535332U};
-constexpr std::uint32_t revision{1U};
+constexpr std::uint32_t legacyRevision{1U};
+constexpr std::uint32_t revision{2U};
 
 struct Signature final {
     std::uint64_t bytes;
@@ -123,6 +128,7 @@ void Table::open(const std::string& name, const std::size_t size)
     const Signature expected{size, format, revision, static_cast<Id>(sizeof(Row)),
                              pages_, buckets_, static_cast<Id>(pageSize)};
     mapping_.open(name, size);
+    packed_ = true;
     if (mapping_.created()) {
         // Newly mapped pages are zeroed by the kernel. Publish only after
         // the allocator and all index heads are initialized.
@@ -132,9 +138,11 @@ void Table::open(const std::string& name, const std::size_t size)
         Signature actual{};
         static_cast<void>(std::memcpy(&actual, &mapping_.data()[signatureOffset], sizeof(actual)));
         require((actual.bytes == expected.bytes) && (actual.magic == expected.magic) &&
-                (actual.version == expected.version) && (actual.rowSize == expected.rowSize) &&
+                ((actual.version == expected.version) || (actual.version == legacyRevision)) &&
+                (actual.rowSize == expected.rowSize) &&
                 (actual.pages == expected.pages) && (actual.buckets == expected.buckets) &&
                 (actual.granularity == expected.granularity));
+        packed_ = (actual.version == revision);
     }
     ready_ = true;
     recover();
@@ -143,7 +151,50 @@ void Table::open(const std::string& name, const std::size_t size)
 std::size_t Table::address(const Id page) const
 {
     require((page > 0U) && (page <= pages_));
-    return base_ + (static_cast<std::size_t>(page - 1U) * pageSize);
+    return base_ + (static_cast<std::size_t>(page - 1U) * (packed_ ? prefix : pageSize));
+}
+
+// Revision 1 interleaves each page header and its data. Revision 2 groups
+// headers first, so adjacent pages can be copied as one contiguous extent.
+std::size_t Table::payload(const Id page) const
+{
+    if (!packed_) {
+        return address(page) + prefix;
+    }
+    require((page > 0U) && (page <= pages_));
+    return base_ + (static_cast<std::size_t>(pages_) * prefix) +
+           (static_cast<std::size_t>(page - 1U) * (pageSize - prefix));
+}
+
+// At most 2^32-1 bytes / 256 bytes per page. The unused three bytes between
+// the state and next link therefore hold every possible extent length.
+Table::Id Table::span(const Id page) const
+{
+    if (!packed_) {
+        return 1U;
+    }
+    const auto offset{address(page)};
+    const auto* const data{mapping_.data()};
+    const Id n{static_cast<Id>(data[offset + 1U]) |
+               (static_cast<Id>(data[offset + 2U]) << 8U) |
+               (static_cast<Id>(data[offset + 3U]) << 16U)};
+    require((n > 0U) && (n <= (pages_ - page + 1U)));
+    return n;
+}
+
+void Table::setSpan(const Id page, const Id count)
+{
+    const auto offset{address(page)};
+    require((count > 0U) && (count <= (pages_ - page + 1U)));
+    auto* const data{mapping_.data()};
+    data[offset + 1U] = static_cast<std::uint8_t>(count & 255U);
+    data[offset + 2U] = static_cast<std::uint8_t>((count >> 8U) & 255U);
+    data[offset + 3U] = static_cast<std::uint8_t>((count >> 16U) & 255U);
+}
+
+std::size_t Table::capacity(const Id page) const
+{
+    return static_cast<std::size_t>(span(page)) * (pageSize - prefix);
 }
 
 std::size_t Table::bucketAddress(const std::size_t column, const Id bucket) const
@@ -196,7 +247,7 @@ void Table::phase(const Phase value) noexcept
 Table::Row Table::readRow(const Id page) const
 {
     Row result{};
-    static_cast<void>(std::memcpy(&result, &mapping_.data()[address(page) + prefix], sizeof(result)));
+    static_cast<void>(std::memcpy(&result, &mapping_.data()[payload(page)], sizeof(result)));
     require((result.conditionCount <= 4U) && (result.isSchema <= 1U));
     require((result.lengths.at(topicField) > 0U) &&
             (length(result) <= (static_cast<std::size_t>(pages_) * (pageSize - prefix))));
@@ -206,7 +257,7 @@ Table::Row Table::readRow(const Id page) const
 void Table::writeLinks(const Id page, const Row& row)
 {
     // Never rewrite immutable lengths or payload while changing indexes.
-    const std::size_t offset{address(page) + prefix + offsetof(Row, links)};
+    const std::size_t offset{payload(page) + offsetof(Row, links)};
     static_cast<void>(std::memcpy(&mapping_.data()[offset], &row.links, sizeof(row.links)));
 }
 
@@ -238,15 +289,21 @@ void Table::recover()
 
 void Table::claim(const Id page, const Row& row)
 {
-    const std::size_t count{needed(length(row))};
-    require(count <= pages_);
+    std::size_t remaining{needed(length(row))};
     Id current{page};
-    for (std::size_t i{1U}; i < count; ++i) {
+    while (remaining != 0U) {
+        const Id n{span(current)};
+        require(n <= remaining);
+        // Interior states are derived only during recovery. Reject overlap
+        // with any other row head or a previously claimed range.
+        for (Id i{(current == page) ? 1U : 0U}; i < n; ++i) {
+            require(state(current + i) == State::Free);
+            mark(current + i, State::Tail);
+        }
+        remaining -= n;
         current = nextPage(current);
-        require(state(current) == State::Free);
-        mark(current, State::Tail);
+        require((remaining == 0U) ? (current == 0U) : ((current != 0U) && (current != page)));
     }
-    require(nextPage(current) == 0U);
 }
 
 void Table::rebuild(const bool published)
@@ -272,28 +329,69 @@ void Table::rebuild(const bool published)
     interruptAt("rebuild");
 #endif
     Id free{0U};
+    Id small{0U};
     Id count{0U};
     for (Id i{pages_}; i > 0U; --i) {
         if (state(i) == State::Free) {
-            writeId(address(i) + nextOffset, free);
-            free = i;
-            ++count;
+            const Id last{i};
+            if (packed_) {
+                while ((i > 1U) && (state(i - 1U) == State::Free)) {
+                    --i;
+                }
+                setSpan(i, last - i + 1U);
+            }
+            const Id n{last - i + 1U};
+            Id& list{(packed_ && (n < largeRun)) ? small : free};
+            writeId(address(i) + nextOffset, list);
+            list = i;
+            count += n;
         }
     }
     writeId(freeHead, free);
     writeId(freeCount, count);
+    if (packed_) {
+        writeId(smallHead, small);
+    }
     phase(Phase::Clean);
 }
 
-Table::Id Table::allocate()
+Table::Id Table::allocate(std::size_t& remaining)
 {
     const Id count{readId(freeCount)};
-    const Id page{readId(freeHead)};
-    require((count > 0U) && (count <= pages_) && (state(page) == State::Free));
-    writeId(freeHead, nextPage(page));
-    writeId(freeCount, count - 1U);
+    auto list{(packed_ && (remaining < largeRun)) ? smallHead : freeHead};
+    Id page{readId(list)};
+    if (packed_ && (page == 0U)) {
+        list = (list == smallHead) ? freeHead : smallHead;
+        page = readId(list);
+    }
+    require((remaining > 0U) && (remaining <= count) && (count <= pages_) &&
+            (state(page) == State::Free));
+    const Id n{span(page)};
+    require(n <= count);
+    const Id take{std::min(n, static_cast<Id>(remaining))};
+    writeId(list, nextPage(page));
+    if (take != n) {
+        const Id rest{page + take};
+        // Interior pages are never live heads. After recovery they may
+        // still carry a derived Tail tag from their previous owner.
+        const State tag{state(rest)};
+        require((tag == State::Free) || (tag == State::Tail));
+        mark(rest, State::Free);
+        setSpan(rest, n - take);
+        const auto restList{((n - take) < largeRun) ? smallHead : freeHead};
+        writeId(address(rest) + nextOffset, readId(restList));
+        writeId(restList, rest);
+        setSpan(page, take);
+    }
+    writeId(freeCount, count - take);
     mark(page, State::Tail);
     writeId(address(page) + nextOffset, 0U);
+    remaining -= take;
+#if defined(DSS_NATIVE_FAULT_TEST)
+    if (take > 1U) {
+        interruptAt("chain");
+    }
+#endif
     return page;
 }
 
@@ -301,18 +399,35 @@ void Table::release(const Id head)
 {
     Id current{head};
     Id count{readId(freeCount)};
-    Id free{readId(freeHead)};
     while (current != 0U) {
         require((count < pages_) && (state(current) ==
             ((current == head) ? State::Retiring : State::Tail)));
+        const Id n{span(current)};
+        require(n <= (pages_ - count));
         const Id next{nextPage(current)};
         mark(current, State::Free);
-        writeId(address(current) + nextOffset, free);
-        free = current;
+        // Only extent heads can own rows. Never touch the payload or
+        // iterate over interior pages on the ordinary release path.
+        const auto list{(packed_ && (n < largeRun)) ? smallHead : freeHead};
+        const Id free{readId(list)};
+        if (packed_ && (free != 0U) && ((current + n) == free)) {
+            require(state(free) == State::Free);
+            const Id merged{n + span(free)};
+            writeId(list, nextPage(free));
+            setSpan(current, merged);
+            const auto dest{(merged < largeRun) ? smallHead : freeHead};
+            writeId(address(current) + nextOffset, readId(dest));
+            writeId(dest, current);
+        } else {
+            writeId(address(current) + nextOffset, free);
+            writeId(list, current);
+        }
         current = next;
-        ++count;
+        count += n;
+#if defined(DSS_NATIVE_FAULT_TEST)
+        interruptAt("release");
+#endif
     }
-    writeId(freeHead, free);
     writeId(freeCount, count);
 }
 
@@ -392,36 +507,46 @@ void Table::removeIndexes(const Id page, const Row& row)
     }
 }
 
+std::size_t Table::readable(Cursor& cursor) const
+{
+    std::size_t limit{capacity(cursor.page)};
+    require(cursor.offset <= limit);
+    if (cursor.offset == limit) {
+        cursor.page = nextPage(cursor.page);
+        require(state(cursor.page) == State::Tail);
+        cursor.offset = 0U;
+        limit = capacity(cursor.page);
+    }
+    return limit - cursor.offset;
+}
+
 void Table::advance(Cursor& cursor, const std::size_t size) const
 {
     std::size_t remaining{size};
     while (remaining > 0U) {
-        require((cursor.offset >= prefix) && (cursor.offset <= pageSize));
-        if (cursor.offset == pageSize) {
-            cursor.page = nextPage(cursor.page);
-            require(state(cursor.page) == State::Tail);
-            cursor.offset = prefix;
-        }
-        const auto n{std::min(remaining, pageSize - cursor.offset)};
+        const auto n{std::min(remaining, readable(cursor))};
         cursor.offset += n;
         remaining -= n;
     }
 }
 
-void Table::put(Cursor& cursor, const Input input)
+void Table::put(Cursor& cursor, const Input input, std::size_t& remaining)
 {
     std::size_t done{0U};
     while (done < input.size) {
-        if (cursor.offset == pageSize) {
-            const Id next{allocate()};
+        std::size_t limit{capacity(cursor.page)};
+        require(cursor.offset <= limit);
+        if (cursor.offset == limit) {
+            const Id next{allocate(remaining)};
             writeId(address(cursor.page) + nextOffset, next);
-            cursor = {next, prefix};
+            cursor = {next, 0U};
+            limit = capacity(next);
 #if defined(DSS_NATIVE_FAULT_TEST)
-            interruptAt("chain");
+            interruptAt("linked");
 #endif
         }
-        const auto n{std::min(input.size - done, pageSize - cursor.offset)};
-        static_cast<void>(std::memcpy(&mapping_.data()[address(cursor.page) + cursor.offset], input.address(done), n));
+        const auto n{std::min(input.size - done, limit - cursor.offset)};
+        static_cast<void>(std::memcpy(&mapping_.data()[payload(cursor.page) + cursor.offset], input.address(done), n));
         cursor.offset += n;
         done += n;
     }
@@ -432,13 +557,8 @@ bool Table::equal(Cursor& cursor, const Input input) const
     bool same{true};
     std::size_t done{0U};
     while (same && (done < input.size)) {
-        if (cursor.offset == pageSize) {
-            cursor.page = nextPage(cursor.page);
-            require(state(cursor.page) == State::Tail);
-            cursor.offset = prefix;
-        }
-        const auto n{std::min(input.size - done, pageSize - cursor.offset)};
-        same = (std::memcmp(&mapping_.data()[address(cursor.page) + cursor.offset], input.address(done), n) == 0);
+        const auto n{std::min(input.size - done, readable(cursor))};
+        same = (std::memcmp(&mapping_.data()[payload(cursor.page) + cursor.offset], input.address(done), n) == 0);
         cursor.offset += n;
         done += n;
     }
@@ -447,21 +567,17 @@ bool Table::equal(Cursor& cursor, const Input input) const
 
 Bytes Table::body(const Id page, const Row& row) const
 {
-    Cursor cursor{page, prefix + sizeof(Row)};
+    Cursor cursor{page, sizeof(Row)};
     const std::size_t size{row.lengths.at(bodyField)};
     advance(cursor, length(row) - sizeof(Row) - size);
-    Bytes result(size);
-    std::size_t done{0U};
-    while (done < size) {
-        if (cursor.offset == pageSize) {
-            cursor.page = nextPage(cursor.page);
-            require(state(cursor.page) == State::Tail);
-            cursor.offset = prefix;
-        }
-        const auto n{std::min(size - done, pageSize - cursor.offset)};
-        static_cast<void>(std::memcpy(&result.at(done), &mapping_.data()[address(cursor.page) + cursor.offset], n));
+    Bytes result{};
+    result.reserve(size);
+    while (result.size() < size) {
+        const auto n{std::min(size - result.size(), readable(cursor))};
+        const auto offset{payload(cursor.page) + cursor.offset};
+        const auto* const data{mapping_.data()};
+        static_cast<void>(result.insert(result.end(), &data[offset], &data[offset + n]));
         cursor.offset += n;
-        done += n;
     }
     return result;
 }
@@ -470,7 +586,7 @@ bool Table::matches(const Id page, const Row& row, const Query& request) const
 {
     require((state(page) == State::Live) && indexed(row, request.column) &&
             (row.buckets.at(request.column) == request.bucket));
-    Cursor cursor{page, prefix + sizeof(Row)};
+    Cursor cursor{page, sizeof(Row)};
     bool same{row.lengths.at(topicField) == request.topic.size};
     if (same) {
         same = equal(cursor, request.topic);
@@ -508,12 +624,14 @@ Table::Id Table::find(const Query& request) const
 
 Table::Id Table::stage(const Row& row, const Inputs& input)
 {
-    const Id page{allocate()};
-    Cursor cursor{page, prefix + sizeof(Row)};
-    static_cast<void>(std::memcpy(&mapping_.data()[address(page) + prefix], &row, sizeof(row)));
+    std::size_t remaining{needed(length(row))};
+    const Id page{allocate(remaining)};
+    Cursor cursor{page, sizeof(Row)};
+    static_cast<void>(std::memcpy(&mapping_.data()[payload(page)], &row, sizeof(row)));
     for (const Input field : input) {
-        put(cursor, field);
+        put(cursor, field, remaining);
     }
+    require(remaining == 0U);
     mark(page, State::Adding);
     return page;
 }
@@ -521,7 +639,7 @@ Table::Id Table::stage(const Row& row, const Inputs& input)
 void Table::retire(const Id page, const Row& row, const Id previous)
 {
     mark(page, State::Retiring);
-    writeId(address(page) + prefix + offsetof(Row, retiredNext), previous);
+    writeId(payload(page) + offsetof(Row, retiredNext), previous);
     removeIndexes(page, row);
 }
 
@@ -541,7 +659,7 @@ void Table::commit(const Id added, const Id removed)
     Id released{0U};
     while (pending != 0U) {
         require(released < pages_);
-        const Id next{readId(address(pending) + prefix + offsetof(Row, retiredNext))};
+        const Id next{readId(payload(pending) + offsetof(Row, retiredNext))};
         release(pending);
         pending = next;
         ++released;
@@ -590,7 +708,7 @@ bool Table::registerSchema(const std::string& topic, const Schema& value)
             return true;
         }
         if (old.schemaHash != 0U) {
-            Cursor cursor{existing, prefix + sizeof(Row)};
+            Cursor cursor{existing, sizeof(Row)};
             advance(cursor, old.lengths.at(topicField));
             if ((old.schemaHash != value.hash) || (old.schemaKeys != value.keys) ||
                 (old.conditionCount != value.conditions) ||

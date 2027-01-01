@@ -160,6 +160,53 @@ void check_interop(int domain, Store& store, const DSS::CTypeRegistry& registry)
             obtained.to_cdr_buffer() == second.to_cdr_buffer(), "topic isolation");
 }
 
+void check_schema_cache(int domain, Store& store, const DSS::CTypeRegistry& registry) {
+    // Same bytes, keys, names and condition slots. Only one field name differs.
+    DSS::CTypeRegistry alternate;
+    require(alternate.load_idl_string(
+        "@annotation cond {}; @final struct Sensor { @key long site_id; @key long sensor_id;"
+        " @cond long zone; @cond long state; long other; sequence<octet> payload; };"),
+        "load alternate Sensor");
+    Store peer(domain, capacity, alternate);
+    const Sensor row{1, 2, 3, 4, 5, {6U}};
+    const auto bytes = row.to_cdr_buffer();
+    auto key = DSS::CDynamicInstance::create(registry, "Sensor");
+    auto output = DSS::CDynamicInstance::create(registry, "Sensor");
+    auto foreign = DSS::CDynamicInstance::create(alternate, "Sensor");
+    require(key && output && foreign && key->from_cdr_buffer(bytes) && foreign->from_cdr_buffer(bytes),
+            "probe setup");
+    require(store.upsert("Telemetry", *key) == bytes && store.find_by_key("Telemetry", *key, *output),
+            "prime registered schema");
+    require(!store.find_by_key("Telemetry", *key, *foreign) &&
+            !store.find_by_key("Telemetry", *foreign, *output) &&
+            !store.erase_by_key("Telemetry", *foreign) && store.upsert("Telemetry", *foreign).empty() &&
+            store.erase_by_key("Telemetry", *key), "registry identity bypassed schema verification");
+
+    require(store.ensure_topic("Late") && store.upsert_static("Late", row) == bytes &&
+            store.find_by_key("Late", *key, *output), "read unregistered topic");
+    require(peer.register_topic_type("Late", "Sensor") &&
+            !store.find_by_key("Late", *key, *output) && !store.erase_by_key("Late", *key) &&
+            !store.register_topic_type("Late", "Sensor") && store.upsert("Late", *key).empty() &&
+            peer.erase_by_key("Late", *foreign), "miss cached across late registration");
+}
+
+void check_hash_refresh() {
+    DSS::CTypeRegistry registry;
+    DSS::MemberDescriptor field;
+    field.name = "item";
+    field.kind = DSS::FieldKind::STRUCT;
+    field.non_basic_type_name = "Item";
+    require(registry.create_struct("Envelope") && registry.add_member("Envelope", field) &&
+            registry.freeze_type("Envelope"), "freeze forward reference");
+    const auto initial = registry.compute_type_hash("Envelope");
+    require(initial != 0U && registry.compute_type_hash("::Envelope") == initial,
+            "canonical hash");
+    require(registry.load_idl_string("struct Item { long id; };"), "resolve late reference");
+    const auto resolved = registry.compute_type_hash("Envelope");
+    require(resolved != initial && registry.add_member("Item", "tag", DSS::FieldKind::INT32) &&
+            registry.compute_type_hash("Envelope") != resolved, "cached a stale dependency");
+}
+
 void check_capacity(Store& store) {
     const std::string topic{"Capacity"};
     const Bytes key{0x00U, 0x80U, 0x00U};
@@ -296,6 +343,8 @@ int main(int argc, char* argv[]) {
             Store store(domain.id, capacity, registry);
             check_schema(domain.id, store, registry);
             check_interop(domain.id, store, registry);
+            check_schema_cache(domain.id, store, registry);
+            check_hash_refresh();
             check_capacity(store);
             check_parallel(argv[0], domain.id, store);
             std::cout << "PASS  schema, static/dynamic, composite keys, condition indexes, "

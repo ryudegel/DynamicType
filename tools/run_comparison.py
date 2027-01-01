@@ -1,4 +1,4 @@
-"""Run both release builds on one host and compare deterministic replay results."""
+"""Run release builds on one host and compare deterministic replay results."""
 import csv
 import filecmp
 import os
@@ -11,6 +11,22 @@ from size_summary import ROUNDS
 
 EXE = ".exe" if os.name == "nt" else ""
 IDL = Path(__file__).resolve().parents[1] / "tests" / "Sensor.idl"
+
+
+def check_compatibility(dirs: dict) -> None:
+    old, new = (dirs[name] / "bin" / ("compat" + EXE) for name in ("previous", "native"))
+    for creator, mode, peer, action in ((old, "hold-v1", new, "update"),
+                                        (new, "hold-v2", old, "reject")):
+        with subprocess.Popen([creator, mode], text=True, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE) as owner:
+            domain = owner.stdout.readline().strip()
+            if not domain.isdecimal():
+                raise ValueError(f"{mode} did not publish a domain")
+            subprocess.run([peer, action, domain], check=True, timeout=60)
+            owner.stdin.write("verify\n")
+            owner.stdin.flush()
+            if owner.wait(timeout=60) != 0:
+                raise ValueError(f"{mode} verification failed")
 
 
 def compare_replay(dirs: dict, output: Path) -> None:
@@ -26,22 +42,30 @@ def compare_replay(dirs: dict, output: Path) -> None:
             if not trace.stat().st_size or "PASS 50000 operations" not in log:
                 raise ValueError(f"Incomplete replay for {name}")
             traces.append(trace)
-        if not filecmp.cmp(*traces, shallow=False):
+        if not all(filecmp.cmp(traces[0], trace, shallow=False) for trace in traces[1:]):
             raise ValueError("Different canonical replay results")
-        summary = f"Identical replay: 50000 operations, {traces[0].stat().st_size} bytes"
+        summary = f"Identical replay: 50000 operations, {traces[0].stat().st_size} bytes ({', '.join(dirs)})"
+        if "previous" in dirs:
+            check_compatibility(dirs)
+            summary += "\n\nPASS native compatibility: v2 updates v1, v1 rejects v2 without changes"
         print(summary)
         (output / "replay.txt").write_text(summary + "\n", encoding="utf-8")
 
 
 def paired(dirs: dict, output: Path) -> None:
-    if (dirs["boost"] / "Sensor.hpp").read_bytes() != (dirs["native"] / "Sensor.hpp").read_bytes():
+    if len({(root / "Sensor.hpp").read_bytes() for root in dirs.values()}) != 1:
         raise ValueError("Different generated Sensor headers")
     compare_replay(dirs, output)
     with TemporaryDirectory(dir=output) as temp:
         part = Path(temp) / "round.csv"
+        names = list(dirs)
         for trial in range(1, ROUNDS + 1):
+            # Reverse each pair of trials. With three builds also rotate
+            # pairs, so each build runs first, second and third at least once.
+            offset = ((trial - 1) // 2) % len(names) if len(names) > 2 else 0
+            order = names[offset:] + names[:offset]
             # Each invocation starts with a fresh domain, registration and warmup.
-            for name in dirs if trial % 2 else reversed(dirs):
+            for name in order if trial % 2 else reversed(order):
                 print(f"Round {trial}/{ROUNDS} {name}", flush=True)
                 subprocess.run([dirs[name] / "bin" / ("typed" + EXE), IDL, part, str(trial)], check=True)
                 with part.open(encoding="utf-8", newline="") as stream:
@@ -62,8 +86,12 @@ if __name__ == "__main__":
     parser.add_argument("boost", type=Path)
     parser.add_argument("native", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--previous", type=Path, help="Optional pre-optimization native build")
     args = parser.parse_args()
-    if args.boost.resolve() == args.native.resolve():
-        parser.error("Separate Boost and native build trees are required")
+    roots = {"boost": args.boost.resolve(), "native": args.native.resolve()}
+    if args.previous:
+        roots["previous"] = args.previous.resolve()
+    if len(set(roots.values())) != len(roots):
+        parser.error("Separate build trees are required")
     args.output.mkdir(exist_ok=True, parents=True)
-    paired({"boost": args.boost.resolve(), "native": args.native.resolve()}, args.output.resolve())
+    paired(roots, args.output.resolve())

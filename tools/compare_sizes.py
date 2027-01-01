@@ -1,4 +1,4 @@
-"""Compare paired Boost and native shared-memory benchmarks from one runner."""
+"""Compare the current shared-memory benchmark with baselines on one runner."""
 import csv
 from argparse import ArgumentParser
 from math import isfinite
@@ -48,31 +48,34 @@ def summarize(path: Path, backend: str) -> dict:
     return result
 
 
-def markdown(boost: dict, native: dict) -> str:
+def markdown(reference: dict, native: dict, backend: str) -> str:
+    baseline = {"boost": "기존 Boost", "previous": "최적화 전 독립형"}[backend]
     lines = [
-        "## 기존 Boost와 독립형 공유메모리 비교",
+        f"## {baseline} 대비 현재 독립형 공유메모리 성능",
         "",
         f"같은 러너에서 예열 후 {ROUNDS}회 측정한 회차별 평균의 중앙값입니다.",
-        "각 칸은 **Boost → 독립형 (시간 변화율)** 순서이며 단위는 **µs/호출**입니다.",
+        f"각 칸은 **{baseline} → 현재 독립형 (시간 변화율)** 순서이며 단위는 **µs/호출**입니다.",
         "양수는 처리 시간이 늘었음을 뜻합니다. 러너 부하에 따라 수치가 달라질 수 있습니다.",
         "",
         "키 검색·삭제는 호출당 1건, `@cond` 검색·삭제는 4건을 처리합니다.",
-        "기존 Boost 버전에는 조건으로 직접 삭제하는 API가 없어 독립형의 시간만 표시합니다.",
         "CSV의 `used_bytes`는 예열 후 첫 삽입 묶음 전후의 여유 공간 차이입니다. 유지된 버킷이나 고정 인덱스는 제외합니다.",
     ]
+    if backend == "boost":
+        lines.append("기존 Boost에는 조건으로 직접 삭제하는 API가 없어 독립형의 시간만 표시합니다.")
     for api, name in APIS.items():
         for sweep, title, column in [("size", "32건 고정", "CDR (B)"),
                                      ("count", "CDR 256 B 고정", "건수")]:
             lines.extend(["", f"### {name} 타입 · {title}", "",
                           f"| {column} | 삽입 | 키 검색 | `@cond` 검색 | 키 삭제 | `@cond` 삭제 |",
                           "| ---: | ---: | ---: | ---: | ---: | ---: |"])
-            for key, old in boost.items():
+            for key, old in reference.items():
                 if key[:2] == (sweep, api):
                     new = native[key]
                     x = key[2] if sweep == "size" else key[3]
                     pairs = [f"{a / 1000:.3f} → {b / 1000:.3f} ({b / a - 1:+.1%})"
-                             for a, b in zip(old[1:5], new[1:5])]
-                    lines.append(f"| {x:,} | {' | '.join(pairs)} | {new[5] / 1000:.3f} |")
+                             if a is not None else f"{b / 1000:.3f}"
+                             for a, b in zip(old[1:6], new[1:6])]
+                    lines.append(f"| {x:,} | {' | '.join(pairs)} |")
     return "\n".join(lines) + "\n"
 
 
@@ -80,22 +83,24 @@ def main() -> None:
     parser = ArgumentParser(description=__doc__)
     for name in ("boost", "native", "comparison", "markdown"):
         parser.add_argument(name, type=Path)
+    parser.add_argument("--previous", type=Path, help="Optional pre-optimization native samples")
     args = parser.parse_args()
+    baselines = ("boost", "previous") if args.previous else ("boost",)
     try:
-        boost = summarize(args.boost, "boost")
-        native = summarize(args.native, "native")
+        reports = {name: summarize(getattr(args, name), name) for name in (*baselines, "native")}
     except (ValueError, csv.Error) as error:
         parser.error(str(error))
-    for key in boost:
-        if boost[key][0] != native[key][0]:
-            parser.error(f"Boost and native cycles differ for {key}")
+    for key in reports["native"]:
+        if len({results[key][0] for results in reports.values()}) != 1:
+            parser.error(f"Cycles differ for {key}")
     with args.comparison.open("w", encoding="utf-8", newline="") as out:
         writer = csv.writer(out, lineterminator="\n")
         writer.writerow(["backend"] + KEY + ["rounds", "cycles"] + METRICS + ["used_bytes"])
-        for backend, results in (("boost", boost), ("native", native)):
+        for backend, results in reports.items():
             for key, values in results.items():
                 writer.writerow([backend, *key, ROUNDS, *values])
-    args.markdown.write_text(markdown(boost, native), encoding="utf-8")
+    text = "\n".join(markdown(reports[name], reports["native"], name) for name in baselines)
+    args.markdown.write_text(text, encoding="utf-8")
     for line in args.comparison.read_text(encoding="utf-8").splitlines():
         print(f"DSS_COMPARE,{line}")
 

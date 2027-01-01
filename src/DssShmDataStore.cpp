@@ -5,6 +5,7 @@
 
 #include <limits>
 #include <stdexcept>
+#include <unordered_map>
 #include <utility>
 
 namespace DSS {
@@ -47,6 +48,9 @@ struct DssDomainShmStore::Impl final {
     const CdrProfile profile;
     CShmRobustMutex mutex;
     Table table{};
+    // Accessed only under the domain mutex. Cache committed, immutable metadata
+    // by value, never a caller's registry or its borrowed descriptor address.
+    std::unordered_map<std::string, Schema> registered{};
 
     Impl(const int domain, const std::size_t bytes, const CTypeRegistry* const types,
          const CdrProfile wire)
@@ -56,8 +60,27 @@ struct DssDomainShmStore::Impl final {
         table.open(name, bytes);
     }
 
-    // Unregistered static topics are permitted. Once registered the name,
-    // type hash and layout metadata are immutable for the segment's lifetime.
+    static bool matches(const Schema& actual, const Schema& stored) noexcept
+    {
+        return (actual.hash == stored.hash) && (actual.keys == stored.keys) &&
+               (actual.conditions == stored.conditions) && (actual.type == stored.type);
+    }
+
+    bool bind(const std::string& topic, const Schema& value)
+    {
+        const auto known{registered.find(topic)};
+        if (known != registered.end()) {
+            return matches(value, known->second);
+        }
+        if (!table.registerSchema(topic, value)) {
+            return false;
+        }
+        static_cast<void>(registered.emplace(topic, value));
+        return true;
+    }
+
+    // Unregistered static topics are permitted. Never cache a miss or a
+    // placeholder, since another process can register a schema later.
     bool compatible(const std::string& topic, const CTypeRegistry* const types,
                     const std::string& type)
     {
@@ -68,18 +91,17 @@ struct DssDomainShmStore::Impl final {
         if (descriptor == nullptr) {
             return false;
         }
-        Schema stored{};
-        if (!table.schema(topic, stored)) {
-            return true;
+        auto known{registered.find(topic)};
+        if (known == registered.end()) {
+            Schema stored{};
+            if (!table.schema(topic, stored)) {
+                return true;
+            }
+            known = registered.emplace(topic, std::move(stored)).first;
         }
         Schema actual{};
-        const bool ok{describe(*types, *descriptor, actual) &&
-                      (actual.type == stored.type) && (actual.hash == stored.hash) &&
-                      (actual.keys == stored.keys) && (actual.conditions == stored.conditions)};
-        if (ok && (!types->is_type_frozen(type))) {
-            return types->freeze_type(type);
-        }
-        return ok;
+        return describe(*types, *descriptor, actual) && matches(actual, known->second) &&
+               types->freeze_type(descriptor->fq_name);
     }
 
     Instances collect(const std::string& topic, const std::string& type,
@@ -168,11 +190,8 @@ bool DssDomainShmStore::register_topic_type(const std::string& topic, const std:
     if (!describe(*types, *descriptor, schema)) {
         return false;
     }
-    if (!impl_->table.registerSchema(topic, schema)) {
+    if (!impl_->bind(topic, schema)) {
         return false;
-    }
-    if (types->is_type_frozen(schema.type)) {
-        return true;
     }
     return types->freeze_type(schema.type);
 }
@@ -228,7 +247,7 @@ Bytes DssDomainShmStore::upsert(const std::string& topic, const CDynamicInstance
         conditions.at(i) = inst.extract_cond_slot_bytes(i);
     }
     const CShmRobustLockGuard guard{impl_->mutex};
-    if (!impl_->table.registerSchema(topic, schema)) {
+    if (!impl_->bind(topic, schema)) {
         return {};
     }
     if (!impl_->table.upsert(topic, key, conditions, schema.conditions, payload)) {
@@ -291,10 +310,12 @@ bool DssDomainShmStore::find_by_key(const std::string& topic, const CDynamicInst
             (key.schema->fq_name != out.schema->fq_name)) {
             return false;
         }
-        if (!impl_->compatible(topic, key.get_registry_ptr(), key.schema->fq_name)) {
+        const auto* const inputTypes{key.get_registry_ptr()};
+        const auto* const outputTypes{out.get_registry_ptr()};
+        if (!impl_->compatible(topic, inputTypes, key.schema->fq_name)) {
             return false;
         }
-        if (!impl_->compatible(topic, out.get_registry_ptr(), out.schema->fq_name)) {
+        if ((inputTypes != outputTypes) && !impl_->compatible(topic, outputTypes, out.schema->fq_name)) {
             return false;
         }
         if (impl_->table.select(topic, Table::primary, key.extract_composite_key_bytes(), nullptr, &bytes) == 0U) {

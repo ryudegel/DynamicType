@@ -22,6 +22,7 @@
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
+#include <unordered_map>
 #include <unordered_set>
 
 #ifdef _WIN32
@@ -206,6 +207,7 @@ public:
         }
 
         // Node merge preserves the identity of all pre-existing descriptors.
+        reset_hashes_locked();
         types_.reserve(staged.types_.size());
         for (auto it = types_.begin(); it != types_.end();) {
             const auto item = staged.types_.find(it->first);
@@ -410,18 +412,16 @@ public:
     }
 
     bool is_type_frozen(const std::string& fq_name) const noexcept {
-        const TypeDescriptor* td = get_type(fq_name);
-        std::string key = td ? td->fq_name : normalize_fqn(fq_name);
-        if (key.empty()) { return false; }
-        std::lock_guard<std::mutex> lg(freeze_mtx_);
-        return frozen_types_.count(key) > 0;
+        const std::lock_guard<std::mutex> guard{freeze_mtx_};
+        const auto* const td = get_type(fq_name);
+        return td != nullptr && frozen_types_.count(td->fq_name) > 0U;
     }
 
     void freeze_recursive_locked(const std::string& fq_name, int depth) const {
         if (depth > 32 || fq_name.empty()) { return; }
         const TypeDescriptor* td = get_type(fq_name);
         if (!td) { return; }
-        if (!frozen_types_.insert(td->fq_name).second) { return; }
+        if (!frozen_types_.try_emplace(td->fq_name, 0U).second) { return; }
 
         if (!td->base_type.empty()) {
             freeze_recursive_locked(td->base_type, depth + 1);
@@ -446,10 +446,12 @@ public:
     }
 
     bool freeze_type(const std::string& fq_type_name) const {
-        const TypeDescriptor* td = get_type(fq_type_name);
+        const std::lock_guard<std::mutex> guard{freeze_mtx_};
+        const auto* const td = get_type(fq_type_name);
         if (!td) { return false; }
-        std::lock_guard<std::mutex> lg(freeze_mtx_);
-        freeze_recursive_locked(td->fq_name, 0);
+        if (frozen_types_.count(td->fq_name) == 0U) {
+            freeze_recursive_locked(td->fq_name, 0);
+        }
         return true;
     }
 
@@ -548,13 +550,28 @@ public:
         active_stack.erase(td.fq_name);
     }
 
+    // A frozen definition can still refer to a name resolved by a later
+    // document or edit. Invalidate the derived hashes when publishing changes.
+    void reset_hashes_locked() {
+        for (auto& entry : frozen_types_) {
+            entry.second = 0U;
+        }
+    }
+
     uint64_t compute_type_hash(const std::string& fq_type_name) const {
-        const TypeDescriptor* td = get_type(fq_type_name);
+        const std::lock_guard<std::mutex> guard{freeze_mtx_};
+        const auto* const td = get_type(fq_type_name);
         if (!td) { return 0; }
+        const auto frozen = frozen_types_.find(td->fq_name);
+        if (frozen != frozen_types_.end() && frozen->second != 0U) {
+            return frozen->second;
+        }
         uint64_t h = 14695981039346656037ULL;
         std::unordered_set<std::string> stack;
         hash_type_recursive(h, *td, stack, 0);
-        return (h == 0) ? 1ULL : h;
+        if (h == 0U) { h = 1U; }
+        if (frozen != frozen_types_.end()) { frozen->second = h; }
+        return h;
     }
 
     bool check_editable(const TypeDescriptor* td, const std::string& requested_name, const char* op_name) const {
@@ -634,6 +651,8 @@ public:
         for (const auto& e : td->enumerators) {
             if (e.name == enumerator_name) { return false; }
         }
+        const std::lock_guard<std::mutex> guard{freeze_mtx_};
+        reset_hashes_locked();
         td->enumerators.push_back(EnumEnumerator{enumerator_name, value});
         std::string scope = extract_scope(td->fq_name);
         enum_value_map_[enumerator_name] = value;
@@ -818,6 +837,8 @@ public:
     // [Optimization] O(1) hash lookup for type descriptors
     const TypeDescriptor* get_type(const std::string& fq_name) const {
         if (fq_name.empty()) { return nullptr; }
+        const auto exact = types_.find(fq_name);
+        if (exact != types_.end()) { return &exact->second; }
         std::string norm = normalize_fqn(fq_name);
         auto it = types_.find(norm);
         if (it != types_.end()) { return &it->second; }
@@ -1179,7 +1200,8 @@ private:
     std::unordered_set<std::string> inheritance_resolved_;
     std::unordered_map<std::string, std::vector<MemberDescriptor>> own_members_cache_;
     mutable std::mutex freeze_mtx_;
-    mutable std::unordered_set<std::string> frozen_types_;
+    // Only frozen names have an entry. Zero denotes an uncached hash.
+    mutable std::unordered_map<std::string, std::uint64_t> frozen_types_;
     bool parse_failed_ = false;
     bool members_valid_{true};
 
@@ -2529,6 +2551,10 @@ private:
     }
 
     void resolve_all_inheritance() {
+        {
+            const std::lock_guard<std::mutex> guard{freeze_mtx_};
+            reset_hashes_locked();
+        }
         members_valid_ = true;
         inheritance_resolved_.clear();
         std::vector<std::string> all_keys;
