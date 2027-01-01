@@ -109,7 +109,7 @@ GitHub Actions의 `Boost vs native` 작업에서 Windows와 Linux가 각각 기�
 - `used_bytes`는 각 회차 예열 후 첫 삽입 묶음이 소비한 추가 공유메모리입니다. 이미 할당된 버킷과 초기 인덱스, 프로세스의 힙 공간은 빠져 있으므로 전체 메모리 사용량과 다릅니다.
 - 각 표의 시간 변화율은 (현재 시간 ÷ 해당 기준 버전 시간 − 1) × 100입니다. 양수는 시간 증가를 나타냅니다. 성능 수치에는 합격 기준을 두지 않습니다. 원시 연산 결과가 다르거나 유효한 측정치가 누락되면 작업이 실패합니다.
 
-두 기준 커밋의 소스와 Boost 헤더가 로컬에 있으면 다음과 같이 재현할 수 있습니다. Windows에서는 두 구성 명령에 `-G "Visual Studio 17 2022" -A x64`를 추가하고 Python 실행 파일 이름을 환경에 맞춥니다.
+두 기준 커밋의 소스와 Boost 헤더가 로컬에 있으면 다음과 같이 재현할 수 있습니다. Windows에서는 세 구성 명령에 `-G "Visual Studio 17 2022" -A x64`를 추가하고 Python 실행 파일 이름을 환경에 맞춥니다.
 
 ```sh
 cmake -S tests/compare -B build/boost -DCMAKE_BUILD_TYPE=Release \

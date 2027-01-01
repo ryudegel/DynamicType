@@ -565,12 +565,12 @@ bool Table::equal(Cursor& cursor, const Input input) const
     return same;
 }
 
-Bytes Table::body(const Id page, const Row& row) const
+void Table::body(const Id page, const Row& row, Bytes& result) const
 {
     Cursor cursor{page, sizeof(Row)};
     const std::size_t size{row.lengths.at(bodyField)};
     advance(cursor, length(row) - sizeof(Row) - size);
-    Bytes result{};
+    result.clear();
     result.reserve(size);
     while (result.size() < size) {
         const auto n{std::min(size - result.size(), readable(cursor))};
@@ -579,7 +579,6 @@ Bytes Table::body(const Id page, const Row& row) const
         static_cast<void>(result.insert(result.end(), &data[offset], &data[offset + n]));
         cursor.offset += n;
     }
-    return result;
 }
 
 bool Table::matches(const Id page, const Row& row, const Query& request) const
@@ -737,7 +736,8 @@ bool Table::schema(const std::string& topic, Schema& out)
         return false;
     }
     const Row row{readRow(page)};
-    const Bytes name{body(page, row)};
+    Bytes name{};
+    body(page, row, name);
     out.type.assign(name.begin(), name.end());
     out.hash = row.schemaHash;
     out.keys = row.schemaKeys;
@@ -788,11 +788,14 @@ std::size_t Table::select(const std::string& topic, const std::size_t column, co
         if (matches(page, row, request)) {
             ++count;
             if (first != nullptr) {
-                *first = body(page, row);
+                body(page, row, *first);
                 break;
             }
             if (many != nullptr) {
-                many->push_back(body(page, row));
+                if (count > many->size()) {
+                    static_cast<void>(many->emplace_back());
+                }
+                body(page, row, many->at(count - 1U));
             }
         }
         page = row.links.at(column).next;

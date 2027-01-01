@@ -3,11 +3,13 @@
 #include "DssShmDataStore.h"
 #include "Sensor.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <future>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -207,6 +209,74 @@ void check_hash_refresh() {
             registry.compute_type_hash("Envelope") != resolved, "cached a stale dependency");
 }
 
+void check_snapshots(Store& store, const DSS::CTypeRegistry& registry) {
+    const std::string topic{"Snapshots"};
+    const auto slot = Sensor::COND_SLOT_zone;
+    const auto outer = Sensor::make_cond_key_zone(1);
+    const auto inner = Sensor::make_cond_key_zone(2);
+    const Sensor a{1, 1, 1, 0, 1, {1U}};
+    const Sensor b{1, 2, 1, 0, 2, Bytes(511U, 2U)};
+    const Sensor large{2, 1, 2, 0, 3, Bytes(131077U, 3U)};
+    const auto largeBytes = large.to_cdr_buffer();
+    require(store.register_topic_type(topic, "Sensor"), "snapshot schema");
+    for (const Sensor* row : {&a, &b, &large}) {
+        require(store.upsert_static(topic, *row) == row->to_cdr_buffer(), "snapshot seed");
+    }
+    auto key = DSS::CDynamicInstance::create(registry, "Sensor");
+    auto result = DSS::CDynamicInstance::create(registry, "Sensor");
+    require(key && result && key->from_cdr_buffer(largeBytes), "snapshot probe");
+    std::vector<Bytes> expected{a.to_cdr_buffer(), b.to_cdr_buffer()};
+    const auto count = store.for_each_raw_cdr_by_cond_slot(topic, slot, outer,
+        [&](const std::uint8_t* data, std::size_t length) {
+            const Bytes before(data, data + length);
+            const auto match = std::find(expected.begin(), expected.end(), before);
+            require(match != expected.end(), "stale or duplicate outer record");
+            expected.erase(match);
+            if (expected.size() == 1U) {
+                // Neither mutation nor concurrent readers may invalidate borrowed bytes.
+                require(store.erase_by_cond_slot(topic, slot, outer) == 2U, "erase during visit");
+                auto reader = std::async(std::launch::async, [&] {
+                    require(store.find_by_key(topic, *key, *result) &&
+                            result->to_cdr_buffer() == largeBytes, "parallel key read");
+                });
+                require(store.for_each_raw_cdr_by_cond_slot(topic, slot, inner,
+                    [&](const std::uint8_t* nested, std::size_t n) {
+                        require(n == largeBytes.size() && std::equal(largeBytes.begin(),
+                                largeBytes.end(), nested), "nested snapshot bytes");
+                    }) == 1U, "nested snapshot count");
+                reader.get();
+                const auto rows = store.find_by_cond(topic, "Sensor", "zone", 2);
+                require(rows.size() == 1U && rows.front()->to_cdr_buffer() == largeBytes,
+                        "nested dynamic condition");
+            }
+            require(std::equal(before.begin(), before.end(), data), "outer bytes invalidated");
+        });
+    require(count == 2U && expected.empty() &&
+            store.find_by_cond(topic, "Sensor", "zone", 1).empty(), "snapshot after erase");
+    struct Stop {};
+    bool stopped = false;
+    try {
+        store.for_each_raw_cdr_by_cond_slot(topic, slot, inner,
+            [](const std::uint8_t*, std::size_t) { throw Stop{}; });
+    } catch (const Stop&) {
+        stopped = true;
+    }
+    Sensor small = large;
+    small.payload.clear();
+    const auto bytes = small.to_cdr_buffer();
+    require(stopped && store.upsert_static(topic, small) == bytes &&
+            store.find_by_key(topic, *key, *result) && result->to_cdr_buffer() == bytes,
+            "shorter key read after callback exception");
+    require(store.for_each_raw_cdr_by_cond_slot(topic, slot, inner,
+        [&](const std::uint8_t* data, std::size_t n) {
+            require(n == bytes.size() && std::equal(bytes.begin(), bytes.end(), data),
+                    "shorter snapshot bytes");
+        }) == 1U && store.erase_by_key(topic, *key), "shorter snapshot count");
+    require(store.for_each_raw_cdr_by_cond_slot(topic, slot, inner,
+        [](const std::uint8_t*, std::size_t) { require(false, "stale callback"); }) == 0U &&
+        !store.find_by_key(topic, *key, *result), "empty snapshot");
+}
+
 void check_capacity(Store& store) {
     const std::string topic{"Capacity"};
     const Bytes key{0x00U, 0x80U, 0x00U};
@@ -345,6 +415,7 @@ int main(int argc, char* argv[]) {
             check_interop(domain.id, store, registry);
             check_schema_cache(domain.id, store, registry);
             check_hash_refresh();
+            check_snapshots(store, registry);
             check_capacity(store);
             check_parallel(argv[0], domain.id, store);
             std::cout << "PASS  schema, static/dynamic, composite keys, condition indexes, "

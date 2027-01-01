@@ -3,6 +3,7 @@
 #include "CShmRobustMutex.h"
 #include "NativeTable.hpp"
 
+#include <atomic>
 #include <limits>
 #include <stdexcept>
 #include <unordered_map>
@@ -40,6 +41,74 @@ bool describe(const CTypeRegistry& registry, const TypeDescriptor& type, Schema&
     return out.hash != 0U;
 }
 
+// One process-local scratch area per store. Its capacity is bounded after
+// each read. No shared-memory pointer escapes the domain lock.
+struct ReadBuffers final {
+    Bytes first{};
+    Results rows{};
+    void trim(const bool usedRows) noexcept
+    {
+        constexpr std::size_t maxRows{256U};
+        constexpr std::size_t maxBytes{4U * 1024U * 1024U};
+        if (first.capacity() > (1024U * 1024U)) {
+            Bytes{}.swap(first);
+        }
+        if (!usedRows) {
+            return;
+        }
+        if (rows.capacity() > maxRows) {
+            Results{}.swap(rows);
+        }
+        std::size_t remaining{maxBytes};
+        for (auto& row : rows) {
+            if (row.capacity() > remaining) {
+                Bytes{}.swap(row);
+            } else {
+                remaining -= row.capacity();
+            }
+        }
+    }
+};
+
+struct ReadCache final {
+    std::atomic_flag busy = ATOMIC_FLAG_INIT;
+    ReadBuffers buffers{};
+};
+
+// A concurrent reader or re-entrant callback gets private scratch immediately.
+// A shared owner keeps the buffers alive through user callbacks and exceptions.
+class ReadLease final {
+public:
+    explicit ReadLease(const std::shared_ptr<ReadCache>& cache) noexcept
+        : cache_{cache->busy.test_and_set(std::memory_order_acquire) ? nullptr : cache}
+    {
+    }
+    ReadLease(const ReadLease&) = delete;
+    ReadLease& operator=(const ReadLease&) = delete;
+
+    ~ReadLease() noexcept
+    {
+        if (cache_ != nullptr) {
+            cache_->buffers.trim(usedRows_);
+            cache_->busy.clear(std::memory_order_release);
+        }
+    }
+
+    Bytes& first() noexcept
+    {
+        return (cache_ == nullptr) ? local_.first : cache_->buffers.first;
+    }
+
+    Results& rows() noexcept
+    {
+        usedRows_ = true;
+        return (cache_ == nullptr) ? local_.rows : cache_->buffers.rows;
+    }
+private:
+    bool usedRows_{false};
+    const std::shared_ptr<ReadCache> cache_;
+    ReadBuffers local_{};
+};
 } // namespace
 
 struct DssDomainShmStore::Impl final {
@@ -48,6 +117,7 @@ struct DssDomainShmStore::Impl final {
     const CdrProfile profile;
     CShmRobustMutex mutex;
     Table table{};
+    const std::shared_ptr<ReadCache> cache{std::make_shared<ReadCache>()};
     // Accessed only under the domain mutex. Cache committed, immutable metadata
     // by value, never a caller's registry or its borrowed descriptor address.
     std::unordered_map<std::string, Schema> registered{};
@@ -107,17 +177,20 @@ struct DssDomainShmStore::Impl final {
     Instances collect(const std::string& topic, const std::string& type,
                       const std::size_t column, const Bytes& target)
     {
-        Results snapshot{};
+        ReadLease lease{cache};
+        auto& snapshot{lease.rows()};
+        std::size_t count{0U};
         {
             const CShmRobustLockGuard guard{mutex};
             if (!compatible(topic, registry, type)) {
                 return {};
             }
-            static_cast<void>(table.select(topic, column, target, &snapshot, nullptr));
+            count = table.select(topic, column, target, &snapshot, nullptr);
         }
         Instances values{};
-        values.reserve(snapshot.size());
-        for (const auto& bytes : snapshot) {
+        values.reserve(count);
+        for (std::size_t i{0U}; i < count; ++i) {
+            const auto& bytes{snapshot.at(i)};
             auto value = CDynamicInstance::create(*registry, type);
             if (value != nullptr) {
                 if (value->from_cdr_buffer(bytes, profile)) {
@@ -303,7 +376,8 @@ bool DssDomainShmStore::get_raw_cdr_by_key(const std::string& topic, const Bytes
 bool DssDomainShmStore::find_by_key(const std::string& topic, const CDynamicInstance& key,
                                     CDynamicInstance& out)
 {
-    Bytes bytes{};
+    ReadLease lease{impl_->cache};
+    auto& bytes{lease.first()};
     {
         const CShmRobustLockGuard guard{impl_->mutex};
         if ((key.schema == nullptr) || (out.schema == nullptr) ||
@@ -355,13 +429,22 @@ std::size_t DssDomainShmStore::for_each_raw_cdr_by_cond_slot(
     if (!cb) {
         return 0U;
     }
-    Results rows{};
-    static_cast<void>(find_raw_cdr_by_cond_slot(topic, slot, key, rows));
+    if (slot >= MAX_COND_FIELDS) {
+        return 0U;
+    }
+    ReadLease lease{impl_->cache};
+    auto& rows{lease.rows()};
+    std::size_t count{0U};
+    {
+        const CShmRobustLockGuard guard{impl_->mutex};
+        count = impl_->table.select(topic, slot + 1U, key, &rows, nullptr);
+    }
     // Snapshot before invoking application code. Callbacks may re-enter the store.
-    for (const auto& row : rows) {
+    for (std::size_t i{0U}; i < count; ++i) {
+        const auto& row{rows.at(i)};
         cb(row.data(), row.size());
     }
-    return rows.size();
+    return count;
 }
 
 bool DssDomainShmStore::find_first_raw_cdr_by_cond_slot(const std::string& topic, const std::size_t slot,
@@ -377,7 +460,8 @@ bool DssDomainShmStore::find_first_raw_cdr_by_cond_slot(const std::string& topic
 bool DssDomainShmStore::find_first_by_cond_slot(const std::string& topic, const std::size_t slot,
                                                 const Bytes& key, CDynamicInstance& out)
 {
-    Bytes bytes{};
+    ReadLease lease{impl_->cache};
+    auto& bytes{lease.first()};
     {
         const CShmRobustLockGuard guard{impl_->mutex};
         if ((slot >= MAX_COND_FIELDS) || (out.schema == nullptr)) {
@@ -400,16 +484,19 @@ std::size_t DssDomainShmStore::for_each_by_cond_slot(
     if ((!cb) || (slot >= MAX_COND_FIELDS) || (cursor.schema == nullptr)) {
         return 0U;
     }
-    Results rows{};
+    ReadLease lease{impl_->cache};
+    auto& rows{lease.rows()};
+    std::size_t matched{0U};
     {
         const CShmRobustLockGuard guard{impl_->mutex};
         if (!impl_->compatible(topic, cursor.get_registry_ptr(), cursor.schema->fq_name)) {
             return 0U;
         }
-        static_cast<void>(impl_->table.select(topic, slot + 1U, key, &rows, nullptr));
+        matched = impl_->table.select(topic, slot + 1U, key, &rows, nullptr);
     }
     std::size_t count{0U};
-    for (const auto& bytes : rows) {
+    for (std::size_t i{0U}; i < matched; ++i) {
+        const auto& bytes{rows.at(i)};
         if (cursor.from_cdr_buffer(bytes, impl_->profile)) {
             cb(cursor);
             ++count;

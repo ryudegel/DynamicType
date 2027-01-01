@@ -45,6 +45,8 @@ public:
     bool registerSchema(const std::string& topic, const Schema& value);
     bool upsert(const std::string& topic, const Bytes& key, const Conditions& conditions,
                 std::size_t count, const Bytes& payload);
+    // The first returned-count entries of many are valid. Existing entries
+    // are reusable buffers, so the vector can remain larger after a shorter read.
     std::size_t select(const std::string& topic, std::size_t column, const Bytes& value,
                        Results* many, Bytes* first);
     std::size_t erase(const std::string& topic, std::size_t column, const Bytes& value);
@@ -140,7 +142,7 @@ private:
     void put(Cursor& cursor, Input input, std::size_t& remaining);
     std::size_t readable(Cursor& cursor) const;
     bool equal(Cursor& cursor, Input input) const;
-    Bytes body(Id page, const Row& row) const;
+    void body(Id page, const Row& row, Bytes& out) const;
     bool matches(Id page, const Row& row, const Query& request) const;
     Id find(const Query& request) const;
     Id stage(const Row& row, const Inputs& input);
