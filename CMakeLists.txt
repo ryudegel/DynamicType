@@ -57,12 +57,6 @@ endif()
 
 add_executable(verify_all_rules verify_all_rules.cpp)
 target_link_libraries(verify_all_rules PRIVATE dss_core Threads::Threads)
-# The original regression suite has assertions with side effects.
-if(MSVC)
-    target_compile_options(verify_all_rules PRIVATE /UNDEBUG)
-else()
-    target_compile_options(verify_all_rules PRIVATE -UNDEBUG)
-endif()
 add_executable(dss_cli main.cpp)
 target_link_libraries(dss_cli PRIVATE dss_core)
 add_executable(dss_bench bench.cpp)

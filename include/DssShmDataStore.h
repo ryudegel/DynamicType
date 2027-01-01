@@ -232,8 +232,8 @@ public:
 
     template <typename StaticT>
     std::vector<uint8_t> upsert_static(const std::string& topic_name, const StaticT& obj) {
-        const std::size_t num_conds{static_cast<std::size_t>(StaticT::COND_COUNT)};
-        if (num_conds > MAX_COND_FIELDS) {
+        constexpr std::size_t num_conds{static_cast<std::size_t>(StaticT::COND_COUNT)};
+        if constexpr (num_conds > MAX_COND_FIELDS) {
             return {};
         }
         const auto pk_bytes = obj.extract_composite_key_bytes();

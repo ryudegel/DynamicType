@@ -198,7 +198,7 @@ void subscriber_test(const std::string& name) {
     check(got.load()==1U,"active listener moved or bus destroyed");
 
     auto reader = sender.create_subscriber();
-    constexpr unsigned messages = 10000U;
+    static constexpr unsigned messages = 10000U;
     std::thread writer([&sender] {
         Bytes payload(240U);
         for (unsigned i=1U;i<=messages;++i) {

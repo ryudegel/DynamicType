@@ -1,3 +1,8 @@
+// This legacy test performs operations inside assertions, including in Release.
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -1428,8 +1433,8 @@ struct CharDualTest {
         assert(c1 && c2);
 
         // 1) Text assignment via std::string and const char* (including commas/braces)
-        std::string a = "hello";
-        (*c1)["msg"] = a;
+        const std::string greeting{"hello"};
+        (*c1)["msg"] = greeting;
         assert((*c1)["msg"].str() == "hello");
         assert((*c1)["msg"] == "hello");
         assert((*c1)["msg"].bytes().size() == 128);
