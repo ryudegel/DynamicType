@@ -4,7 +4,6 @@
 #include "Sensor.hpp"
 
 #include <algorithm>
-#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -61,6 +60,7 @@ double elapsed(F action) {
 
 struct Times {
     double insert{}, keyFind{}, condFind{}, keyErase{}, condErase{};
+    std::size_t usedBytes{};
 };
 
 class Samples final {
@@ -93,6 +93,11 @@ public:
     void cycle(Times& times, bool verify) {
         times.insert += elapsed([this] { fill(); });
         require(store_.count(topic) == rows_.size(), "insert count");
+        if (times.usedBytes == 0U) {
+            const auto remaining = store_.free_shm_bytes();
+            require(remaining < free_, "no shared-memory allocation");
+            times.usedBytes = free_ - remaining;
+        }
         times.keyFind += elapsed([this, verify] {
             for (const auto i : keys_) {
                 require(find(i), "key lookup");
@@ -113,6 +118,14 @@ public:
                                 : store_.erase_by_key_static(topic, rows_[i]), "key erase");
             }
         });
+#if defined(DSS_REFERENCE_STORE)
+        // MultiIndex retains hash buckets after the first fill. Establish the
+        // empty baseline after warmup, then require full recovery on every cycle.
+        if (verify) {
+            free_ = store_.free_shm_bytes();
+        }
+        checkEmpty();
+#else
         checkEmpty();
         fill(); // Independent starting state for condition deletion. Excluded from timings.
         require(store_.count(topic) == rows_.size(), "refill count");
@@ -125,6 +138,7 @@ public:
             }
         });
         checkEmpty();
+#endif
     }
 
 private:
@@ -177,7 +191,8 @@ private:
     }
 
     Store& store_;
-    const std::size_t bytes_, free_;
+    const std::size_t bytes_;
+    std::size_t free_;
     const Order keys_, groups_;
     std::vector<Sensor> rows_;
     std::vector<std::shared_ptr<Data>> instances_;
@@ -186,7 +201,7 @@ private:
 };
 
 void benchmark(Store& store, const DSS::CTypeRegistry& registry, std::ostream& output,
-               const char* sweep, std::size_t bytes, std::size_t count, bool smoke) {
+               const char* sweep, std::size_t bytes, std::size_t count, bool smoke, int pairedRound) {
     const auto cycles = (std::max)(std::size_t{1U}, (std::min)(std::size_t{2048U}, 4U * mib / bytes) / count);
     for (const bool dynamic : {false, true}) {
         const char* const api = dynamic ? "dynamic" : "static";
@@ -195,7 +210,9 @@ void benchmark(Store& store, const DSS::CTypeRegistry& registry, std::ostream& o
         Times warmup{};
         samples.cycle(warmup, true);
         if (!smoke) {
-            for (int round = 1; round <= 5; ++round) {
+            const int first = pairedRound == 0 ? 1 : pairedRound;
+            const int last = pairedRound == 0 ? 5 : pairedRound;
+            for (int round = first; round <= last; ++round) {
                 Times t{};
                 for (std::size_t c = 0U; c < cycles; ++c) {
                     samples.cycle(t, false);
@@ -204,7 +221,14 @@ void benchmark(Store& store, const DSS::CTypeRegistry& registry, std::ostream& o
                 const auto groups = keys / static_cast<double>(groupSize);
                 output << sweep << ',' << api << ',' << bytes << ',' << count << ',' << round << ',' << cycles
                        << ',' << t.insert / keys << ',' << t.keyFind / keys << ',' << t.condFind / groups
-                       << ',' << t.keyErase / keys << ',' << t.condErase / groups << '\n';
+                       << ',' << t.keyErase / keys << ',';
+#if !defined(DSS_REFERENCE_STORE)
+                output << t.condErase / groups;
+#endif
+                if (pairedRound != 0) {
+                    output << ',' << t.usedBytes;
+                }
+                output << '\n';
             }
         }
     }
@@ -213,28 +237,35 @@ void benchmark(Store& store, const DSS::CTypeRegistry& registry, std::ostream& o
 
 int main(int argc, char** argv) {
     try {
-        require(argc == 3, "usage: dss_size_benchmark Sensor.idl <results.csv|--smoke>");
+        require(argc == 3 || argc == 4, "usage: dss_size_benchmark Sensor.idl <results.csv|--smoke> [round]");
         const bool smoke = std::string{argv[2]} == "--smoke";
+        int pairedRound = 0;
+        if (argc == 4) {
+            const std::string arg{argv[3]};
+            require(!smoke && arg.size() == 1U && arg[0] >= '1' && arg[0] <= '5', "expected round 1..5");
+            pairedRound = arg[0] - '0';
+        }
         std::ofstream output;
         if (!smoke) {
             output.exceptions(std::ios::failbit | std::ios::badbit);
             output.open(argv[2]);
             output << "sweep,api,cdr_bytes,rows,round,cycles,insert_ns,key_find_ns,cond_find_ns,"
-                      "key_erase_ns,cond_erase_ns\n" << std::fixed << std::setprecision(3);
+                      "key_erase_ns,cond_erase_ns";
+            output << (pairedRound == 0 ? "\n" : ",used_bytes\n") << std::fixed << std::setprecision(3);
         }
         DSS::CTypeRegistry registry;
         require(registry.load_idl_file(argv[1]), "Sensor IDL");
         Domain domain;
-        Store store{domain.id, (smoke ? 4U : 60U) * mib, registry};
+        Store store{domain.id, (smoke ? 4U : (pairedRound == 0 ? 60U : 128U)) * mib, registry};
         require(store.register_topic_type(topic, "Sensor"), "register Sensor");
-        benchmark(store, registry, output, "size", baseSize, 32U, smoke);
+        benchmark(store, registry, output, "size", baseSize, 32U, smoke, pairedRound);
         for (std::size_t size = 32U; size <= mib; size *= 2U) {
             if (!smoke || size == 256U || size == 65536U) {
-                benchmark(store, registry, output, "size", size, 32U, smoke);
+                benchmark(store, registry, output, "size", size, 32U, smoke, pairedRound);
             }
         }
         for (std::size_t count = 100U; count <= (smoke ? 100U : 100000U); count *= 10U) {
-            benchmark(store, registry, output, "count", 256U, count, smoke);
+            benchmark(store, registry, output, "count", 256U, count, smoke, pairedRound);
         }
         if (!smoke) {
             output.close();

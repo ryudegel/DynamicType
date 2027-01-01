@@ -15,6 +15,11 @@
 #include <string>
 #include <vector>
 
+#if defined(_WIN32)
+#include <fcntl.h>
+#include <io.h>
+#endif
+
 namespace {
 using Store = DSS::DssDomainShmStore;
 using Bytes = std::vector<std::uint8_t>;
@@ -71,6 +76,11 @@ Bytes group(std::uint32_t value) {
 } // namespace
 
 int main() try {
+#if defined(_WIN32)
+    if (_setmode(_fileno(stdout), _O_BINARY) == -1) {
+        throw std::runtime_error{"binary trace mode failed"};
+    }
+#endif
     const Domain domain{};
     Store store{domain.id, 8U * 1024U * 1024U};
     const std::array<std::string, 2U> topics{"D1", "D2"};
