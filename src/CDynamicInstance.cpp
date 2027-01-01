@@ -17,6 +17,7 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <unordered_set>
@@ -123,6 +124,8 @@ struct CDynamicInstance::Impl {
     // Reuse a private decode target. Only a complete sample replaces the
     // active values. Nested shared_ptrs must never alias the active sample.
     std::unique_ptr<Impl> pending_;
+    // Computed only on a store read. The registry freezes the effective schema.
+    std::optional<std::size_t> octet_prefix_{};
 
     Impl() = default;
     Impl(const Impl& other)
@@ -134,6 +137,7 @@ struct CDynamicInstance::Impl {
     Impl& operator=(const Impl& other) {
         if (this != &other) {
             pending_.reset();
+            octet_prefix_.reset();
             registry = other.registry;
             schema = other.schema;
             fields_ = other.fields_;
@@ -2516,7 +2520,36 @@ struct CDynamicInstance::Impl {
         return true;
     }
 
-    bool from_cdr_buffer(const uint8_t* data, size_t size, CdrProfile profile = CdrProfile::DssLegacy) {
+    std::size_t fixed_octet_prefix() const {
+        if (!schema || (schema->category != TypeDescriptor::Category::STRUCT) ||
+            schema->members.empty() || (schema->resolved_members.size() != schema->members.size())) {
+            return 0U;
+        }
+        const auto& last = schema->resolved_members.back();
+        if ((last.kind != FieldKind::BYTE) || !last.is_sequence() || last.is_array() ||
+            schema->members.back().is_optional) {
+            return 0U;
+        }
+        constexpr auto base = CdrStream::ENCAPSULATION_HEADER_SIZE;
+        std::size_t offset{base};
+        for (std::size_t i{0U}; i < (schema->members.size() - 1U); ++i) {
+            const auto& member = schema->resolved_members.at(i);
+            if (schema->members.at(i).is_optional || member.is_array() || member.is_sequence() ||
+                (member.kind == FieldKind::STRING) || (member.kind == FieldKind::STRUCT) ||
+                (member.kind == FieldKind::UNION) || (member.kind == FieldKind::UNKNOWN) ||
+                (member.kind == FieldKind::TYPEDEF)) {
+                return 0U;
+            }
+            const auto width = primitive_byte_size(member.kind);
+            CdrStream::align_read(offset, width, base);
+            offset += width;
+        }
+        CdrStream::align_read(offset, sizeof(std::uint32_t), base);
+        return offset + sizeof(std::uint32_t);
+    }
+
+    bool from_cdr_buffer(const uint8_t* data, size_t size, CdrProfile profile = CdrProfile::DssLegacy,
+                         std::vector<uint8_t>* owned_tail = nullptr) {
         if (!schema || !registry || ((profile != CdrProfile::DssLegacy) &&
                                       (profile != CdrProfile::Xcdr1Final))) { return false; }
         size_t offset{0U};
@@ -2526,7 +2559,7 @@ struct CDynamicInstance::Impl {
         if (!pending_) { pending_ = std::make_unique<Impl>(*this); }
         if (!pending_->detach_children(0U)) { return false; }
         if (!pending_->deserialize_struct_body(data, size, offset, CdrStream::ENCAPSULATION_HEADER_SIZE,
-                                                framed)) {
+                                                framed, owned_tail)) {
             return false;
         }
         if (offset != size) { return false; }
@@ -3169,7 +3202,8 @@ public:
                                         const uint8_t* buf,
                                         size_t size,
                                         size_t& offset,
-                                        size_t base_offset, bool xcdr1_optional = false)
+                                        size_t base_offset, bool xcdr1_optional = false,
+                                        std::vector<uint8_t>* owned_tail = nullptr)
     {
         bool ok = true;
         std::visit([&](auto& arg) {
@@ -3226,6 +3260,17 @@ public:
                         return;
                     }
 
+                    if (owned_tail != nullptr) {
+                        // The same count and bound checks apply to both CDR profiles.
+                        // No pointer into the mapping is ever stored in the sample.
+                        if ((resolved.kind != FieldKind::BYTE) || resolved.is_array() ||
+                            (offset != size) || (count != owned_tail->size())) {
+                            ok = false;
+                            return;
+                        }
+                        arg.swap(*owned_tail);
+                        return;
+                    }
                     if (count > 0) {
                         size_t elem_align = primitive_byte_size(resolved.kind);
                         CdrStream::align_read(offset, elem_align, base_offset);
@@ -3338,7 +3383,8 @@ public:
         return deserialize_single_member_fast(raw_mem, resolved, *slot_value, buf, size, offset, base_offset, xcdr1_optional);
     }
 
-    bool deserialize_struct_body(const uint8_t* buf, size_t size, size_t& offset, size_t base_offset, bool xcdr1_optional = false) {
+    bool deserialize_struct_body(const uint8_t* buf, size_t size, size_t& offset, size_t base_offset,
+                                 bool xcdr1_optional = false, std::vector<uint8_t>* owned_tail = nullptr) {
         if (!schema || !registry) { return false; }
 
         if (schema->category == TypeDescriptor::Category::UNION) {
@@ -3383,7 +3429,8 @@ public:
             FieldValue* fv = field_at(i);
             if (fv == nullptr) { return false; }
             if (!deserialize_single_member_fast(raw_mem, resolved, *fv, buf, member_limit, offset,
-                                                origin, xcdr1_optional)) {
+                                                origin, xcdr1_optional,
+                                                (i + 1U == schema->members.size()) ? owned_tail : nullptr)) {
                 return false;
             }
             if (parameter && (offset != member_limit)) { return false; }
@@ -3611,6 +3658,20 @@ std::vector<uint8_t> CDynamicInstance::to_cdr_buffer(CdrProfile profile) const {
 size_t CDynamicInstance::calculate_cdr_size(CdrProfile profile) const {
     return impl_ ? impl_->calculate_cdr_size(profile) : 0U;
 }
+std::size_t CDynamicInstance::octet_prefix_size() {
+    if (!impl_) { return 0U; }
+    if (!impl_->octet_prefix_) {
+        impl_->octet_prefix_ = impl_->fixed_octet_prefix();
+    }
+    return *impl_->octet_prefix_;
+}
+
+bool CDynamicInstance::from_snapshot(const std::uint8_t* prefix, const std::size_t size,
+                                     std::vector<std::uint8_t>& bytes, const CdrProfile profile) {
+    if (size == 0U) { return from_cdr_buffer(bytes, profile); }
+    return (size == octet_prefix_size()) && impl_->from_cdr_buffer(prefix, size, profile, &bytes);
+}
+
 bool CDynamicInstance::from_cdr_buffer(const uint8_t* data, size_t size, CdrProfile profile) {
     return impl_ && impl_->from_cdr_buffer(data, size, profile);
 }

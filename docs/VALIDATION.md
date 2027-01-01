@@ -198,3 +198,39 @@ python3 tools/run_decode.py build/p1-boost build/p1-p0 build/p1-native results
 ```
 
 `decode-raw.csv`에는 630개 회차별 값, `decode.csv`에는 중앙값 126개, `decode.md`에는 대표 조건을 기록합니다. 각 연산의 CDR과 검색 결과를 검증합니다. `decode_reuse_test`는 잘린 입력, 여분 바이트, 실패 후 재시도, 입력과 대상 버퍼가 겹치는 경우, 상속과 명시적 멤버 ID, optional·union, 이전 검색 결과의 수명과 정적·동적 교차 접근을 검사합니다.
+
+## P2 동적 키 조회의 바이트 시퀀스 복사 절감
+
+기존 독립형 P1은 잠금 안에서 CDR 전체를 로컬 버퍼로 복사하고 잠금을 해제한 뒤 바이트 시퀀스를 결과 객체에 다시 복사합니다. P2는 아래 조건을 만족할 때 로컬 버퍼를 두 부분으로 나눕니다.
+
+- 동적 `find_by_key`가 읽는 레코드의 전체 CDR 길이가 32,768 B 이상입니다. 결과 객체를 재사용하는 호출과 새로 만드는 호출이 같은 경로를 씁니다.
+- 마지막 필드가 배열이 아닌 `sequence<octet>`이고 그 앞은 모두 고정 크기 스칼라입니다. 타입 별칭은 해석한 결과를 사용합니다. 선택 필드, 중첩 타입, 문자열이나 다른 컬렉션을 포함하면 전체 CDR을 읽는 경로를 유지합니다.
+- 캡슐화 헤더, 스칼라와 정렬 패딩, 마지막 시퀀스의 길이 필드까지가 256 B 이내입니다. 이 위치는 고정된 스키마로만 계산합니다.
+
+잠금을 유지하는 동안 한 레코드의 앞부분과 나머지 바이트를 같은 커서로 읽습니다. 분할된 페이지와 이전 버전 세그먼트도 같은 처리 순서를 따릅니다. 공유메모리 주소는 밖으로 넘기지 않습니다. 잠금을 푼 다음 헤더와 앞부분을 기존 디코더로 검증하고 시퀀스 길이의 선언 상한과 실제 바이트 수가 맞으면 벡터 소유권을 임시 객체로 넘깁니다. 검증을 마친 후에만 기존 결과를 교체합니다. 공유메모리에서 로컬 버퍼로의 한 번의 복사는 유지됩니다. 조건 검색, 정적 타입, 원시 CDR API, 공유메모리 형식과 공개 API는 그대로입니다.
+
+`direct_read_test`는 두 CDR 프로필에서 손상된 입력과 재시도, 입력·출력 객체가 같은 경우, 정렬과 길이 상한, 다른 레이아웃, 조각난 레코드, 교체와 삭제 후 데이터 수명 및 동시 읽기·쓰기를 검사합니다. `table_model_test`는 32,767·32,768·32,769 B 경계와 256 B 상한, 구형 페이지를 검사합니다.
+
+### 재현 절차
+
+Actions의 `P2 key read` 작업은 Boost 1.87 기반 원본 `8cb26cde218ff5fbc67a12ca5886a5c6e9c62d91`, 직전 독립형 P1 `9a9a3c6947fe09bdc0afead5dae24d9d98292f86`, 현재 P2를 동일 러너에서 독립된 Release 디렉터리로 빌드합니다. P1은 해당 커밋에 있던 구간별 계측 스크립트를 사용합니다.
+
+```sh
+cmake -S tests/compare -B build/boost -DCMAKE_BUILD_TYPE=Release -DDSS_LOOKUP_PROFILE=ON \
+  -DDSS_REFERENCE_SOURCE=../DynamicType-original -DDSS_REFERENCE_HEADERS=../boost_1_87_0
+cmake -S tests/compare -B build/p1 -DCMAKE_BUILD_TYPE=Release -DDSS_LOOKUP_PROFILE=ON \
+  -DDSS_P1_SOURCE=../DynamicType-p1
+cmake -S tests/compare -B build/native -DCMAKE_BUILD_TYPE=Release -DDSS_LOOKUP_PROFILE=ON
+for backend in boost p1 native; do
+    cmake --build "build/$backend" --config Release --target key_read key_read_trace --parallel 2
+done
+python3 tools/run_key_read.py build/boost build/p1 build/native results --trace
+```
+
+| 파일 | 측정 범위 |
+|---|---|
+| key-read.csv | 전체 API 시간과 단독·동시 실행의 회차별 평균 5개의 중앙값. 운영체제별 66행 |
+| key-phases.csv | 구간을 계측한 단일 스레드 키 조회. 운영체제별 42행. 잠금 유지 시간은 안쪽 구간과 겹치므로 합산 제외 |
+| key-read-raw.csv, key-phases-raw.csv | 회차별 평균 ns/호출. 운영체제별 각각 330행, 210행 |
+
+32건을 저장하고 순서를 섞어 기존 동적 객체로 읽습니다. 4필드 키로 52 B부터 1 MiB까지 10개 크기를 검사하며 64 KiB에서는 1·2·3·4·8필드 키를 비교합니다. 별도 동시 시험은 64 KiB와 1 MiB에서 동일 키 한 건에 대해 같은 프로세스의 두 핸들로 읽기와 미리 직렬화한 두 데이터의 갱신을 수행합니다. 각 묶음의 시작을 동기화해도 실행 중 겹치는 비율은 OS 스케줄링에 따라 달라집니다. 두 스레드의 소요 시간과 단일 스레드의 잠금 유지 시간은 구분해 해석합니다. 조건 조회, 다중 프로세스의 실시간 지연 상한, UDP 및 외부 DDS 성능은 이 시험에 포함하지 않습니다.

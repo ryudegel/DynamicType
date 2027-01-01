@@ -77,7 +77,7 @@ def native_store(text):
         s = replace(s, start, "{ const p0::Scope schemaScope{p0::SchemaCheck};\n        " + start)
         s = replace(s, end, "}\n        " + end)
         return timed(guard(s), Encode="key.extract_composite_key_bytes()",
-                     Decode="out.from_cdr_buffer(bytes, impl_->profile)")
+                     Decode="out.from_snapshot(header.bytes.data(), header.length, bytes, impl_->profile)")
 
     text = part(text, "bool DssDomainShmStore::find_by_key(", "std::shared_ptr<CDynamicInstance> DssDomainShmStore::find_by_key(", key)
     return part(text, "DssDomainShmStore::for_each_raw_cdr_by_cond_slot(",
@@ -89,7 +89,7 @@ def native_table(text):
         s = replace(s, "recover();", "const p0::Scope indexScope{p0::Index};\n    recover();")
         s = replace(s, "if (count > many->size())",
                     "const p0::Scope copyScope{p0::Copy};\n                if (count > many->size())")
-        return timed(s, Hash="query(topic, column, view(value))", Copy="body(page, row, *first)")
+        return timed(s, Hash="query(topic, column, view(value))", Copy="body(page, row, *first, prefixOut)")
     return part(text, "std::size_t Table::select(", "std::size_t Table::erase(", select)
 
 

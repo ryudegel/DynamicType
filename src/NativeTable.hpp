@@ -30,6 +30,13 @@ public:
     static constexpr std::size_t primary{0U};
     static constexpr std::size_t all{5U};
 
+    // Optional, caller-owned destination for the fixed part of a primary read.
+    // A zero length on return means the entire record is in the first buffer.
+    struct Prefix final {
+        std::size_t length{0U};
+        std::array<std::uint8_t, 256U> bytes{};
+    };
+
     Table() noexcept = default;
     Table(const Table&) = delete;
     Table(Table&&) = delete;
@@ -48,7 +55,7 @@ public:
     // The first returned-count entries of many are valid. Existing entries
     // are reusable buffers, so the vector can remain larger after a shorter read.
     std::size_t select(const std::string& topic, std::size_t column, const Bytes& value,
-                       Results* many, Bytes* first);
+                       Results* many, Bytes* first, Prefix* prefixOut = nullptr);
     std::size_t erase(const std::string& topic, std::size_t column, const Bytes& value);
     std::size_t available();
 
@@ -142,7 +149,7 @@ private:
     void put(Cursor& cursor, Input input, std::size_t& remaining);
     std::size_t readable(Cursor& cursor) const;
     bool equal(Cursor& cursor, Input input) const;
-    void body(Id page, const Row& row, Bytes& out) const;
+    void body(Id page, const Row& row, Bytes& out, Prefix* prefixOut = nullptr) const;
     bool matches(Id page, const Row& row, const Query& request) const;
     Id find(const Query& request) const;
     Id stage(const Row& row, const Inputs& input);

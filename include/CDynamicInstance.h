@@ -582,6 +582,10 @@ public:
 private:
     MemberStatus read_member(std::uint32_t id, const FieldValue*& out) const noexcept;
     friend class DssDomainShmStore;
+    // Only the store can offer an owned octet sequence for transfer.
+    std::size_t octet_prefix_size();
+    bool from_snapshot(const std::uint8_t* prefix, std::size_t size,
+                       std::vector<std::uint8_t>& bytes, CdrProfile profile);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 

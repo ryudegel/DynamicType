@@ -187,6 +187,27 @@ void check_large_chains() {
             "large and small page reclamation");
 }
 
+void check_split_reads() {
+    const Segment segment{segment_name()};
+    Table table;
+    table.open(segment.name, 131072U);
+    for (const auto size : {32767U, 32768U, 32769U}) {
+        const auto record = patterned(size, 19U);
+        require(table.upsert("T", {2U}, {}, 0U, record), "split insert");
+        for (const auto requested : {0U, 52U, 256U, 257U}) {
+            Table::Prefix prefix{};
+            prefix.length = requested;
+            Bytes data;
+            require(table.select("T", Table::primary, {2U}, nullptr, &data, &prefix) == 1U,
+                    "split read");
+            const auto expected = (size >= 32768U && requested <= 256U) ? requested : 0U;
+            require(prefix.length == expected && data.size() == (size - expected) &&
+                    std::equal(record.begin(), record.begin() + expected, prefix.bytes.begin()) &&
+                    std::equal(record.begin() + expected, record.end(), data.begin()), "split boundary");
+        }
+    }
+}
+
 void check_versions() {
     const Segment segment{segment_name()};
     constexpr std::size_t size = 65536U;
@@ -199,7 +220,7 @@ void check_versions() {
         mapping.open(segment.name, size); // Keep Windows mapping alive across reopens.
     }
     const std::uint32_t legacy = 1U;
-    const auto data = patterned(30001U, 91U);
+    const auto data = patterned(40001U, 91U);
     std::memcpy(&mapping.data()[version], &legacy, sizeof(legacy));
     // Force the v1 recovery path to rebuild an empty arena from its own layout.
     mapping.data()[0] = 2U; // Phase::Staging
@@ -231,6 +252,13 @@ void check_versions() {
     Bytes found;
     require(reader.select("T", Table::primary, {1U}, nullptr, &found) == 1U &&
             found == data, "legacy reopen");
+    // First page has less than 256 B left, so both prefix and tail span pages.
+    Table::Prefix prefix{};
+    prefix.length = 256U;
+    require(reader.select("T", Table::primary, {1U}, nullptr, &found, &prefix) == 1U &&
+            prefix.length == 256U && found.size() == (data.size() - 256U) &&
+            std::equal(data.begin(), data.begin() + 256, prefix.bytes.begin()) &&
+            std::equal(data.begin() + 256, data.end(), found.begin()), "legacy split read");
     require(reader.erase("T", Table::primary, {1U}) == 1U && reader.available() == initial &&
             std::memcmp(&mapping.data()[version], &legacy, sizeof(legacy)) == 0, "legacy release");
 }
@@ -350,6 +378,7 @@ int main() {
         check_open_guards();
         check_lifetime();
         check_versions();
+        check_split_reads();
         check_large_chains();
         std::mt19937 random(seed);
         for (const auto capacity : std::array<std::size_t, 3U>{4096U, 20613U, 524288U}) {

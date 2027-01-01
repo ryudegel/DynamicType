@@ -97,7 +97,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, windows-2022]
-        suite: [Boost vs native, P0 lookup, P1 decode]
+        suite: [Boost vs native, P0 lookup, P1 decode, P2 key read]
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -121,6 +121,13 @@ jobs:
         with:
           ref: c8417dfcdc38b6c26dcb319e06b40d1fc3dddd49
           path: p0
+          persist-credentials: false
+      - name: Check out the native store before P2
+        if: matrix.suite == 'P2 key read'
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: 9a9a3c6947fe09bdc0afead5dae24d9d98292f86
+          path: p1
           persist-credentials: false
       - name: Verify and unpack Boost headers for the baseline only
         shell: bash
@@ -249,3 +256,40 @@ jobs:
             results/decode.csv
             results/decode-raw.csv
             results/decode.md
+
+      - name: Build isolated key clients with and without phase probes
+        if: matrix.suite == 'P2 key read'
+        shell: bash
+        run: |
+          set -euo pipefail
+          opts=(-DCMAKE_BUILD_TYPE=Release -DDSS_LOOKUP_PROFILE=ON)
+          if [[ "$RUNNER_OS" == Windows ]]; then opts+=(-G "Visual Studio 17 2022" -A x64); fi
+          cmake -S tests/compare -B build/boost "${opts[@]}" -DDSS_REFERENCE_SOURCE=reference -DDSS_REFERENCE_HEADERS=boost_1_87_0
+          cmake -S tests/compare -B build/p1 "${opts[@]}" -DDSS_P1_SOURCE=p1
+          cmake -S tests/compare -B build/native "${opts[@]}"
+          for backend in boost p1 native; do
+            cmake --build "build/$backend" --config Release --target key_read key_read_trace --parallel 2
+          done
+      - name: Compare key reads, lock scope and concurrent updates
+        if: matrix.suite == 'P2 key read'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python tools/run_key_read.py build/boost build/p1 build/native results --trace
+          cat results/key-read.md >> "$GITHUB_STEP_SUMMARY"
+          awk '{sub(/\r$/,""); print "DSS_READ," $0}' results/key-read.csv
+          awk '{sub(/\r$/,""); print "DSS_READ_RAW," $0}' results/key-read-raw.csv
+          awk '{sub(/\r$/,""); print "DSS_PHASE," $0}' results/key-phases.csv
+          awk '{sub(/\r$/,""); print "DSS_PHASE_RAW," $0}' results/key-phases-raw.csv
+      - name: Save P2 results and phase measurements
+        if: matrix.suite == 'P2 key read'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: key-read-${{ matrix.os }}
+          if-no-files-found: error
+          path: |
+            results/key-read.csv
+            results/key-read-raw.csv
+            results/key-read.md
+            results/key-phases.csv
+            results/key-phases-raw.csv

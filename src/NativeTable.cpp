@@ -565,11 +565,29 @@ bool Table::equal(Cursor& cursor, const Input input) const
     return same;
 }
 
-void Table::body(const Id page, const Row& row, Bytes& result) const
+void Table::body(const Id page, const Row& row, Bytes& result, Prefix* const prefixOut) const
 {
     Cursor cursor{page, sizeof(Row)};
-    const std::size_t size{row.lengths.at(bodyField)};
+    std::size_t size{row.lengths.at(bodyField)};
     advance(cursor, length(row) - sizeof(Row) - size);
+    // Both parts come from the same locked snapshot, even across extents.
+    // Use only trusted schema offsets here. Validate wire lengths after unlock.
+    if (prefixOut != nullptr) {
+        constexpr std::size_t minimumSplit{32U * 1024U};
+        if ((size < minimumSplit) || (prefixOut->length > prefixOut->bytes.size()) ||
+            (prefixOut->length >= size)) {
+            prefixOut->length = 0U;
+        }
+        std::size_t copied{0U};
+        while (copied < prefixOut->length) {
+            const auto n{std::min(prefixOut->length - copied, readable(cursor))};
+            const auto offset{payload(cursor.page) + cursor.offset};
+            static_cast<void>(std::memcpy(&prefixOut->bytes.at(copied), &mapping_.data()[offset], n));
+            cursor.offset += n;
+            copied += n;
+        }
+        size -= copied;
+    }
     result.clear();
     result.reserve(size);
     while (result.size() < size) {
@@ -774,7 +792,7 @@ bool Table::upsert(const std::string& topic, const Bytes& key, const Conditions&
 }
 
 std::size_t Table::select(const std::string& topic, const std::size_t column, const Bytes& value,
-                          Results* const many, Bytes* const first)
+                          Results* const many, Bytes* const first, Prefix* const prefixOut)
 {
     recover();
     require(column <= all);
@@ -788,7 +806,7 @@ std::size_t Table::select(const std::string& topic, const std::size_t column, co
         if (matches(page, row, request)) {
             ++count;
             if (first != nullptr) {
-                body(page, row, *first);
+                body(page, row, *first, prefixOut);
                 break;
             }
             if (many != nullptr) {

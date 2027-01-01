@@ -378,6 +378,8 @@ bool DssDomainShmStore::find_by_key(const std::string& topic, const CDynamicInst
 {
     ReadLease lease{impl_->cache};
     auto& bytes{lease.first()};
+    Table::Prefix header{};
+    header.length = out.octet_prefix_size();
     {
         const CShmRobustLockGuard guard{impl_->mutex};
         if ((key.schema == nullptr) || (out.schema == nullptr) ||
@@ -392,11 +394,14 @@ bool DssDomainShmStore::find_by_key(const std::string& topic, const CDynamicInst
         if ((inputTypes != outputTypes) && !impl_->compatible(topic, outputTypes, out.schema->fq_name)) {
             return false;
         }
-        if (impl_->table.select(topic, Table::primary, key.extract_composite_key_bytes(), nullptr, &bytes) == 0U) {
+        if (impl_->table.select(topic, Table::primary, key.extract_composite_key_bytes(),
+                                nullptr, &bytes, &header) == 0U) {
             return false;
         }
     }
-    return out.from_cdr_buffer(bytes, impl_->profile);
+    // The decode target trades its old sequence buffer for the owned snapshot.
+    // Validation and publication both run after releasing the domain mutex.
+    return out.from_snapshot(header.bytes.data(), header.length, bytes, impl_->profile);
 }
 
 std::shared_ptr<CDynamicInstance> DssDomainShmStore::find_by_key(const std::string& topic,
