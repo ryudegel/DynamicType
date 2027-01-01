@@ -42,6 +42,27 @@ jobs:
           ASAN_OPTIONS: detect_leaks=1:abort_on_error=1
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
         run: ctest --test-dir build -C ${{ matrix.config }} --no-tests=error --output-on-failure --verbose
+      - name: Benchmark static and dynamic shared-memory operations
+        if: matrix.config == 'Release'
+        shell: bash
+        run: |
+          set -euo pipefail
+          exe=build/dss_size_benchmark
+          if [[ "$RUNNER_OS" == Windows ]]; then exe=build/Release/dss_size_benchmark.exe; fi
+          "$exe" customer/tests/Sensor.idl build/size-raw.csv
+          python customer/tools/size_summary.py build/size-raw.csv build/size-summary.csv build/size-results.md
+          cat build/size-results.md >> "$GITHUB_STEP_SUMMARY"
+          awk '{sub(/\r$/,""); print "DSS_RAW," $0}' build/size-raw.csv
+      - name: Save benchmark samples and medians
+        if: matrix.config == 'Release'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: size-${{ matrix.os }}
+          if-no-files-found: error
+          path: |
+            build/size-raw.csv
+            build/size-summary.csv
+            build/size-results.md
       - name: Legacy regression on isolated Windows runner
         if: runner.os == 'Windows'
         working-directory: build

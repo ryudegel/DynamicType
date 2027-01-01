@@ -33,6 +33,7 @@ src/NativeTable.cpp
 src/NativeTable.hpp
 src/dss_c_api.cpp
 tools/dss_idl_gen.py
+tools/size_summary.py
 tools/analyze_native.sh
 tests/Sensor.idl
 tests/Reading.idl
@@ -44,6 +45,7 @@ tests/member_access_test.cpp
 tests/codegen_limits.py
 tests/ipc_native_test.cpp
 tests/store_test.cpp
+tests/size_benchmark.cpp
 tests/table_model_test.cpp
 tests/table_recovery_test.cpp
 docs/INDEPENDENT_BUILD.md
