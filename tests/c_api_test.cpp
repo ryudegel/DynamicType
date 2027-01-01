@@ -33,6 +33,28 @@ void check_registry_arguments(DssRegistryHandle registry) {
     require(add(kind, valid.data(), valid.size()) == 1, "invalid input changed Matrix");
 }
 
+void check_member_flag_updates(DssRegistryHandle registry) {
+    require(dss_registry_load_idl_string(registry,
+        "struct Flags { @id(41) @key long value; long tail; };", ".") == 1, "parse key flags");
+    const auto hash = [registry]() { return dss_registry_compute_type_hash(registry, "Flags"); };
+    const auto set = [registry](int key, int cond, int optional) {
+        return dss_registry_set_member_flags(registry, "Flags", "value", key, cond, optional);
+    };
+    // Compare the edited schema to a separately parsed declaration containing
+    // the explicit member ID and its implicitly numbered successor.
+    DSS::CTypeRegistry expected;
+    require(expected.load_idl_string(
+        "struct Flags { @id(41) @optional long value; long tail; };"), "parse optional flags");
+    const auto as_optional = expected.compute_type_hash("Flags");
+    const auto as_key = hash();
+    require(as_key != 0U && as_optional != 0U && as_key != as_optional, "flag hashes");
+    require(set(-1, 1, 1) == 0 && hash() == as_key, "invalid flags changed condition index");
+    require(set(0, -1, 1) == 1 && hash() == as_optional, "key to optional lost member ID");
+    require(set(1, -1, 0) == 1 && hash() == as_key, "optional to key lost member ID");
+    require(dss_registry_freeze_type(registry, "Flags") == 1, "freeze flag test");
+    require(set(0, 1, 1) == 0 && hash() == as_key, "changed frozen flags");
+}
+
 struct Domain final {
     const int id = 420000000 + static_cast<int>(DSS::CShmRobustMutex::current_pid() % 10000000);
     ~Domain() noexcept { dss_store_remove_segment(id); }
@@ -48,6 +70,7 @@ int main() try {
         "struct Device { @key long id; @cond string<16> room; @cond long state; };", "."),
         "parse Device");
     check_registry_arguments(registry.get());
+    check_member_flag_updates(registry.get());
     std::unique_ptr<DssStoreOpaque, decltype(&dss_store_destroy)> store{
         dss_store_create(domain.id, capacity, registry.get()), dss_store_destroy};
     std::unique_ptr<DssInstanceOpaque, decltype(&dss_instance_destroy)> row{

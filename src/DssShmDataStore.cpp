@@ -4,6 +4,7 @@
 #include "NativeTable.hpp"
 
 #include <limits>
+#include <stdexcept>
 #include <utility>
 
 namespace DSS {
@@ -16,10 +17,14 @@ using native::Table;
 using Instances = std::vector<std::shared_ptr<CDynamicInstance>>;
 static_assert(MAX_COND_FIELDS == 4U, "Revise the native segment format before extending indexes");
 
-std::string domainName(const int domain)
+std::string domainName(const int domain, const CdrProfile profile)
 {
     // Distinct namespace prevents a native process from overwriting old segments.
-    return "domain_" + std::to_string(domain) + "_sm_native_v2";
+    if ((profile != CdrProfile::DssLegacy) && (profile != CdrProfile::Xcdr1Final)) {
+        throw std::invalid_argument{"DSS: unsupported CDR profile"};
+    }
+    const auto base = "domain_" + std::to_string(domain) + "_sm_native_v2";
+    return (profile == CdrProfile::Xcdr1Final) ? base + "_xcdr1" : base;
 }
 
 bool describe(const CTypeRegistry& registry, const TypeDescriptor& type, Schema& out)
@@ -39,11 +44,13 @@ bool describe(const CTypeRegistry& registry, const TypeDescriptor& type, Schema&
 struct DssDomainShmStore::Impl final {
     const std::string name;
     const CTypeRegistry* const registry;
+    const CdrProfile profile;
     CShmRobustMutex mutex;
     Table table{};
 
-    Impl(const int domain, const std::size_t bytes, const CTypeRegistry* const types)
-        : name{domainName(domain)}, registry{types}, mutex{name + "_mtx"}
+    Impl(const int domain, const std::size_t bytes, const CTypeRegistry* const types,
+         const CdrProfile wire)
+        : name{domainName(domain, wire)}, registry{types}, profile{wire}, mutex{name + "_mtx"}
     {
         const CShmRobustLockGuard guard{mutex};
         table.open(name, bytes);
@@ -91,7 +98,7 @@ struct DssDomainShmStore::Impl final {
         for (const auto& bytes : snapshot) {
             auto value = CDynamicInstance::create(*registry, type);
             if (value != nullptr) {
-                if (value->from_cdr_buffer(bytes)) {
+                if (value->from_cdr_buffer(bytes, profile)) {
                     values.push_back(std::move(value));
                 }
             }
@@ -101,18 +108,35 @@ struct DssDomainShmStore::Impl final {
 };
 
 DssDomainShmStore::DssDomainShmStore(const int domain, const std::size_t size, const CTypeRegistry& registry)
-    : impl_{std::make_unique<Impl>(domain, size, &registry)} {}
+    : DssDomainShmStore{domain, size, registry, CdrProfile::DssLegacy} {}
 
 DssDomainShmStore::DssDomainShmStore(const int domain, const std::size_t size)
-    : impl_{std::make_unique<Impl>(domain, size, nullptr)} {}
+    : DssDomainShmStore{domain, size, CdrProfile::DssLegacy} {}
+
+DssDomainShmStore::DssDomainShmStore(const int domain, const std::size_t size,
+                                     const CTypeRegistry& registry, const CdrProfile profile)
+    : impl_{std::make_unique<Impl>(domain, size, &registry, profile)} {}
+
+DssDomainShmStore::DssDomainShmStore(const int domain, const std::size_t size, const CdrProfile profile)
+    : impl_{std::make_unique<Impl>(domain, size, nullptr, profile)} {}
+
+CdrProfile DssDomainShmStore::profile() const noexcept
+{
+    return impl_->profile;
+}
 
 DssDomainShmStore::~DssDomainShmStore() noexcept = default;
 
 bool DssDomainShmStore::remove_segment(const int domain) noexcept
 {
+    return remove_segment(domain, CdrProfile::DssLegacy);
+}
+
+bool DssDomainShmStore::remove_segment(const int domain, const CdrProfile profile) noexcept
+{
     bool success{false};
     try {
-        const auto name = domainName(domain);
+        const auto name = domainName(domain, profile);
         const auto mutex = name + "_mtx";
         if (native::Mapping::remove(name)) {
             success = CShmRobustMutex::remove(mutex);
@@ -198,7 +222,7 @@ Bytes DssDomainShmStore::upsert(const std::string& topic, const CDynamicInstance
         return {};
     }
     const Bytes key{inst.extract_composite_key_bytes()};
-    Bytes payload{inst.to_cdr_buffer()};
+    Bytes payload{inst.to_cdr_buffer(impl_->profile)};
     Conditions conditions{};
     for (std::size_t i{0U}; i < schema.conditions; ++i) {
         conditions.at(i) = inst.extract_cond_slot_bytes(i);
@@ -277,7 +301,7 @@ bool DssDomainShmStore::find_by_key(const std::string& topic, const CDynamicInst
             return false;
         }
     }
-    return out.from_cdr_buffer(bytes);
+    return out.from_cdr_buffer(bytes, impl_->profile);
 }
 
 std::shared_ptr<CDynamicInstance> DssDomainShmStore::find_by_key(const std::string& topic,
@@ -345,7 +369,7 @@ bool DssDomainShmStore::find_first_by_cond_slot(const std::string& topic, const 
             return false;
         }
     }
-    return out.from_cdr_buffer(bytes);
+    return out.from_cdr_buffer(bytes, impl_->profile);
 }
 
 std::size_t DssDomainShmStore::for_each_by_cond_slot(
@@ -365,7 +389,7 @@ std::size_t DssDomainShmStore::for_each_by_cond_slot(
     }
     std::size_t count{0U};
     for (const auto& bytes : rows) {
-        if (cursor.from_cdr_buffer(bytes)) {
+        if (cursor.from_cdr_buffer(bytes, impl_->profile)) {
             cb(cursor);
             ++count;
         }

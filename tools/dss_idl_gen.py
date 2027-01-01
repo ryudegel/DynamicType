@@ -2,9 +2,9 @@
 """
 dss_idl_gen.py - OMG IDL / DDS XML to C++17 Static Type Code Generator for DSS SHM Store
 
-Generates C++17 static structs, unions, enums, typedefs, and constants that are
-100% OMG XCDR1 (CDR_LE) wire-compatible with DSS::CDynamicInstance and
-DSS::DssDomainShmStore (Method 1: Dynamic <-> Static <-> Python/C# shared topic interop).
+Generates C++17 static structs, unions, enums, typedefs, and constants.
+Use --xcdr1-optional with FINAL structs for little-endian XCDR1 optional
+member headers. The default keeps the legacy DSS one-byte presence marker.
 
 Features:
   - Parses both OMG IDL (.idl) and RTI/UMAA DDS XML (.xml) files or entire directories
@@ -153,6 +153,7 @@ class MemberDesc:
     is_key: bool = False
     is_cond: bool = False
     is_optional: bool = False
+    member_id: Optional[int] = None
     string_max_length: int = 0
     sequence_max_length: int = 0  # 0 = not a sequence, -1 = unbounded, >0 = bounded
     array_dimensions: List[int] = field(default_factory=list)
@@ -186,6 +187,7 @@ class MemberDesc:
             is_key=self.is_key,
             is_cond=self.is_cond,
             is_optional=self.is_optional,
+            member_id=self.member_id,
             string_max_length=self.string_max_length,
             sequence_max_length=self.sequence_max_length,
             array_dimensions=list(self.array_dimensions),
@@ -233,6 +235,40 @@ class TypeDesc:
 # =============================================================================
 # 2. IDL / XML Parser & Schema Resolver (mirrors CTypeRegistry.hpp)
 # =============================================================================
+
+MAX_MEMBER_ID = 0x0FFFBFFF  # higher 28-bit values are reserved
+
+
+def parse_member_id(literal: str, current: Optional[int]) -> int:
+    if current is not None:
+        raise ValueError("duplicate @id on one member")
+    literal = literal.strip()
+    if not re.fullmatch(r"(?:[0-9]+|0[xX][0-9a-fA-F]+)", literal):
+        raise ValueError("member ID requires an unsigned decimal or hexadecimal literal")
+    value = int(literal, 16 if literal.lower().startswith("0x") else 10)
+    if value > MAX_MEMBER_ID:
+        raise ValueError("member ID outside the supported range")
+    return value
+
+
+def assign_member_ids(td: TypeDesc) -> None:
+    # The previous declared ID also seeds the next inherited/sequential ID.
+    used: Set[int] = set()
+    names: Set[str] = set()
+    candidate = 0
+    for m in td.members:
+        if not m.name or m.name in names:
+            raise ValueError(f"{td.fq_name}: empty or duplicate member name {m.name}")
+        names.add(m.name)
+        if m.is_key and m.is_optional:
+            raise ValueError(f"{td.fq_name}.{m.name}: @key and @optional conflict")
+        if m.member_id is None:
+            m.member_id = candidate
+        if m.member_id > MAX_MEMBER_ID or m.member_id in used:
+            raise ValueError(f"{td.fq_name}.{m.name}: duplicate or reserved member ID {m.member_id}")
+        used.add(m.member_id)
+        candidate = m.member_id + 1
+
 
 class SchemaRegistry:
     def __init__(self, include_dirs: Optional[Sequence[Path]] = None) -> None:
@@ -511,6 +547,26 @@ class SchemaRegistry:
                 p[0] += 1
         return aname
 
+    def _member_annotation(self, tok: List[str], p: List[int],
+                           member_id: Optional[int]) -> Tuple[str, Optional[int]]:
+        start = p[0]
+        name = self._skip_annotation(tok, p)
+        if name in ("hashid", "idl::hashid", "builtin::hashid"):
+            raise ValueError("@hashid is not supported by sequential member IDs")
+        args = tok[start + 2:p[0]]
+        if args[1:3] == ["value", "="]:
+            args = args[:1] + args[3:]
+        if name in ("autoid", "idl::autoid", "builtin::autoid"):
+            if [part.lower() for part in args] != ["(", "sequential", ")"]:
+                raise ValueError("only @autoid(SEQUENTIAL) is supported, not HASH")
+        if name in ("id", "idl::id", "builtin::id"):
+            if len(args) != 3 or args[0] != "(" or args[2] != ")":
+                raise ValueError("expected @id(n) on a member")
+            member_id = parse_member_id(args[1], member_id)
+        if len(args) == 3 and args[1].lower() in ("false", "0"):
+            name = ""
+        return name, member_id
+
     def _register_type(self, td: TypeDesc) -> None:
         if td.fq_name in self.types and self.types[td.fq_name].members:
             return
@@ -546,6 +602,12 @@ class SchemaRegistry:
                 continue
             if t == "@":
                 p[0] += 1
+                if p[0] < n and tok[p[0]].lower().split("::")[-1] in ("autoid", "hashid", "id"):
+                    p[0] -= 1
+                    _, member_id = self._member_annotation(tok, p, None)
+                    if member_id is not None:
+                        raise ValueError("@id requires a struct member")
+                    continue
                 if p[0] < n and tok[p[0]] == "annotation":
                     while p[0] < n and tok[p[0]] != "}":
                         p[0] += 1
@@ -732,6 +794,7 @@ class SchemaRegistry:
                         scope=scope,
                         base_type=base_t,
                     )
+                    next_id: Optional[int] = None
                     next_key = False
                     next_cond = False
                     next_opt = False
@@ -744,7 +807,7 @@ class SchemaRegistry:
                             p[0] += 1
                             continue
                         if tok[p[0]] == "@":
-                            aname = self._skip_annotation(tok, p)
+                            aname, next_id = self._member_annotation(tok, p, next_id)
                             if aname in ("key", "idl::key", "builtin::key"):
                                 next_key = True
                             elif aname in ("cond", "dss::cond"):
@@ -758,7 +821,7 @@ class SchemaRegistry:
                         trail_cond = False
                         trail_opt = False
                         while p[0] < n and tok[p[0]] == "@":
-                            aname = self._skip_annotation(tok, p)
+                            aname, next_id = self._member_annotation(tok, p, next_id)
                             if aname in ("key", "idl::key", "builtin::key"):
                                 trail_key = True
                             elif aname in ("cond", "dss::cond"):
@@ -767,13 +830,17 @@ class SchemaRegistry:
                                 trail_opt = True
                         if p[0] < n and tok[p[0]] == ";":
                             p[0] += 1
+                        if next_id is not None and len(mem_list) != 1:
+                            raise ValueError("@id cannot apply to multiple declarators")
                         for mem in mem_list:
+                            mem.member_id = next_id
                             mem.is_key = mem.is_key or next_key or trail_key
                             mem.is_cond = mem.is_cond or next_cond or trail_cond
                             mem.is_optional = mem.is_optional or next_opt or trail_opt
                             if mem.name:
                                 td.members.append(mem)
                         next_key = next_cond = next_opt = False
+                        next_id = None
 
                     if p[0] < n and tok[p[0]] == "}":
                         p[0] += 1
@@ -914,6 +981,15 @@ class SchemaRegistry:
 
     def parse_xml_string(self, src: str, caller_dir: Optional[Path] = None) -> None:
         root = ET.fromstring(src)
+        for node in root.iter():
+            attributes = list(node.attrib.items())
+            if self._strip_ns(node.tag) in ("annotate", "annotation"):
+                attributes.append((node.attrib.get("name", ""), node.attrib.get("value", "")))
+            for key, value in attributes:
+                if key.lower() in ("autoid", "idl::autoid") and value.strip().lower() != "sequential":
+                    raise ValueError("XML autoid requires SEQUENTIAL, not HASH")
+                if key.lower() in ("hashid", "idl::hashid", "builtin::hashid"):
+                    raise ValueError("XML hashid is not supported")
         rtag = self._strip_ns(root.tag)
         if rtag in ("types", "dds"):
             self._parse_xml_scope(root, "", caller_dir)
@@ -1030,6 +1106,8 @@ class SchemaRegistry:
             is_optional=node.attrib.get("optional", "").lower() in ("true", "1"),
             source_scope=scope,
         )
+        if "id" in node.attrib:
+            m.member_id = parse_member_id(node.attrib["id"], None)
         smax = node.attrib.get("stringMaxLength", "")
         if smax:
             m.raw_string_max_length = smax
@@ -1045,7 +1123,9 @@ class SchemaRegistry:
         for ch in node:
             if self._strip_ns(ch.tag) in ("annotate", "annotation"):
                 an = normalize_fqn(ch.attrib.get("name", "")).lower()
-                if an in ("cond", "dss::cond"):
+                if an in ("id", "idl::id", "builtin::id"):
+                    m.member_id = parse_member_id(ch.attrib.get("value", ""), m.member_id)
+                elif an in ("cond", "dss::cond"):
                     m.is_cond = True
                 elif an in ("key", "idl::key", "builtin::key"):
                     m.is_key = True
@@ -1190,8 +1270,10 @@ class SchemaRegistry:
             m.non_basic_type_name = self.resolve_type_fqn(m.non_basic_type_name, scope)
 
     def _resolve_inheritance_for(self, fq_name: str, depth: int = 0) -> None:
-        if depth > 32 or fq_name in self._resolved_inheritance:
+        if fq_name in self._resolved_inheritance:
             return
+        if depth > 32:
+            raise ValueError("inheritance cycle or nesting beyond depth 32")
         td = self.types.get(fq_name)
         if td is None:
             return
@@ -1209,12 +1291,12 @@ class SchemaRegistry:
             td.base_type = self.resolve_type_fqn(td.base_type, scope)
             self._resolve_inheritance_for(td.base_type, depth + 1)
             parent = self.get_type(td.base_type)
-            if parent and parent.category == "STRUCT":
-                parent_names = {pm.name for pm in parent.members}
-                filtered_own = [m for m in td.own_members if m.name not in parent_names]
-                td.own_members = filtered_own
-                td.members = [pm.clone() for pm in parent.members] + [m.clone() for m in filtered_own]
+            if parent is None or parent.category != "STRUCT":
+                raise ValueError(f"{td.fq_name}: missing struct base {td.base_type}")
+            td.members = [pm.clone() for pm in parent.members] + [m.clone() for m in td.own_members]
 
+        if td.category == "STRUCT":
+            assign_member_ids(td)
         self._resolved_inheritance.add(fq_name)
 
     def finalize(self) -> None:
@@ -1224,7 +1306,7 @@ class SchemaRegistry:
 
 
 # =============================================================================
-# 3. C++17 Code Generator (100% OMG XCDR1 wire-compatible with CDynamicInstance)
+# 3. Standalone C++17 generator with explicit optional framing selection
 # =============================================================================
 
 RUNTIME_HEADER = r"""#ifndef DSS_STATIC_CDR_RUNTIME_DEFINED
@@ -1291,7 +1373,7 @@ inline uint32_t checked_length(size_t count) {
 inline void size_bool(size_t& off, size_t) noexcept { off += 1; }
 inline void write_bool(std::vector<uint8_t>& buf, bool v, size_t) { buf.push_back(v ? 1 : 0); }
 inline bool read_bool(const uint8_t* data, size_t size, size_t& off, bool& out, size_t) noexcept {
-    if ((data == nullptr) || (off >= size)) { return false; }
+    if ((data == nullptr) || (off >= size) || (data[off] > 1U)) { return false; }
     out = (data[off++] != 0);
     return true;
 }
@@ -1342,6 +1424,7 @@ inline void size_string(const std::string& s, size_t& off, size_t base) noexcept
 }
 
 inline void write_string(std::vector<uint8_t>& buf, const std::string& s, size_t base) {
+    if (s.find('\0') != std::string::npos) { throw std::invalid_argument{"embedded NUL in string"}; }
     align_write(buf, sizeof(uint32_t), base);
     const uint32_t cdr_len{checked_length(s.size() + 1U)};
     append_bytes(buf, &cdr_len, sizeof(cdr_len));
@@ -1355,21 +1438,58 @@ inline bool read_string(const uint8_t* data, size_t size, size_t& off, std::stri
     uint32_t cdr_len = 0;
     static_cast<void>(std::memcpy(&cdr_len, &data[off], sizeof(uint32_t)));
     off += sizeof(uint32_t);
-    if (static_cast<size_t>(cdr_len) > size - off) { return false; }
-    const size_t str_len = (cdr_len > 0) ? (static_cast<size_t>(cdr_len) - 1) : 0;
+    if ((cdr_len == 0U) || (static_cast<size_t>(cdr_len) > size - off)) { return false; }
+    const size_t str_len = static_cast<size_t>(cdr_len) - 1U;
     if (max_len > 0 && str_len > max_len) { return false; }
-    if (cdr_len > 0) {
-        if (data[off + str_len] != 0U) {
-            return false;
-        }
-        out.resize(str_len);
-        if (str_len > 0U) {
-            static_cast<void>(std::memcpy(out.data(), &data[off], str_len));
-        }
-        off += cdr_len;
-    } else {
-        out.clear();
+    if ((data[off + str_len] != 0U) || (std::memchr(&data[off], 0, str_len) != nullptr)) {
+        return false;
     }
+    out.resize(str_len);
+    if (str_len > 0U) {
+        static_cast<void>(std::memcpy(out.data(), &data[off], str_len));
+    }
+    off += cdr_len;
+    return true;
+}
+
+// FINAL XCDR1 optional fields. The four-byte header aligns with the outer
+// stream. The body starts a fresh alignment origin and carries no tail padding.
+inline constexpr size_t optional_header_size(uint32_t id, size_t length) noexcept {
+    return ((id <= 0x3F00U) && (length <= 0xFFFFU)) ? 4U : 12U;
+}
+
+inline void write_optional_header(std::vector<uint8_t>& buf, size_t base, uint32_t id,
+                                  size_t length, bool present) {
+    if ((id > 0x0FFFBFFFU) || (present != (length != 0U))) {
+        throw std::length_error{"invalid XCDR1 optional ID or length"};
+    }
+    const uint32_t count{checked_length(length)};
+    if (optional_header_size(id, length) == 4U) {
+        write_prim<uint32_t>(buf, id | (count << 16U), base);
+    } else {
+        write_prim<uint32_t>(buf, 0x00087F01U, base);
+        write_prim<uint32_t>(buf, id, base);
+        write_prim<uint32_t>(buf, count, base);
+    }
+}
+
+inline bool read_optional_header(const uint8_t* data, size_t size, size_t& offset, size_t base,
+                                 uint32_t expected, size_t& end) noexcept {
+    uint32_t header{0U};
+    if (!read_prim(data, size, offset, header, base)) { return false; }
+    if ((header & 0x8000U) != 0U) { return false; }
+    uint32_t id{header & 0x3FFFU};
+    uint32_t length{header >> 16U};
+    if (id == 0x3F01U) {
+        if (length != 8U) { return false; }
+        if (!read_prim(data, size, offset, id, base)) { return false; }
+        if (!read_prim(data, size, offset, length, base)) { return false; }
+        id &= 0xBFFFFFFFU; // accept the must-understand bit on known members
+    } else if (id > 0x3F00U) {
+        return false;
+    }
+    if ((id != expected) || (id > 0x0FFFBFFFU) || (length > (size - offset))) { return false; }
+    end = offset + length;
     return true;
 }
 
@@ -1402,7 +1522,9 @@ inline std::string get_char_array_str(const std::array<char, N>& src) {
 
 
 class CppCodeGenerator:
-    def __init__(self, reg: SchemaRegistry, namespace_prefix: str = "") -> None:
+    def __init__(self, reg: SchemaRegistry, namespace_prefix: str = "",
+                 xcdr1_optional: bool = False) -> None:
+        self.xcdr1_optional = xcdr1_optional
         self.reg = reg
         self.ns_prefix = normalize_fqn(namespace_prefix) if namespace_prefix else ""
 
@@ -1524,7 +1646,7 @@ class CppCodeGenerator:
 
     # -------------------------------------------------------------------------
     # Recursive Code Generation for CDR Size / Serialize / Deserialize
-    # Matches CDynamicInstance.hpp alignment & wire layout byte-for-byte!
+    # Keep the selected optional framing consistent for nested struct values.
     # -------------------------------------------------------------------------
     def _emit_elem_cdr(
         self,
@@ -1546,6 +1668,8 @@ class CppCodeGenerator:
             if op == "size":
                 lines.append(f"{indent}::DSS::StaticCdr::size_string({expr}, offset, base_offset);")
             elif op == "write":
+                if res.string_max_length > 0:
+                    lines.append(f'{indent}if (({expr}).size() > {res.string_max_length}u) {{ throw std::length_error{{"string bound"}}; }}')
                 lines.append(f"{indent}::DSS::StaticCdr::write_string(buf, {expr}, base_offset);")
             else:
                 max_len = res.string_max_length if res.string_max_length > 0 else 0
@@ -1643,6 +1767,73 @@ class CppCodeGenerator:
         lines.append(f"{indent}}}")
         return lines
 
+    def _emit_optional_helpers(self, m: MemberDesc) -> List[str]:
+        # Separate member-local scopes reuse the normal code for scalars, arrays,
+        # sequences, strings, and nested structs, with a bounded decode end.
+        name = safe_ident(m.name)
+        typ = self._member_cpp_type(m, include_optional=False)
+        lines = [
+            f"    static size_t dss_size_{name}(const {typ}& val) noexcept {{",
+            "        size_t offset{0U};",
+            "        constexpr size_t base_offset{0U};",
+            "        static_cast<void>(val); static_cast<void>(base_offset);",
+        ]
+        lines.extend(self._emit_field_cdr(m, "val", "size", "        ", False))
+        lines.extend([
+            "        return offset;",
+            "    }",
+            f"    static void dss_write_{name}(std::vector<uint8_t>& buf, const {typ}& val) {{",
+            "        const size_t base_offset{buf.size()};",
+            "        static_cast<void>(base_offset);",
+        ])
+        lines.extend(self._emit_field_cdr(m, "val", "write", "        ", False))
+        lines.extend([
+            "    }",
+            f"    static bool dss_read_{name}(const uint8_t* data, size_t size, size_t& offset, {typ}& val) {{",
+            "        const size_t base_offset{offset};",
+            "        static_cast<void>(base_offset);",
+        ])
+        lines.extend(self._emit_field_cdr(m, "val", "read", "        ", False))
+        lines.extend([
+            "        return offset == size;",
+            "    }",
+        ])
+        return lines
+
+    @staticmethod
+    def _emit_optional_cdr(m: MemberDesc, expr: str, op: str, indent: str) -> List[str]:
+        name = safe_ident(m.name)
+        ident = f"MEMBER_ID_{name}"
+        lines = [f"{indent}{{"]
+        if op == "read":
+            lines.extend([
+                f"{indent}    size_t dss_end{{0U}};",
+                f"{indent}    if (!::DSS::StaticCdr::read_optional_header(data, size, offset, base_offset, {ident}, dss_end)) {{ return false; }}",
+                f"{indent}    if (offset < dss_end) {{",
+                f"{indent}        if (!dss_read_{name}(data, dss_end, offset, ({expr}).emplace())) {{ return false; }}",
+                f"{indent}    }} else {{",
+                f"{indent}        ({expr}).reset();",
+                f"{indent}    }}",
+            ])
+        else:
+            lines.append(f"{indent}    const size_t dss_length{{({expr}) ? dss_size_{name}(*({expr})) : 0U}};")
+            if op == "size":
+                lines.extend([
+                    f"{indent}    ::DSS::StaticCdr::align_size(offset, 4U, base_offset);",
+                    f"{indent}    offset += ::DSS::StaticCdr::optional_header_size({ident}, dss_length) + dss_length;",
+                ])
+            else:
+                lines.extend([
+                    f"{indent}    ::DSS::StaticCdr::write_optional_header(buf, base_offset, {ident}, dss_length, ({expr}).has_value());",
+                    f"{indent}    if (({expr}).has_value()) {{",
+                    f"{indent}        const size_t dss_start{{buf.size()}};",
+                    f"{indent}        dss_write_{name}(buf, *({expr}));",
+                    f'{indent}        if ((buf.size() - dss_start) != dss_length) {{ throw std::length_error{{"optional member size mismatch"}}; }}',
+                    f"{indent}    }}",
+                ])
+        lines.append(f"{indent}}}")
+        return lines
+
     def _emit_field_cdr(
         self,
         m: MemberDesc,
@@ -1655,6 +1846,8 @@ class CppCodeGenerator:
         lines: List[str] = []
 
         if handle_optional and m.is_optional:
+            if self.xcdr1_optional:
+                return self._emit_optional_cdr(m, expr, op, indent)
             if op == "size":
                 lines.append(f"{indent}offset += 1u;")
                 lines.append(f"{indent}if (({expr}).has_value()) {{")
@@ -1668,7 +1861,7 @@ class CppCodeGenerator:
                 lines.append(f"{indent}}}")
                 return lines
             else:
-                lines.append(f"{indent}if (offset >= size) {{ return false; }}")
+                lines.append(f"{indent}if ((offset >= size) || (data[offset] > 1U)) {{ return false; }}")
                 lines.append(f"{indent}if (data[offset++] != 0u) {{")
                 lines.append(f"{indent}    ({expr}).emplace();")
                 lines.extend(self._emit_field_cdr(m, f"*({expr})", op, indent + "    ", False))
@@ -1701,6 +1894,8 @@ class CppCodeGenerator:
                 return lines
 
             elif op == "write":
+                if max_seq > 0:
+                    lines.append(f'{indent}if (({expr}).size() > {max_seq}u) {{ throw std::length_error{{"sequence bound"}}; }}')
                 lines.append(f"{indent}::DSS::StaticCdr::write_prim<uint32_t>(buf, ::DSS::StaticCdr::checked_length(({expr}).size()), base_offset);")
                 lines.append(f"{indent}if (!({expr}).empty()) {{")
                 if is_prim_like and elem_align > 1:
@@ -1856,6 +2051,9 @@ class CppCodeGenerator:
             raise ValueError("DSS shared memory supports at most four @cond fields per type")
 
         lines.append(f'    static constexpr const char* dss_type_name() noexcept {{ return "{td.fq_name}"; }}')
+        lines.append(f"    static constexpr bool XCDR1_OPTIONAL = {str(self.xcdr1_optional).lower()};")
+        for member in td.members:
+            lines.append(f"    static constexpr uint32_t MEMBER_ID_{safe_ident(member.name)} = {member.member_id}u;")
         lines.append(f"    static constexpr size_t KEY_COUNT = {len(key_members)}u;")
         lines.append(f"    static constexpr size_t COND_COUNT = {len(cond_members)}u;")
 
@@ -1880,22 +2078,26 @@ class CppCodeGenerator:
             lines.append("    }")
 
         lines.append("")
+        if self.xcdr1_optional:
+            for m in td.members:
+                if m.is_optional:
+                    lines.extend(self._emit_optional_helpers(m))
         lines.append("    void calculate_cdr_body_size(size_t& offset, size_t base_offset) const noexcept {")
         lines.append("        static_cast<void>(offset); static_cast<void>(base_offset);")
         for m in td.members:
-            lines.extend(self._emit_field_cdr(m, safe_ident(m.name), "size", "        "))
+            lines.extend(self._emit_field_cdr(m, f"this->{safe_ident(m.name)}", "size", "        "))
         lines.append("    }")
 
         lines.append("    void serialize_cdr_body(std::vector<uint8_t>& buf, size_t base_offset) const {")
         lines.append("        static_cast<void>(buf); static_cast<void>(base_offset);")
         for m in td.members:
-            lines.extend(self._emit_field_cdr(m, safe_ident(m.name), "write", "        "))
+            lines.extend(self._emit_field_cdr(m, f"this->{safe_ident(m.name)}", "write", "        "))
         lines.append("    }")
 
         lines.append("    bool deserialize_cdr_body(const uint8_t* data, size_t size, size_t& offset, size_t base_offset) {")
         lines.append("        static_cast<void>(data); static_cast<void>(size); static_cast<void>(offset); static_cast<void>(base_offset);")
         for m in td.members:
-            lines.extend(self._emit_field_cdr(m, safe_ident(m.name), "read", "        "))
+            lines.extend(self._emit_field_cdr(m, f"this->{safe_ident(m.name)}", "read", "        "))
         lines.append("        return true;")
         lines.append("    }")
 
@@ -1922,7 +2124,14 @@ class CppCodeGenerator:
         lines.append("    bool from_cdr_buffer(const uint8_t* data, size_t size) {")
         lines.append("        size_t offset = 0;")
         lines.append("        if (!::DSS::StaticCdr::verify_and_skip_header(data, size, offset)) { return false; }")
-        lines.append("        return deserialize_cdr_body(data, size, offset, ::DSS::StaticCdr::ENCAPSULATION_HEADER_SIZE);")
+        if self.xcdr1_optional:
+            lines.append(f"        {sname} candidate{{}};")
+            lines.append("        if (!candidate.deserialize_cdr_body(data, size, offset, ::DSS::StaticCdr::ENCAPSULATION_HEADER_SIZE)) { return false; }")
+            lines.append("        if (offset != size) { return false; }")
+            lines.append("        *this = std::move(candidate);")
+            lines.append("        return true;")
+        else:
+            lines.append("        return deserialize_cdr_body(data, size, offset, ::DSS::StaticCdr::ENCAPSULATION_HEADER_SIZE);")
         lines.append("    }")
         lines.append("    bool from_cdr_buffer(const std::vector<uint8_t>& buf) {")
         lines.append("        return from_cdr_buffer(buf.data(), buf.size());")
@@ -1934,7 +2143,7 @@ class CppCodeGenerator:
             lines.append("        buf.reserve(64);")
             lines.append("        const size_t base_offset = 0; static_cast<void>(base_offset);")
             for km in key_members:
-                lines.extend(self._emit_field_cdr(km, safe_ident(km.name), "write", "        ", handle_optional=False))
+                lines.extend(self._emit_field_cdr(km, f"this->{safe_ident(km.name)}", "write", "        ", handle_optional=False))
         lines.append("        return buf;")
         lines.append("    }")
 
@@ -1946,7 +2155,11 @@ class CppCodeGenerator:
             lines.append("        switch (cond_slot) {")
             for slot, cm in enumerate(cond_members):
                 lines.append(f"            case {slot}u: {{")
-                lines.extend(self._emit_field_cdr(cm, safe_ident(cm.name), "write", "                ", handle_optional=False))
+                field = f"this->{safe_ident(cm.name)}"
+                if cm.is_optional:
+                    lines.append(f"                if (!{field}.has_value()) {{ break; }}")
+                    field = f"*({field})"
+                lines.extend(self._emit_field_cdr(cm, field, "write", "                ", handle_optional=False))
                 lines.append("                break;")
                 lines.append("            }")
             lines.append("            default: break;")
@@ -2084,7 +2297,7 @@ class CppCodeGenerator:
         out.extend([
             "",
             "// Auto-generated by dss_idl_gen.py",
-            "// OMG XCDR1 (CDR_LE) wire-compatible static C++17 types for DSS::DssDomainShmStore",
+            "// Generated C++17 types for the DSS little-endian shared-memory profile",
             "// DO NOT EDIT MANUALLY",
             "",
             "#include <array>",
@@ -2098,6 +2311,7 @@ class CppCodeGenerator:
             "#include <string>",
             "#include <string_view>",
             "#include <vector>",
+            "#include <utility>",
             "",
             RUNTIME_HEADER.strip(),
             "",
@@ -2146,7 +2360,7 @@ class CppCodeGenerator:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Generate OMG XCDR1 wire-compatible C++17 static types from IDL/XML schemas for DSS SHM Store."
+        description="Generate standalone C++17 static types from IDL/XML for DSS SHM."
     )
     parser.add_argument(
         "inputs",
@@ -2178,6 +2392,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="Optional traditional #ifndef header guard instead of #pragma once.",
     )
     parser.add_argument(
+        "--xcdr1-optional",
+        action="store_true",
+        help="Emit XCDR1 LE parameter headers for FINAL struct optional fields. Default: DSS legacy presence byte.",
+    )
+    parser.add_argument(
         "--verbose", "-v",
         action="store_true",
         help="Print summary of parsed types and generated output.",
@@ -2185,10 +2404,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     args = parser.parse_args(argv)
     reg = SchemaRegistry(include_dirs=args.include_dir)
-    file_cnt = reg.load_inputs(args.inputs)
-
-    gen = CppCodeGenerator(reg, namespace_prefix=args.namespace_prefix)
-    header_code = gen.generate_header(guard_name=args.guard)
+    try:
+        file_cnt = reg.load_inputs(args.inputs)
+        gen = CppCodeGenerator(reg, namespace_prefix=args.namespace_prefix, xcdr1_optional=args.xcdr1_optional)
+        header_code = gen.generate_header(guard_name=args.guard)
+    except ValueError as exc:
+        parser.error(str(exc))
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(header_code, encoding="utf-8", newline="\n")

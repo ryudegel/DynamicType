@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <type_traits>
 #include <utility>
 #include <memory>
 #include <string>
@@ -19,10 +20,27 @@ namespace DSS {
 
 inline constexpr std::size_t MAX_COND_FIELDS{4U};
 
+namespace detail {
+// Generators preceding the optional profile flag use the DSS legacy format.
+template<typename StaticT, typename = void>
+struct StaticProfile {
+    static constexpr CdrProfile value{CdrProfile::DssLegacy};
+};
+
+template<typename StaticT>
+struct StaticProfile<StaticT, std::void_t<decltype(StaticT::XCDR1_OPTIONAL)>> {
+    static constexpr CdrProfile value{StaticT::XCDR1_OPTIONAL
+        ? CdrProfile::Xcdr1Final : CdrProfile::DssLegacy};
+};
+} // namespace detail
+
 class DSS_API DssDomainShmStore {
 public:
     DssDomainShmStore(int domain_id, size_t shm_size, const CTypeRegistry& registry);
     DssDomainShmStore(int domain_id, size_t shm_size);
+    DssDomainShmStore(int domain_id, size_t shm_size, const CTypeRegistry& registry, CdrProfile profile);
+    DssDomainShmStore(int domain_id, size_t shm_size, CdrProfile profile);
+    CdrProfile profile() const noexcept;
     ~DssDomainShmStore() noexcept;
 
     DssDomainShmStore(const DssDomainShmStore&) = delete;
@@ -30,6 +48,7 @@ public:
 
     bool ensure_topic(const std::string& topic_name);
     static bool remove_segment(int domain_id) noexcept;
+    static bool remove_segment(int domain_id, CdrProfile profile) noexcept;
 
     // --- DDS-Style Topic Schema Registration, Auto-Freeze & Cross-Process Hash Verification ---
     // First process registers (topic_name -> fq_type_name, 64-bit schema_hash) in SHM and freezes the type.
@@ -232,6 +251,7 @@ public:
 
     template <typename StaticT>
     std::vector<uint8_t> upsert_static(const std::string& topic_name, const StaticT& obj) {
+        if (detail::StaticProfile<StaticT>::value != profile()) { return {}; }
         constexpr std::size_t num_conds{static_cast<std::size_t>(StaticT::COND_COUNT)};
         if constexpr (num_conds > MAX_COND_FIELDS) {
             return {};
@@ -250,6 +270,7 @@ public:
 
     template <typename StaticT>
     bool find_by_key_static(const std::string& topic_name, const StaticT& key_probe, StaticT& out_obj) {
+        if (detail::StaticProfile<StaticT>::value != profile()) { return false; }
         std::vector<uint8_t> raw_cdr;
         if (!get_raw_cdr_by_key(topic_name, key_probe.extract_composite_key_bytes(), raw_cdr)) {
             return false;
@@ -259,6 +280,7 @@ public:
 
     template <typename StaticT>
     bool erase_by_key_static(const std::string& topic_name, const StaticT& key_probe) {
+        if (detail::StaticProfile<StaticT>::value != profile()) { return false; }
         return erase_raw_by_key(topic_name, key_probe.extract_composite_key_bytes());
     }
 
@@ -270,6 +292,7 @@ public:
         std::vector<StaticT>& out_list)
     {
         out_list.clear();
+        if (detail::StaticProfile<StaticT>::value != profile()) { return 0U; }
         static_cast<void>(for_each_raw_cdr_by_cond_slot(
             topic_name, cond_slot, cond_key_bytes,
             [&out_list](const uint8_t* data, size_t len) {
@@ -288,6 +311,7 @@ public:
         const std::vector<uint8_t>& cond_key_bytes,
         Callback&& cb)
     {
+        if (detail::StaticProfile<StaticT>::value != profile()) { return 0U; }
         size_t matched = 0;
         StaticT reusable{};
         static_cast<void>(for_each_raw_cdr_by_cond_slot(
@@ -304,6 +328,7 @@ public:
     template <typename StaticT>
     size_t get_all_static(const std::string& topic_name, std::vector<StaticT>& out_list) {
         out_list.clear();
+        if (detail::StaticProfile<StaticT>::value != profile()) { return 0U; }
         std::vector<std::vector<uint8_t>> raw_list;
         const auto row_count{get_all_raw_cdr(topic_name, raw_list)};
         out_list.reserve(row_count);

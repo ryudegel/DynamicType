@@ -26,6 +26,11 @@ enum class FieldKind : uint8_t {
 
 DSS_API std::string to_string(FieldKind k);
 
+// Member IDs identify fields, independently of their storage index.
+// The high part of the 28-bit range is reserved in this DSS profile.
+inline constexpr std::uint32_t invalid_member_id{0xFFFFFFFFU};
+inline constexpr std::uint32_t max_member_id{0x0FFFBFFFU};
+
 struct MemberDescriptor {
     std::string name;
     FieldKind kind = FieldKind::UNKNOWN;
@@ -46,6 +51,10 @@ struct MemberDescriptor {
     std::string raw_string_max_length;
     std::string raw_sequence_max_length;
     std::string raw_array_dimensions;
+
+    // Unspecified on input requests SEQUENTIAL assignment. Published
+    // STRUCT members and resolved_members always carry the effective ID.
+    std::uint32_t member_id{invalid_member_id};
 
     bool is_sequence() const noexcept { return sequence_max_length != 0; }
     bool is_array() const noexcept { return !array_dimensions.empty(); }
@@ -89,6 +98,28 @@ struct TypeDescriptor {
     std::vector<EnumEnumerator> enumerators;
     MemberDescriptor union_discriminator;
     MemberDescriptor resolved_union_discriminator;
+
+    int find_member_index_by_id(const std::uint32_t id) const noexcept {
+        if ((category == Category::STRUCT) && (id <= max_member_id)) {
+            // The common sequential case does not need an auxiliary map.
+            if ((id < members.size()) && (members[id].member_id == id)) {
+                return static_cast<int>(id);
+            }
+            for (std::size_t i{0U}; i < members.size(); ++i) {
+                if (members[i].member_id == id) { return static_cast<int>(i); }
+            }
+        }
+        return -1;
+    }
+
+    std::uint32_t get_member_id(const std::string_view field_name) const noexcept {
+        if (category == Category::STRUCT) {
+            for (const auto& member : members) {
+                if (member.name == field_name) { return member.member_id; }
+            }
+        }
+        return invalid_member_id;
+    }
 
     int find_member_index(std::string_view field_name) const {
         if (members.size() <= 16) {

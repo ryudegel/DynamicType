@@ -68,6 +68,14 @@ std::vector<Out> convert_numeric_array(const Array& source)
 
 class CDynamicInstance;
 
+// Both encodings use a four-byte CDR_LE encapsulation. The receiver must
+// know how optional members are framed before decoding a sample.
+enum class CdrProfile : std::uint8_t { DssLegacy, Xcdr1Final };
+
+enum class MemberStatus : std::uint8_t {
+    Ok, UnknownMember, NotPresent, TypeMismatch, OutOfRange, Unsupported
+};
+
 using FieldValue = std::variant<
     bool, uint8_t,
     int16_t, uint16_t, int32_t, uint32_t, int64_t, uint64_t,
@@ -275,6 +283,22 @@ public:
     static void reset_create_call_count() noexcept;
     static size_t primitive_byte_size(FieldKind k) noexcept;
 
+    // Direct struct access by ID. The variant alternative is the exact
+    // scalar representation. Path-based conversions remain available via set().
+    std::uint32_t get_member_id_by_name(std::string_view name) const noexcept;
+    MemberStatus set_value(std::uint32_t id, FieldValue value);
+    template<typename T>
+    MemberStatus get_value(std::uint32_t id, T& out) const {
+        const FieldValue* stored{nullptr};
+        const auto status = read_member(id, stored);
+        if (status != MemberStatus::Ok) { return status; }
+        const auto* value = std::get_if<T>(stored);
+        if (value == nullptr) { return MemberStatus::TypeMismatch; }
+        out = *value;
+        return MemberStatus::Ok;
+    }
+    MemberStatus clear_optional(std::uint32_t id);
+
     bool is_optional_present(const std::string& field_name) const;
     void reset_optional(const std::string& field_name);
     void clear();
@@ -443,6 +467,10 @@ public:
 
     std::vector<uint8_t> extract_composite_key_bytes() const;
     std::vector<uint8_t> extract_cond_slot_bytes(size_t cond_slot) const;
+    std::vector<uint8_t> to_cdr_buffer(CdrProfile profile) const;
+    size_t calculate_cdr_size(CdrProfile profile) const;
+    bool from_cdr_buffer(const uint8_t* data, size_t size, CdrProfile profile);
+    bool from_cdr_buffer(const std::vector<uint8_t>& buf, CdrProfile profile);
     std::vector<uint8_t> to_cdr_buffer() const;
     std::vector<uint8_t> to_cdr_buffer(size_t& out_byte_size) const;
     size_t to_cdr_buffer(std::vector<uint8_t>& out_buf) const;
@@ -552,6 +580,7 @@ public:
     }
 
 private:
+    MemberStatus read_member(std::uint32_t id, const FieldValue*& out) const noexcept;
     friend class DssDomainShmStore;
     struct Impl;
     std::unique_ptr<Impl> impl_;

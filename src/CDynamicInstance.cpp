@@ -120,6 +120,10 @@ struct CDynamicInstance::Impl {
     int32_t union_discriminator_value = 0;                   // Currently active discriminator (_d) value when type is UNION
     std::vector<FieldValue*> member_slots_;                  // [Optimization] Direct member index -> FieldValue* slot cache
 
+    // Reuse a private decode target. Only a complete sample replaces the
+    // active values. Nested shared_ptrs must never alias the active sample.
+    std::unique_ptr<Impl> pending_;
+
     Impl() = default;
     Impl(const Impl& other)
         : registry(other.registry),
@@ -131,6 +135,7 @@ struct CDynamicInstance::Impl {
     }
     Impl& operator=(const Impl& other) {
         if (this != &other) {
+            pending_.reset();
             registry = other.registry;
             schema = other.schema;
             values = other.values;
@@ -160,11 +165,20 @@ struct CDynamicInstance::Impl {
 
     // @optional field presence check and reset API
     bool is_optional_present(const std::string& field_name) const {
-        return present_optional_fields.count(field_name) > 0;
+        return present_optional_fields.count(field_name) > 0U;
     }
 
     void reset_optional(const std::string& field_name) {
-        present_optional_fields.erase(field_name);
+        if (schema == nullptr) { return; }
+        const auto idx = schema->find_member_index(field_name);
+        if (idx < 0) { return; }
+        const auto slot = static_cast<std::size_t>(idx);
+        if (!schema->members.at(slot).is_optional) { return; }
+        static_cast<void>(present_optional_fields.erase(field_name));
+        auto* const value = member_slots_.at(slot);
+        if (value != nullptr) {
+            clear_field(*value, get_resolved_member(slot));
+        }
     }
 
     // Reset all field values in-place for zero-allocation instance reuse (0 create() calls)
@@ -190,33 +204,37 @@ struct CDynamicInstance::Impl {
                                    }();
             if (!fv) { continue; }
 
-            std::visit([&](auto& arg) {
-                using T = std::decay_t<decltype(arg)>;
-                if constexpr (std::is_same_v<T, bool>) {
-                    arg = false;
-                } else if constexpr (std::is_arithmetic_v<T>) {
-                    arg = T(0);
-                } else if constexpr (std::is_same_v<T, std::string>) {
+            clear_field(*fv, resolved);
+        }
+    }
+
+    static void clear_field(FieldValue& value, const MemberDescriptor& resolved) {
+        std::visit([&](auto& arg) {
+            using T = std::decay_t<decltype(arg)>;
+            if constexpr (std::is_same_v<T, bool>) {
+                arg = false;
+            } else if constexpr (std::is_arithmetic_v<T>) {
+                arg = T(0);
+            } else if constexpr (std::is_same_v<T, std::string>) {
+                arg.clear();
+            } else if constexpr (std::is_same_v<T, std::vector<uint8_t>>) {
+                if (resolved.is_sequence()) {
                     arg.clear();
-                } else if constexpr (std::is_same_v<T, std::vector<uint8_t>>) {
-                    if (resolved.is_sequence()) {
-                        arg.clear();
-                    } else {
-                        std::fill(arg.begin(), arg.end(), uint8_t(0));
-                    }
-                } else if constexpr (std::is_same_v<T, std::shared_ptr<CDynamicInstance>>) {
-                    if (arg) { arg->clear(); }
-                } else if constexpr (std::is_same_v<T, std::vector<std::shared_ptr<CDynamicInstance>>>) {
-                    if (resolved.is_sequence()) {
-                        arg.clear();
-                    } else {
-                        for (auto& elem : arg) {
-                            if (elem) { elem->clear(); }
-                        }
+                } else {
+                    std::fill(arg.begin(), arg.end(), uint8_t(0));
+                }
+            } else if constexpr (std::is_same_v<T, std::shared_ptr<CDynamicInstance>>) {
+                if (arg) { arg->clear(); }
+            } else if constexpr (std::is_same_v<T, std::vector<std::shared_ptr<CDynamicInstance>>>) {
+                if (resolved.is_sequence()) {
+                    arg.clear();
+                } else {
+                    for (auto& elem : arg) {
+                        if (elem) { elem->clear(); }
                     }
                 }
-            }, *fv);
-        }
+            }
+        }, value);
     }
 
     void reset() { clear(); }
@@ -986,7 +1004,12 @@ struct CDynamicInstance::Impl {
 
     // Activate @optional flag and auto-switch UNION discriminator on field assignment
     void mark_field_active(const std::string& member_name) {
-        present_optional_fields.insert(member_name);
+        if ((schema != nullptr) && (schema->category == TypeDescriptor::Category::STRUCT)) {
+            const auto index = schema->find_member_index(member_name);
+            if ((index >= 0) && schema->members.at(static_cast<size_t>(index)).is_optional) {
+                static_cast<void>(present_optional_fields.insert(member_name));
+            }
+        }
         if (schema && schema->category == TypeDescriptor::Category::UNION) {
             if (member_name == "_d") {
                 if (auto* p = std::get_if<int32_t>(&values["_d"])) {
@@ -2437,6 +2460,8 @@ struct CDynamicInstance::Impl {
         if (!schema || !registry || cond_slot >= schema->cond_member_indices.size()) { return out; }
         out.reserve(32);
         size_t member_idx = schema->cond_member_indices[cond_slot];
+        const auto& raw = schema->members.at(member_idx);
+        if (raw.is_optional && !is_optional_present(raw.name)) { return {}; }
         const MemberDescriptor& resolved = get_resolved_member(member_idx);
         const FieldValue* fv = (member_idx < member_slots_.size() && member_slots_[member_idx])
                                    ? member_slots_[member_idx]
@@ -2450,41 +2475,79 @@ struct CDynamicInstance::Impl {
         return out;
     }
 
-    std::vector<uint8_t> to_cdr_buffer() const {
+    std::vector<uint8_t> to_cdr_buffer(CdrProfile profile = CdrProfile::DssLegacy) const {
         std::vector<uint8_t> out;
-        if (!schema || !registry) { return out; }
-        out.reserve(calculate_cdr_size());
-        CdrStream::write_header(out);
-        serialize_struct_body(out, CdrStream::ENCAPSULATION_HEADER_SIZE);
+        static_cast<void>(to_cdr_buffer(out, profile));
         return out;
     }
 
     std::vector<uint8_t> to_cdr_buffer(size_t& out_byte_size) const {
-        std::vector<uint8_t> out = to_cdr_buffer();
+        auto out = to_cdr_buffer();
         out_byte_size = out.size();
         return out;
     }
 
-    size_t to_cdr_buffer(std::vector<uint8_t>& out_buf) const {
+    size_t to_cdr_buffer(std::vector<uint8_t>& out_buf, CdrProfile profile = CdrProfile::DssLegacy) const {
         out_buf.clear();
-        if (!schema || !registry) { return 0; }
-        out_buf.reserve(calculate_cdr_size());
+        const auto count = calculate_cdr_size(profile);
+        if (count == 0U) { return 0U; }
+        out_buf.reserve(count);
         CdrStream::write_header(out_buf);
-        serialize_struct_body(out_buf, CdrStream::ENCAPSULATION_HEADER_SIZE);
+        serialize_struct_body(out_buf, CdrStream::ENCAPSULATION_HEADER_SIZE, profile == CdrProfile::Xcdr1Final);
         return out_buf.size();
     }
 
-    size_t calculate_cdr_size() const {
-        if (!schema || !registry) { return 0; }
-        size_t total_offset = CdrStream::ENCAPSULATION_HEADER_SIZE;
-        calculate_struct_cdr_size(total_offset, CdrStream::ENCAPSULATION_HEADER_SIZE);
-        return total_offset;
+    size_t calculate_cdr_size(CdrProfile profile = CdrProfile::DssLegacy) const {
+        if (!schema || !registry || ((profile != CdrProfile::DssLegacy) &&
+                                      (profile != CdrProfile::Xcdr1Final))) { return 0U; }
+        size_t offset{CdrStream::ENCAPSULATION_HEADER_SIZE};
+        calculate_struct_cdr_size(offset, CdrStream::ENCAPSULATION_HEADER_SIZE, profile == CdrProfile::Xcdr1Final);
+        return offset;
     }
 
-    bool from_cdr_buffer(const uint8_t* data, size_t size) {
-        size_t offset = 0;
+    bool detach_children(const std::size_t depth) {
+        if (depth > 32U) { return false; }
+        using Child = std::shared_ptr<CDynamicInstance>;
+        const auto detach = [depth](Child& item) {
+            if (!item || !item->impl_) { return false; }
+            if (item.use_count() > 1L) {
+                item = std::make_shared<CDynamicInstance>(*item);
+            }
+            return item->impl_->detach_children(depth + 1U);
+        };
+        for (auto& field : values) {
+            if (auto* one = std::get_if<Child>(&field.second)) {
+                if (!detach(*one)) { return false; }
+            } else if (auto* many = std::get_if<std::vector<Child>>(&field.second)) {
+                for (auto& child : *many) {
+                    if (!detach(child)) { return false; }
+                }
+            } else {
+                // Scalars and byte containers are already independently owned.
+            }
+        }
+        return true;
+    }
+
+    bool from_cdr_buffer(const uint8_t* data, size_t size, CdrProfile profile = CdrProfile::DssLegacy) {
+        if (!schema || !registry || ((profile != CdrProfile::DssLegacy) &&
+                                      (profile != CdrProfile::Xcdr1Final))) { return false; }
+        size_t offset{0U};
         if (!CdrStream::verify_and_skip_header(data, size, offset)) { return false; }
-        return deserialize_struct_body(data, size, offset, CdrStream::ENCAPSULATION_HEADER_SIZE);
+        const bool framed{profile == CdrProfile::Xcdr1Final};
+        if (framed && ((data[2] != 0U) || (data[3] != 0U))) { return false; }
+        if (!pending_) { pending_ = std::make_unique<Impl>(*this); }
+        if (!pending_->detach_children(0U)) { return false; }
+        if (!pending_->deserialize_struct_body(data, size, offset, CdrStream::ENCAPSULATION_HEADER_SIZE,
+                                                framed)) {
+            return false;
+        }
+        if (offset != size) { return false; }
+        values.swap(pending_->values);
+        member_slots_.swap(pending_->member_slots_);
+        present_optional_fields.swap(pending_->present_optional_fields);
+        std::swap(union_discriminator_value, pending_->union_discriminator_value);
+        return true;
     }
 
     bool from_cdr_buffer(const std::vector<uint8_t>& buf) {
@@ -2836,9 +2899,81 @@ public:
     }
 
     // ========================================================================
-    // CDR serialization engine supporting UNION (discriminator + active case) and @optional (1B flag)
-    // ========================================================================
-    void calculate_struct_cdr_size(size_t& offset, size_t base_offset) const {
+    // FINAL XCDR1 optional fields carry an aligned parameter header and have
+    // their own alignment origin. The default DSS profile keeps the legacy byte.
+    // These helpers operate on the same little-endian hosts as CdrStream.
+    static constexpr uint32_t last_short_id{0x3f00U};
+    static constexpr uint32_t extended_pid{0x3f01U};
+    static constexpr uint32_t short_mu{0x4000U};
+    static constexpr uint32_t long_mu{0x40000000U};
+
+    static size_t parameter_header_bytes(uint32_t id, uint32_t length) {
+        if (id > max_member_id) {
+            throw std::invalid_argument{"DSS XCDR1 invalid member ID"};
+        }
+        return ((id <= last_short_id) && (length <= 0xffffU)) ? 4U : 12U;
+    }
+
+    static void append_parameter(std::vector<uint8_t>& buf, uint32_t id, uint32_t length) {
+        if (parameter_header_bytes(id, length) == 4U) {
+            append_cdr_scalar(buf, static_cast<uint16_t>(id));
+            append_cdr_scalar(buf, static_cast<uint16_t>(length));
+        } else {
+            append_cdr_scalar(buf, static_cast<uint16_t>(extended_pid | short_mu));
+            append_cdr_scalar(buf, uint16_t{8U});
+            append_cdr_scalar(buf, id);
+            append_cdr_scalar(buf, length);
+        }
+    }
+
+    // This is a known FINAL member, never an open-ended parameter list.
+    // Accept the must-understand bit on the expected member. Reject foreign,
+    // implementation-specific and reserved identifiers before parsing its value.
+    static bool read_parameter(const uint8_t* buf, size_t size, size_t& offset,
+                               uint32_t expected, size_t& end) {
+        if ((expected > max_member_id) || (offset > size) || ((size - offset) < 4U)) {
+            return false;
+        }
+        uint32_t header{0U};
+        static_cast<void>(std::memcpy(&header, &buf[offset], sizeof(header)));
+        offset += sizeof(header);
+        uint32_t id{(header & 0xffffU) & ~short_mu};
+        uint32_t length{header >> 16U};
+        if (id == extended_pid) {
+            if ((length != 8U) || ((size - offset) < 8U)) { return false; }
+            static_cast<void>(std::memcpy(&id, &buf[offset], sizeof(id)));
+            offset += sizeof(id);
+            id &= ~long_mu;
+            static_cast<void>(std::memcpy(&length, &buf[offset], sizeof(length)));
+            offset += sizeof(length);
+        } else if (id > last_short_id) {
+            return false;
+        } else {
+            // A short header already contains both values.
+        }
+        if ((id != expected) || (length > (size - offset))) { return false; }
+        end = offset + length;
+        return true;
+    }
+
+    static uint32_t optional_length(const FieldValue& field, const MemberDescriptor& resolved) {
+        size_t bytes{0U};
+        calculate_field_cdr_size(field, resolved, bytes, 0U, true);
+        if (bytes == 0U) {
+            throw std::length_error{"DSS XCDR1 reserves zero length for absent members"};
+        }
+        return cdr_count(bytes);
+    }
+
+    static void validate_boolean_bytes(const MemberDescriptor& member,
+                                       const std::vector<uint8_t>& bytes) {
+        if ((member.kind == FieldKind::BOOLEAN) &&
+            std::any_of(bytes.begin(), bytes.end(), [](uint8_t value) { return value > 1U; })) {
+            throw std::invalid_argument{"DSS CDR invalid boolean element"};
+        }
+    }
+
+    void calculate_struct_cdr_size(size_t& offset, size_t base_offset, bool xcdr1_optional = false) const {
         if (schema->category == TypeDescriptor::Category::UNION) {
             // 1) UNION discriminator (4B)
             CdrStream::align_read(offset, sizeof(int32_t), base_offset);
@@ -2849,7 +2984,7 @@ public:
                 MemberDescriptor resolved = registry->resolve_typedef(*active_mem);
                 auto it = values.find(active_mem->name);
                 if (it != values.end()) {
-                    calculate_field_cdr_size(it->second, resolved, offset, base_offset);
+                    calculate_field_cdr_size(it->second, resolved, offset, base_offset, xcdr1_optional);
                 }
             }
             return;
@@ -2857,12 +2992,6 @@ public:
 
         for (size_t i = 0; i < schema->members.size(); ++i) {
             const auto& raw_mem = schema->members[i];
-            if (raw_mem.is_optional) {
-                offset += 1; // 1-byte Presence Flag (0x00 or 0x01)
-                if (present_optional_fields.count(raw_mem.name) == 0) {
-                    continue; // 0 body bytes when @optional value is unset
-                }
-            }
             const MemberDescriptor& resolved = get_resolved_member(i);
             const FieldValue* fv = (i < member_slots_.size() && member_slots_[i])
                                        ? member_slots_[i]
@@ -2870,13 +2999,23 @@ public:
                                              auto it = values.find(raw_mem.name);
                                              return (it != values.end()) ? &it->second : nullptr;
                                          }();
-            if (fv) {
-                calculate_field_cdr_size(*fv, resolved, offset, base_offset);
+            if (fv == nullptr) { throw std::logic_error{"DSS CDR missing field storage"}; }
+            if (raw_mem.is_optional) {
+                const bool present{is_optional_present(raw_mem.name)};
+                if (xcdr1_optional) {
+                    const uint32_t length{present ? optional_length(*fv, resolved) : 0U};
+                    CdrStream::align_read(offset, 4U, base_offset);
+                    offset += parameter_header_bytes(raw_mem.member_id, length) + length;
+                    continue;
+                }
+                ++offset;
+                if (!present) { continue; }
             }
+            calculate_field_cdr_size(*fv, resolved, offset, base_offset, xcdr1_optional);
         }
     }
 
-    static void calculate_field_cdr_size(const FieldValue& v, const MemberDescriptor& resolved, size_t& offset, size_t base_offset) {
+    static void calculate_field_cdr_size(const FieldValue& v, const MemberDescriptor& resolved, size_t& offset, size_t base_offset, bool xcdr1_optional = false) {
         std::visit([&](const auto& arg) {
             using T = std::decay_t<decltype(arg)>;
             if constexpr (std::is_same_v<T, bool>) {
@@ -2907,7 +3046,7 @@ public:
                     offset += arg.size();
                 }
             } else if constexpr (std::is_same_v<T, std::shared_ptr<CDynamicInstance>>) {
-                if (arg && arg->schema) { arg->impl_->calculate_struct_cdr_size(offset, base_offset); }
+                if (arg && arg->schema) { arg->impl_->calculate_struct_cdr_size(offset, base_offset, xcdr1_optional); }
             } else if constexpr (std::is_same_v<T, std::vector<std::shared_ptr<CDynamicInstance>>>) {
                 if (resolved.is_sequence()) {
                     CdrStream::align_read(offset, sizeof(uint32_t), base_offset);
@@ -2916,20 +3055,20 @@ public:
                     if (sub_count == 0) { sub_count = 1; }
                     size_t total_structs = (arg.size() / sub_count) * sub_count;
                     for (size_t i = 0; i < total_structs; ++i) {
-                        if (arg[i] && arg[i]->schema) { arg[i]->impl_->calculate_struct_cdr_size(offset, base_offset); }
+                        if (arg[i] && arg[i]->schema) { arg[i]->impl_->calculate_struct_cdr_size(offset, base_offset, xcdr1_optional); }
                     }
                 } else {
                     // Fixed array of structs (1D or N-D): OMG XCDR1 has NO 4-byte length prefix
                     size_t total_structs = resolved.is_array() ? resolved.total_array_elements() : arg.size();
                     for (size_t i = 0; i < total_structs && i < arg.size(); ++i) {
-                        if (arg[i] && arg[i]->schema) { arg[i]->impl_->calculate_struct_cdr_size(offset, base_offset); }
+                        if (arg[i] && arg[i]->schema) { arg[i]->impl_->calculate_struct_cdr_size(offset, base_offset, xcdr1_optional); }
                     }
                 }
             }
         }, v);
     }
 
-    void serialize_struct_body(std::vector<uint8_t>& buf, size_t base_offset) const {
+    void serialize_struct_body(std::vector<uint8_t>& buf, size_t base_offset, bool xcdr1_optional = false) const {
         if (schema->category == TypeDescriptor::Category::UNION) {
             CdrStream::align_write(buf, sizeof(int32_t), base_offset);
             append_cdr_scalar(buf, union_discriminator_value);
@@ -2939,7 +3078,7 @@ public:
                 MemberDescriptor resolved = registry->resolve_typedef(*active_mem);
                 auto it = values.find(active_mem->name);
                 if (it != values.end()) {
-                    serialize_cdr_field(it->second, resolved, buf, base_offset);
+                    serialize_cdr_field(it->second, resolved, buf, base_offset, xcdr1_optional);
                 }
             }
             return;
@@ -2947,11 +3086,6 @@ public:
 
         for (size_t i = 0; i < schema->members.size(); ++i) {
             const auto& raw_mem = schema->members[i];
-            if (raw_mem.is_optional) {
-                bool is_present = (present_optional_fields.count(raw_mem.name) > 0);
-                buf.push_back(is_present ? 0x01 : 0x00);
-                if (!is_present) { continue; }
-            }
             const MemberDescriptor& resolved = get_resolved_member(i);
             const FieldValue* fv = (i < member_slots_.size() && member_slots_[i])
                                        ? member_slots_[i]
@@ -2959,13 +3093,30 @@ public:
                                              auto it = values.find(raw_mem.name);
                                              return (it != values.end()) ? &it->second : nullptr;
                                          }();
-            if (fv) {
-                serialize_cdr_field(*fv, resolved, buf, base_offset);
+            if (fv == nullptr) { throw std::logic_error{"DSS CDR missing field storage"}; }
+            if (raw_mem.is_optional) {
+                const bool present{is_optional_present(raw_mem.name)};
+                if (xcdr1_optional) {
+                    const uint32_t length{present ? optional_length(*fv, resolved) : 0U};
+                    CdrStream::align_write(buf, 4U, base_offset);
+                    append_parameter(buf, raw_mem.member_id, length);
+                    if (present) {
+                        const size_t origin{buf.size()};
+                        serialize_cdr_field(*fv, resolved, buf, origin, true);
+                        if ((buf.size() - origin) != length) {
+                            throw std::length_error{"DSS XCDR1 optional length mismatch"};
+                        }
+                    }
+                    continue;
+                }
+                buf.push_back(present ? 0x01U : 0x00U);
+                if (!present) { continue; }
             }
+            serialize_cdr_field(*fv, resolved, buf, base_offset, xcdr1_optional);
         }
     }
 
-    static void serialize_cdr_field(const FieldValue& v, const MemberDescriptor& resolved, std::vector<uint8_t>& buf, size_t base_offset) {
+    static void serialize_cdr_field(const FieldValue& v, const MemberDescriptor& resolved, std::vector<uint8_t>& buf, size_t base_offset, bool xcdr1_optional = false) {
         std::visit([&](const auto& arg) {
             using T = std::decay_t<decltype(arg)>;
             if constexpr (std::is_same_v<T, bool>) {
@@ -2975,6 +3126,9 @@ public:
                 append_cdr_scalar(buf, arg);
             } else if constexpr (std::is_same_v<T, std::string>) {
                 CdrStream::align_write(buf, sizeof(uint32_t), base_offset);
+                if (arg.find('\0') != std::string::npos) {
+                    throw std::invalid_argument{"DSS CDR string contains an embedded NUL"};
+                }
                 if (arg.size() >= std::numeric_limits<uint32_t>::max()) {
                     throw std::length_error{"DSS CDR string including terminator exceeds 32 bits"};
                 }
@@ -2987,6 +3141,7 @@ public:
                 buf.resize(offset + cdr_len);
                 static_cast<void>(std::memcpy(&buf.at(offset), arg.c_str(), cdr_len));
             } else if constexpr (std::is_same_v<T, std::vector<uint8_t>>) {
+                validate_boolean_bytes(resolved, arg);
                 if (resolved.is_sequence()) {
                     CdrStream::align_write(buf, sizeof(uint32_t), base_offset);
                     size_t elem_size = resolved.is_array()
@@ -3009,7 +3164,7 @@ public:
                     buf.insert(buf.end(), arg.begin(), arg.end());
                 }
             } else if constexpr (std::is_same_v<T, std::shared_ptr<CDynamicInstance>>) {
-                if (arg && arg->schema) { arg->impl_->serialize_struct_body(buf, base_offset); }
+                if (arg && arg->schema) { arg->impl_->serialize_struct_body(buf, base_offset, xcdr1_optional); }
             } else if constexpr (std::is_same_v<T, std::vector<std::shared_ptr<CDynamicInstance>>>) {
                 if (resolved.is_sequence()) {
                     CdrStream::align_write(buf, sizeof(uint32_t), base_offset);
@@ -3019,13 +3174,13 @@ public:
                     append_cdr_scalar(buf, seq_count);
                     size_t total_structs = static_cast<size_t>(seq_count) * sub_count;
                     for (size_t i = 0; i < total_structs; ++i) {
-                        if (arg[i] && arg[i]->schema) { arg[i]->impl_->serialize_struct_body(buf, base_offset); }
+                        if (arg[i] && arg[i]->schema) { arg[i]->impl_->serialize_struct_body(buf, base_offset, xcdr1_optional); }
                     }
                 } else {
                     // Fixed array of structs (1D or N-D): OMG XCDR1 has NO 4-byte length prefix
                     size_t total_structs = resolved.is_array() ? resolved.total_array_elements() : arg.size();
                     for (size_t i = 0; i < total_structs && i < arg.size(); ++i) {
-                        if (arg[i] && arg[i]->schema) { arg[i]->impl_->serialize_struct_body(buf, base_offset); }
+                        if (arg[i] && arg[i]->schema) { arg[i]->impl_->serialize_struct_body(buf, base_offset, xcdr1_optional); }
                     }
                 }
             }
@@ -3038,14 +3193,15 @@ public:
                                         const uint8_t* buf,
                                         size_t size,
                                         size_t& offset,
-                                        size_t base_offset)
+                                        size_t base_offset, bool xcdr1_optional = false)
     {
         bool ok = true;
         std::visit([&](auto& arg) {
             using T = std::decay_t<decltype(arg)>;
             if constexpr (std::is_same_v<T, bool>) {
-                if (offset >= size) { ok = false; return; }
-                arg = (buf[offset++] != 0);
+                if ((offset >= size) || (buf[offset] > 1U)) { ok = false; return; }
+                arg = buf[offset] == 1U;
+                ++offset;
             } else if constexpr (std::is_arithmetic_v<T>) {
                 CdrStream::align_read(offset, sizeof(T), base_offset);
                 if (offset > size || sizeof(T) > size - offset) { ok = false; return; }
@@ -3057,8 +3213,13 @@ public:
                 uint32_t cdr_len = 0;
                 static_cast<void>(std::memcpy(&cdr_len, buf + offset, sizeof(uint32_t)));
                 offset += sizeof(uint32_t);
-                if (static_cast<size_t>(cdr_len) > size - offset) { ok = false; return; }
-                size_t str_len = (cdr_len > 0) ? (cdr_len - 1) : 0;
+                if ((cdr_len == 0U) || (cdr_len > (size - offset))) { ok = false; return; }
+                const size_t str_len{static_cast<size_t>(cdr_len) - 1U};
+                if ((buf[offset + str_len] != 0U) ||
+                    (std::memchr(&buf[offset], 0, str_len) != nullptr)) {
+                    ok = false;
+                    return;
+                }
                 if (resolved.string_max_length > 0 &&
                     str_len > static_cast<size_t>(resolved.string_max_length)) {
                     std::cerr << "  [DSS ERROR] CDR string length (" << str_len
@@ -3067,15 +3228,11 @@ public:
                     ok = false;
                     return;
                 }
-                if (cdr_len > 0) {
-                    arg.resize(str_len);
-                    if (str_len > 0U) {
-                        static_cast<void>(std::memcpy(arg.data(), &buf[offset], str_len));
-                    }
-                    offset += cdr_len;
-                } else {
-                    arg.clear();
+                arg.resize(str_len);
+                if (str_len > 0U) {
+                    static_cast<void>(std::memcpy(arg.data(), &buf[offset], str_len));
                 }
+                offset += cdr_len;
             } else if constexpr (std::is_same_v<T, std::vector<uint8_t>>) {
                 size_t byte_len = 0;
                 if (resolved.is_sequence()) {
@@ -3113,10 +3270,15 @@ public:
                     if (byte_len == 0) { byte_len = arg.size(); }
                 }
                 if (offset > size || byte_len > size - offset) { ok = false; return; }
+                if (resolved.kind == FieldKind::BOOLEAN) {
+                    for (size_t n{0U}; n < byte_len; ++n) {
+                        if (buf[offset + n] > 1U) { ok = false; return; }
+                    }
+                }
                 arg.assign(buf + offset, buf + offset + byte_len);
                 offset += byte_len;
             } else if constexpr (std::is_same_v<T, std::shared_ptr<CDynamicInstance>>) {
-                if (arg) { ok = arg->impl_->deserialize_struct_body(buf, size, offset, base_offset); }
+                if (arg) { ok = arg->impl_->deserialize_struct_body(buf, size, offset, base_offset, xcdr1_optional); }
             } else if constexpr (std::is_same_v<T, std::vector<std::shared_ptr<CDynamicInstance>>>) {
                 size_t total_structs = 0;
                 if (resolved.is_sequence()) {
@@ -3163,13 +3325,13 @@ public:
                 }
                 for (size_t i = 0; i < total_structs; ++i) {
                     if (i < existing_sz && arg[i]) {
-                        if (!arg[i]->impl_->deserialize_struct_body(buf, size, offset, base_offset)) {
+                        if (!arg[i]->impl_->deserialize_struct_body(buf, size, offset, base_offset, xcdr1_optional)) {
                             ok = false;
                             return;
                         }
                     } else {
                         auto elem = CDynamicInstance::create(*registry, resolved.non_basic_type_name);
-                        if (!elem || !elem->impl_->deserialize_struct_body(buf, size, offset, base_offset)) {
+                        if (!elem || !elem->impl_->deserialize_struct_body(buf, size, offset, base_offset, xcdr1_optional)) {
                             ok = false;
                             return;
                         }
@@ -3187,20 +3349,20 @@ public:
         }, val_var);
 
         if (!ok) {
-            std::cerr << "  [DSS ERROR] CDR buffer underflow while deserializing field '" << raw_mem.name
+            std::cerr << "  [DSS ERROR] CDR invalid or truncated field '" << raw_mem.name
                       << "' (offset=" << offset << ", total_size=" << size << ")\n";
         }
         return ok;
     }
 
-    bool deserialize_single_member(const MemberDescriptor& raw_mem, const uint8_t* buf, size_t size, size_t& offset, size_t base_offset) {
+    bool deserialize_single_member(const MemberDescriptor& raw_mem, const uint8_t* buf, size_t size, size_t& offset, size_t base_offset, bool xcdr1_optional = false) {
         MemberDescriptor resolved = registry->resolve_typedef(raw_mem);
         auto it = values.find(raw_mem.name);
         if (it == values.end()) { return true; }
-        return deserialize_single_member_fast(raw_mem, resolved, it->second, buf, size, offset, base_offset);
+        return deserialize_single_member_fast(raw_mem, resolved, it->second, buf, size, offset, base_offset, xcdr1_optional);
     }
 
-    bool deserialize_struct_body(const uint8_t* buf, size_t size, size_t& offset, size_t base_offset) {
+    bool deserialize_struct_body(const uint8_t* buf, size_t size, size_t& offset, size_t base_offset, bool xcdr1_optional = false) {
         if (!schema || !registry) { return false; }
 
         if (schema->category == TypeDescriptor::Category::UNION) {
@@ -3212,24 +3374,34 @@ public:
 
             const MemberDescriptor* active_mem = schema->find_union_member_by_disc(union_discriminator_value);
             if (active_mem) {
-                return deserialize_single_member(*active_mem, buf, size, offset, base_offset);
+                return deserialize_single_member(*active_mem, buf, size, offset, base_offset, xcdr1_optional);
             }
             return true;
         }
 
         for (size_t i = 0; i < schema->members.size(); ++i) {
             const auto& raw_mem = schema->members[i];
+            size_t member_limit{size};
+            size_t origin{base_offset};
+            const bool parameter{raw_mem.is_optional && xcdr1_optional};
             if (raw_mem.is_optional) {
-                if (offset >= size) {
-                    std::cerr << "  [DSS ERROR] CDR buffer underflow on @optional flag for '" << raw_mem.name << "'\n";
-                    return false;
+                bool present{false};
+                if (parameter) {
+                    CdrStream::align_read(offset, 4U, base_offset);
+                    if (!read_parameter(buf, size, offset, raw_mem.member_id, member_limit)) {
+                        return false;
+                    }
+                    origin = offset;
+                    present = offset != member_limit;
+                } else {
+                    if ((offset >= size) || (buf[offset] > 1U)) { return false; }
+                    present = buf[offset] == 1U;
+                    ++offset;
                 }
-                bool is_present = (buf[offset++] != 0);
-                if (!is_present) {
-                    present_optional_fields.erase(raw_mem.name);
+                if (!present) {
+                    reset_optional(raw_mem.name);
                     continue;
                 }
-                present_optional_fields.insert(raw_mem.name);
             }
             const MemberDescriptor& resolved = get_resolved_member(i);
             FieldValue* fv = (i < member_slots_.size() && member_slots_[i])
@@ -3238,10 +3410,14 @@ public:
                                        auto it = values.find(raw_mem.name);
                                        return (it != values.end()) ? &it->second : nullptr;
                                    }();
-            if (fv) {
-                if (!deserialize_single_member_fast(raw_mem, resolved, *fv, buf, size, offset, base_offset)) {
-                    return false;
-                }
+            if (fv == nullptr) { return false; }
+            if (!deserialize_single_member_fast(raw_mem, resolved, *fv, buf, member_limit, offset,
+                                                origin, xcdr1_optional)) {
+                return false;
+            }
+            if (parameter && (offset != member_limit)) { return false; }
+            if (raw_mem.is_optional) {
+                static_cast<void>(present_optional_fields.insert(raw_mem.name));
             }
         }
         return true;
@@ -3297,6 +3473,70 @@ std::shared_ptr<CDynamicInstance> CDynamicInstance::create(
 size_t CDynamicInstance::get_create_call_count() noexcept { return Impl::get_create_call_count(); }
 void CDynamicInstance::reset_create_call_count() noexcept { Impl::reset_create_call_count(); }
 size_t CDynamicInstance::primitive_byte_size(FieldKind k) noexcept { return Impl::primitive_byte_size(k); }
+
+std::uint32_t CDynamicInstance::get_member_id_by_name(const std::string_view name) const noexcept {
+    return (impl_ && impl_->schema) ? impl_->schema->get_member_id(name) : invalid_member_id;
+}
+
+MemberStatus CDynamicInstance::read_member(const std::uint32_t id, const FieldValue*& out) const noexcept {
+    if (!impl_ || !impl_->schema) { return MemberStatus::UnknownMember; }
+    const int index = impl_->schema->find_member_index_by_id(id);
+    if (index < 0) { return MemberStatus::UnknownMember; }
+    const auto slot = static_cast<std::size_t>(index);
+    const auto& raw = impl_->schema->members[slot];
+    if (raw.is_optional && !impl_->is_optional_present(raw.name)) { return MemberStatus::NotPresent; }
+    if ((slot >= impl_->member_slots_.size()) || !impl_->member_slots_[slot]) {
+        return MemberStatus::Unsupported;
+    }
+    out = impl_->member_slots_[slot];
+    return MemberStatus::Ok;
+}
+
+MemberStatus CDynamicInstance::set_value(const std::uint32_t id, FieldValue value) {
+    if (!impl_ || !impl_->schema) { return MemberStatus::UnknownMember; }
+    const int index = impl_->schema->find_member_index_by_id(id);
+    if (index < 0) { return MemberStatus::UnknownMember; }
+    const auto slot = static_cast<std::size_t>(index);
+    auto* const target = impl_->member_slots_.at(slot);
+    if (!target || value.valueless_by_exception()) { return MemberStatus::Unsupported; }
+    if (target->index() != value.index()) { return MemberStatus::TypeMismatch; }
+    const auto& raw = impl_->schema->members.at(slot);
+    const auto& resolved = impl_->get_resolved_member(slot);
+    if (const auto* text = std::get_if<std::string>(&value)) {
+        if (((resolved.string_max_length > 0) &&
+             (text->size() > static_cast<size_t>(resolved.string_max_length))) ||
+            (text->find('\0') != std::string::npos)) { return MemberStatus::OutOfRange; }
+    } else if (const auto* bytes = std::get_if<std::vector<uint8_t>>(&value)) {
+        if ((resolved.kind != FieldKind::BYTE) && (resolved.kind != FieldKind::CHAR8)) {
+            return MemberStatus::TypeMismatch;
+        }
+        const auto width = resolved.is_array() ? resolved.total_array_elements() : 1U;
+        if ((width == 0U) || ((bytes->size() % width) != 0U) ||
+            (!resolved.is_sequence() && (bytes->size() != width)) ||
+            ((resolved.sequence_max_length > 0) &&
+             ((bytes->size() / width) > static_cast<size_t>(resolved.sequence_max_length)))) {
+            return MemberStatus::OutOfRange;
+        }
+    } else if (std::holds_alternative<std::shared_ptr<CDynamicInstance>>(value) ||
+               std::holds_alternative<std::vector<std::shared_ptr<CDynamicInstance>>>(value)) {
+        return MemberStatus::Unsupported;
+    } else {
+        // The exact scalar alternative was checked above.
+    }
+    if (raw.is_optional) { static_cast<void>(impl_->present_optional_fields.insert(raw.name)); }
+    *target = std::move(value);
+    return MemberStatus::Ok;
+}
+
+MemberStatus CDynamicInstance::clear_optional(const std::uint32_t id) {
+    if (!impl_ || !impl_->schema) { return MemberStatus::UnknownMember; }
+    const int index = impl_->schema->find_member_index_by_id(id);
+    if (index < 0) { return MemberStatus::UnknownMember; }
+    const auto& field = impl_->schema->members.at(static_cast<size_t>(index));
+    if (!field.is_optional) { return MemberStatus::TypeMismatch; }
+    impl_->reset_optional(field.name);
+    return MemberStatus::Ok;
+}
 
 bool CDynamicInstance::is_optional_present(const std::string& field_name) const { return impl_ ? impl_->is_optional_present(field_name) : false; }
 void CDynamicInstance::reset_optional(const std::string& field_name) { if (impl_) { impl_->reset_optional(field_name); } }
@@ -3395,6 +3635,19 @@ bool CDynamicInstance::equals_double_array(const std::string& path, const double
 
 std::vector<uint8_t> CDynamicInstance::extract_composite_key_bytes() const { return impl_ ? impl_->extract_composite_key_bytes() : std::vector<uint8_t>{}; }
 std::vector<uint8_t> CDynamicInstance::extract_cond_slot_bytes(size_t cond_slot) const { return impl_ ? impl_->extract_cond_slot_bytes(cond_slot) : std::vector<uint8_t>{}; }
+std::vector<uint8_t> CDynamicInstance::to_cdr_buffer(CdrProfile profile) const {
+    return impl_ ? impl_->to_cdr_buffer(profile) : std::vector<uint8_t>{};
+}
+size_t CDynamicInstance::calculate_cdr_size(CdrProfile profile) const {
+    return impl_ ? impl_->calculate_cdr_size(profile) : 0U;
+}
+bool CDynamicInstance::from_cdr_buffer(const uint8_t* data, size_t size, CdrProfile profile) {
+    return impl_ && impl_->from_cdr_buffer(data, size, profile);
+}
+bool CDynamicInstance::from_cdr_buffer(const std::vector<uint8_t>& buf, CdrProfile profile) {
+    return from_cdr_buffer(buf.data(), buf.size(), profile);
+}
+
 std::vector<uint8_t> CDynamicInstance::to_cdr_buffer() const { return impl_ ? impl_->to_cdr_buffer() : std::vector<uint8_t>{}; }
 std::vector<uint8_t> CDynamicInstance::to_cdr_buffer(size_t& out_byte_size) const { if (!impl_) { out_byte_size = 0; return {}; } return impl_->to_cdr_buffer(out_byte_size); }
 size_t CDynamicInstance::to_cdr_buffer(std::vector<uint8_t>& out_buf) const { return impl_ ? impl_->to_cdr_buffer(out_buf) : 0; }

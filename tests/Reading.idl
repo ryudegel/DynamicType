@@ -1,0 +1,8 @@
+@annotation cond {};
+@final
+struct Reading {
+    @key @id(3) long id;
+    @id(7) @optional long value;
+    @id(10) @cond long zone;
+    @optional @cond long state;
+};

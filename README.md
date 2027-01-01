@@ -2,6 +2,10 @@
 
 이 빌드는 DynamicType의 Boost.Interprocess와 Boost.MultiIndex를 대체하는 검증용 구현입니다. 저장소와 기본 IPC에는 외부 라이브러리 설치가 필요 없습니다. C++17, 64비트 환경, Linux 또는 Windows의 시스템 API를 사용합니다.
 
+## 독립형 동적 타입
+
+`CTypeRegistry`와 `CDynamicInstance`를 고객용 코어에 유지합니다. 상용 XTypes 및 dds-cdr 소스 없이 고객용 트리를 만드는 명령은 `python3 tools/export_customer_source.py customer`입니다. [빌드와 마이그레이션 안내](docs/INDEPENDENT_BUILD.md)에 멤버 ID 조회, 선택 필드, 공유 형식과 캐시 전환 방법을 정리했습니다. 세 가지 Actions 구성은 이 트리에서 빌드합니다.
+
 **주의** 기존 Boost 세그먼트와 새 세그먼트는 별개입니다. 이 코드를 적용해도 기존 데이터가 자동으로 이전되지 않습니다. 기존 응용 프로그램은 기존 버전으로 운용하고, 시험 환경에서 모든 참여 프로그램을 함께 빌드해 검증하세요.
 
 - [설계 및 사용 예제](docs/NATIVE_STORE.md)에서 인덱스, 장애 복구, ShmIPC, XTypes, 이전 절차를 확인할 수 있습니다.

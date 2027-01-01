@@ -22,3 +22,64 @@ with tempfile.TemporaryDirectory(dir=sys.argv[1]) as folder:
               "at most four @cond" not in result.stderr):
             raise RuntimeError("fifth condition must fail before writing the header")
 print("PASS code generation accepts 4 conditions and refuses 5")
+
+# Verify both source forms and modes. Compile/run coverage for the generated
+# optional fields is provided by the C++ integration tests.
+with tempfile.TemporaryDirectory(dir=sys.argv[1]) as folder:
+    def generate(text, suffix=".idl", strict=True, error=None):
+        source = Path(folder) / ("MemberIds" + suffix)
+        header = Path(folder) / "MemberIds.hpp"
+        header.unlink(missing_ok=True)
+        source.write_text(text, encoding="utf-8")
+        args = [sys.executable, str(tool), str(source), "-o", str(header)]
+        if strict:
+            args.append("--xcdr1-optional")
+        result = subprocess.run(args, capture_output=True, text=True, check=False, timeout=10)
+        if error is not None:
+            if result.returncode == 0 or header.exists() or error not in result.stderr:
+                raise RuntimeError(f"expected rejection for {text}: {result.stderr}")
+            return ""
+        if result.returncode:
+            raise RuntimeError(result.stderr)
+        return header.read_text(encoding="utf-8")
+
+    sample = "struct Item { @id(0x03) @key long id; @optional @id(value=7) long count; long seq; };"
+    xml = ('<types><struct name="Item"><member name="id" type="long" key="true" id="3"/>'
+           '<member name="count" type="long" optional="true"><annotate name="id" value="7"/></member>'
+           '<member name="seq" type="long"/></struct></types>')
+    idl_header = generate(sample)
+    if generate(xml, ".xml") != idl_header:
+        raise RuntimeError("XML/IDL member metadata differs")
+    for line in ["MEMBER_ID_id = 3u", "MEMBER_ID_count = 7u", "MEMBER_ID_seq = 8u",
+                 "XCDR1_OPTIONAL = true", "write_optional_header(buf, base_offset, MEMBER_ID_count"]:
+        if line not in idl_header:
+            raise RuntimeError(f"missing optional metadata or framing: {line}")
+    legacy = generate(sample, strict=False)
+    if "XCDR1_OPTIONAL = false" not in legacy or "write_optional_header(buf, base_offset, MEMBER_ID_count" in legacy:
+        raise RuntimeError("default generator lost legacy presence-byte format")
+    derived = generate("struct Parent { @id(40) long a; }; struct Derived : Parent { long b; };")
+    if "MEMBER_ID_b = 41u" not in derived:
+        raise RuntimeError("inherited IDs must precede implicit local IDs")
+    for fields, error in [
+        ("@key @optional long a;", "conflict"),
+        ("long a; long a;", "duplicate"),
+        ("@id(2) @id(3) long a;", "duplicate"),
+        ("@id(0) long a; @id(0) long b;", "duplicate"),
+        ("@id(4) long a; long b; @id(5) long c;", "duplicate"),
+        ("@id(0x0fffc000) long a;", "range"),
+        ("@id(0x0fffbfff) long a; long b;", "reserved"),
+        ("@id(-1) long a;", "unsigned"),
+        ("@id(2) long a, b;", "multiple"),
+        ("@id() long a;", "expected"),
+        ("@hashid long a;", "hashid"),
+    ]:
+        generate("struct Bad {" + fields + "};", error=error)
+    generate("@autoid(HASH) struct Bad { long a; };", error="HASH")
+    generate("struct Base { @id(5) long a; }; struct Bad : Base { @id(5) long b; };", error="duplicate")
+    generate("struct Base { long a; }; struct Bad : Base { long a; };", error="duplicate")
+    generate("@autoid(SEQUENTIAL) struct Valid { @key(false) @optional @id(0x0fffbfff) long a; };")
+    generate(xml.replace('id="3"', 'id="7"'), ".xml", error="duplicate")
+    generate(xml.replace('id="3"', 'id="3" optional="true"'), ".xml", error="conflict")
+    generate(xml.replace('id="3"', 'hashid="key"'), ".xml", error="hashid")
+    generate(xml.replace('name="Item"', 'name="Item" autoid="HASH"'), ".xml", error="HASH")
+print("PASS explicit and implicit member IDs, legacy and XCDR1 optional profiles")

@@ -1,0 +1,64 @@
+# DynamicType 독립 빌드
+
+고객용 C++17 소스 트리에는 타입 레지스트리, 동적 인스턴스, 정적 타입 생성기, 공유메모리 저장소와 IPC가 들어 있습니다. 기본 빌드는 Boost, dds-xtypes, dds-cdr, DDS 제품이나 별도 Git 저장소를 내려받지 않습니다. 배포 트리에서 외부 모듈 경로 옵션은 비워 둡니다. Linux 또는 Windows x64에서 CMake 3.16 이상을 사용합니다. 정적 코드 생성과 시험에는 Python 3.10 이상이 필요합니다.
+
+## 빌드와 시험
+
+Linux에서 다음 명령을 실행합니다.
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DDSS_BUILD_TESTS=ON -DDSS_STRICT=ON
+cmake --build build -j 3
+(cd build && ctest --output-on-failure)
+```
+
+Visual Studio 2022 환경에서는 다음 명령을 사용합니다.
+
+```powershell
+cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DDSS_BUILD_TESTS=ON -DDSS_STRICT=ON
+cmake --build build --config Release --parallel 2
+ctest --test-dir build -C Release --output-on-failure
+```
+
+`build_windows_dll.bat`는 x64 Native Tools 환경에서 DLL과 예제 실행 파일을 만듭니다. 기존 `verify_all_rules`는 고정된 도메인과 캐시 파일을 사용하므로 격리된 시험 장비에서 실행합니다.
+
+## 필드 이름과 ID
+
+`tests/Reading.idl`은 구조체의 명시적 ID와 순차 ID를 함께 사용합니다. IDL의 `@id(7)`, XML 멤버의 `id="7"`, C++의 `MemberDescriptor::member_id`가 같은 필드를 지칭할 수 있습니다. 생략한 첫 ID는 0이고 이후에는 앞 필드의 ID에 1을 더합니다. 이 구현에서 허용하는 범위는 0부터 `0x0FFFBFFF`까지입니다. 중복 ID와 이름, `@key`와 `@optional`의 동시 지정, 지원하지 않는 해시 기반 ID는 거부합니다. `@cond`는 DSS의 독립 검색 인덱스로 최대 4개까지 사용합니다. 조건 슬롯 번호는 선언 순서를 따르며 멤버 ID와 별개입니다.
+
+```cpp
+#include "DssShmDataStore.h"
+
+bool publish_reading(int domain) {
+    DSS::CTypeRegistry types;
+    if (!types.load_idl_file("tests/Reading.idl")) { return false; }
+    auto data = DSS::CDynamicInstance::create(types, "Reading");
+    if (!data) { return false; }
+    using Status = DSS::MemberStatus;
+    const auto id = data->get_member_id_by_name("id");
+    if (data->set_value(id, std::int32_t{13}) != Status::Ok) { return false; }
+    if (data->set_value(7U, std::int32_t{-23}) != Status::Ok) { return false; }
+    if (!data->set_int64("zone", 42)) { return false; }
+    DSS::DssDomainShmStore db(domain, 1024U * 1024U, types, DSS::CdrProfile::Xcdr1Final);
+    return !db.upsert("Temperatures", *data).empty();
+}
+```
+
+레지스트리는 인스턴스와 저장소보다 오래 유지합니다. 인스턴스 생성 또는 토픽 등록 시 타입이 동결됩니다. ID 기반 API는 구조체의 직접 멤버에 사용합니다. `set_value`에는 정확한 폭과 부호의 스칼라, 문자열 또는 바이트 배열·시퀀스를 넘깁니다. 중첩 경로와 기존 숫자 변환에는 `set`과 `get_as`를 사용합니다. `get_value(id, out)`은 읽기 실패 시 출력값을 유지합니다. `NotPresent`는 선택 필드 미지정, `UnknownMember`는 없는 ID, `TypeMismatch`는 값 형식 불일치입니다. `clear_optional(id)`로 선택 필드를 비웁니다. 비어 있는 선택 조건 필드는 0으로 조회되지 않습니다.
+
+## 저장 형식과 전환
+
+| 항목 | 기존 DSS 형식 | 선택 필드에 XCDR1 헤더 사용 |
+|---|---|---|
+| C++ 프로필 | `DssLegacy` 또는 기본 생성자 | `Xcdr1Final` |
+| 정적 생성기 | 기본 옵션 | `--xcdr1-optional` |
+| 선택 필드 | 1바이트 존재 표시 | 4바이트 경계에 멤버 ID와 본문 길이, 필요시 확장 헤더 |
+| 공유메모리 | `domain_<id>_sm_native_v2` | `domain_<id>_sm_native_v2_xcdr1` |
+
+프로필은 송수신자가 명시적으로 합의합니다. 두 형식의 캡슐화 시작 바이트가 같아 자동 판별하지 않습니다. 기존 C API는 기본 프로필을 사용합니다. 새 프로필은 리틀엔디언 FINAL 구조체, 4바이트 캡슐화 및 끝 패딩 없는 한 샘플을 대상으로 검증했습니다. 전체 DDS-XTypes, MUTABLE, APPENDABLE, XCDR2 또는 벤더 인증을 의미하지 않습니다.
+
+정적 프로그램에서 `python3 tools/dss_idl_gen.py --xcdr1-optional tests/Reading.idl -o build/Reading.hpp`로 코드를 생성합니다. 정적 저장소도 동적 프로그램과 같은 도메인, 크기, 프로필을 선택합니다. 예를 들어 `DSS::DssDomainShmStore db(domain, 1024U * 1024U, DSS::CdrProfile::Xcdr1Final);`로 열고 `find_by_key_static` 또는 `upsert_static`을 호출합니다. 생성 코드의 형식이 저장소 프로필과 다르면 정적 API가 요청을 거부합니다. 원시 바이트 API는 스키마와 인코딩 적합성을 호출자가 검증합니다. Windows에서는 마지막 핸들이 닫히기 전에 양측이 같은 매핑을 열어야 합니다.
+
+기본 바이트 API는 기존 형식을 사용합니다. 새 형식에는 `to_cdr_buffer(profile)`, `calculate_cdr_size(profile)`, `from_cdr_buffer(bytes, profile)`을 사용합니다. 역직렬화는 입력 길이 전체가 한 샘플과 일치해야 성공합니다. 실패 시 이전 값이 유지됩니다. 디코딩용 임시 인스턴스가 재사용되므로 메모리 상한 계산에 수신용 공간도 포함합니다. 레지스트리의 문서 로드 중에도 검증용 사본을 둡니다.
+
+**업데이트 시** 공개 C++ 구조체에 멤버 ID가 추가되므로 모든 참여 프로그램을 같은 헤더로 다시 빌드합니다. 기존 DSS1 캐시를 직접 읽는 경로는 실패를 반환합니다. IDL 또는 XML 원본에서 DSS2 캐시를 다시 생성하세요. 기존 레코드는 자동 변환하지 않습니다. 프로필을 바꾸려면 기존 형식으로 읽고 새 프로필로 다시 저장한 뒤 개수와 조건 인덱스를 대조합니다. 삭제 작업은 해당 프로필의 모든 참여자가 닫은 뒤 `remove_segment(domain, profile)`을 사용합니다.

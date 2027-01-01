@@ -14,6 +14,7 @@
 #include <limits>
 #include <type_traits>
 #include <cctype>
+#include <charconv>
 #include <chrono>
 #include <cstring>
 #include <fstream>
@@ -63,12 +64,14 @@ std::string to_string(FieldKind k) {
 
 namespace {
 
-// The DSS1 cache stores native integer representations. Do not convert the
+// DSS2 stores declared (not flattened) fields and their requested IDs.
+// DSS1 cannot represent a declared ID, so a cache miss forces reparsing.
+// The cache stores native integer representations. Do not convert the
 // byte order or write padding. Read the complete value before changing output.
 constexpr uint32_t maxCacheEntries{1000000U};
 constexpr uint32_t maxCacheString{1048576U};
 constexpr uint32_t maxCacheVector{65536U};
-constexpr uint32_t cacheMagic{0x44535331U};
+constexpr uint32_t cacheMagic{0x44535332U};
 
 template<class Integer>
 void write_integer(std::ostream& stream, const Integer value) {
@@ -175,6 +178,59 @@ public:
             root_dir_ = root_or_file_path;
             initial_target_path_ = root_or_file_path;
         }
+    }
+
+    // A document can contain multiple types and include other files. Resolve
+    // and validate them together before publishing any definitions, file
+    // markers or constants. Borrowed frozen descriptors must keep their addresses.
+    template<class Loader>
+    auto load_checked(const Loader& loader) {
+        const std::lock_guard<std::mutex> guard{freeze_mtx_};
+        Impl staged{root_dir_, use_binary_cache_, cache_mode_};
+        staged.initial_target_path_ = initial_target_path_;
+        staged.custom_cache_path_ = custom_cache_path_;
+        staged.file_index_built_ = file_index_built_;
+        staged.loaded_files_ = loaded_files_;
+        staged.included_raw_names_ = included_raw_names_;
+        staged.file_index_map_ = file_index_map_;
+        staged.types_ = types_;
+        staged.short_name_to_fqn_ = short_name_to_fqn_;
+        staged.constants_ = constants_;
+        staged.short_const_to_val_ = short_const_to_val_;
+        staged.enum_value_map_ = enum_value_map_;
+        staged.own_members_cache_ = own_members_cache_;
+        staged.frozen_types_ = frozen_types_;
+        const auto result = loader(staged);
+        if (!result || staged.parse_failed_ || !staged.members_valid_) {
+            return decltype(result){};
+        }
+
+        // Node merge preserves the identity of all pre-existing descriptors.
+        types_.reserve(staged.types_.size());
+        for (auto it = types_.begin(); it != types_.end();) {
+            const auto item = staged.types_.find(it->first);
+            if (item == staged.types_.end()) {
+                it = types_.erase(it);
+            } else {
+                if (frozen_types_.count(it->first) == 0U) {
+                    it->second = std::move(item->second);
+                }
+                ++it;
+            }
+        }
+        types_.merge(staged.types_);
+        root_dir_.swap(staged.root_dir_);
+        file_index_built_ = staged.file_index_built_;
+        loaded_files_.swap(staged.loaded_files_);
+        included_raw_names_.swap(staged.included_raw_names_);
+        file_index_map_.swap(staged.file_index_map_);
+        short_name_to_fqn_.swap(staged.short_name_to_fqn_);
+        constants_.swap(staged.constants_);
+        short_const_to_val_.swap(staged.short_const_to_val_);
+        enum_value_map_.swap(staged.enum_value_map_);
+        inheritance_resolved_.swap(staged.inheritance_resolved_);
+        own_members_cache_.swap(staged.own_members_cache_);
+        return result;
     }
 
     void set_use_binary_cache(bool enable) {
@@ -287,7 +343,7 @@ public:
             is_bulk_loading_ = false;
 
             resolve_all_inheritance();
-            if (!valid_array_sizes()) { return 0U; }
+            if (parse_failed_ || !members_valid_ || !valid_array_sizes()) { return 0U; }
 
             if (use_binary_cache_ && count > 0) {
                 save_binary_cache(cache_file, all_schema_files.size(), fingerprint);
@@ -311,7 +367,7 @@ public:
     bool load_idl_file(const fs::path& idl_path) { return load_file(idl_path); }
 
     bool load_xml_string(std::string_view xml_content) {
-        hit_frozen_error_ = false;
+        parse_failed_ = false;
         MiniXmlNode root = parse_xml_document(xml_content);
         for (const auto& child : root.children) {
             if (child.tag == "types" || child.tag == "dds") {
@@ -319,14 +375,14 @@ public:
             }
         }
         resolve_all_inheritance();
-        return (!hit_frozen_error_) && valid_array_sizes();
+        return (!parse_failed_) && valid_array_sizes();
     }
 
     bool load_idl_string(std::string_view idl_content, const fs::path& current_file_dir = ".") {
-        hit_frozen_error_ = false;
+        parse_failed_ = false;
         parse_idl_document(idl_content, current_file_dir);
         resolve_all_inheritance();
-        return (!hit_frozen_error_) && valid_array_sizes();
+        return (!parse_failed_) && valid_array_sizes();
     }
 
     static std::string extract_short_name(const std::string& fq_name) {
@@ -456,6 +512,11 @@ public:
                 MemberDescriptor res = (i < td.resolved_members.size())
                                            ? td.resolved_members[i]
                                            : resolve_typedef(td.members[i]);
+                // Preserve the historical hash for every sequential schema.
+                if (td.members[i].member_id != i) {
+                    hash_u64(h, 0x4D454D4245524944ULL); // MEMBERID
+                    hash_u64(h, td.members[i].member_id);
+                }
                 hash_member_recursive(h, td.members[i], res, active_stack, depth);
             }
         } else if (td.category == TypeDescriptor::Category::UNION) {
@@ -531,6 +592,9 @@ public:
         td.short_name = extract_short_name(norm);
         if (!base_type.empty()) {
             td.base_type = resolve_type_fqn(base_type, extract_scope(norm));
+            const auto* const base = get_type(td.base_type);
+            if (!base || (base->category != TypeDescriptor::Category::STRUCT) ||
+                    (td.base_type == norm)) { return false; }
         }
         short_name_to_fqn_[td.short_name] = td.fq_name;
         types_[td.fq_name] = std::move(td);
@@ -606,6 +670,9 @@ public:
         if (!check_editable(td, fq_name, "remove_type")) { return false; }
         std::string exact_fq = td->fq_name;
         std::string short_n = td->short_name;
+        for (const auto& item : types_) {
+            if (item.second.base_type == exact_fq) { return false; }
+        }
         types_.erase(exact_fq);
         own_members_cache_.erase(exact_fq);
         auto sit = short_name_to_fqn_.find(short_n);
@@ -613,6 +680,20 @@ public:
             short_name_to_fqn_.erase(sit);
         }
         resolve_all_inheritance();
+        return true;
+    }
+
+    // An edit of the base type can invalidate a derived declaration. Keep
+    // the original declaration until every descendant has been checked.
+    bool apply_members(const TypeDescriptor& td, std::vector<MemberDescriptor> changed) {
+        auto& original = own_members_cache_.at(td.fq_name);
+        original.swap(changed);
+        resolve_all_inheritance();
+        if (!members_valid_) {
+            original.swap(changed);
+            resolve_all_inheritance();
+            return false;
+        }
         return true;
     }
 
@@ -640,13 +721,9 @@ public:
             m.non_basic_type_name = resolve_type_fqn(m.non_basic_type_name, scope);
         }
         if (!resolve_typedef(m).valid_array_size()) { return false; }
-        if (own_members_cache_.count(td->fq_name)) {
-            own_members_cache_[td->fq_name].push_back(m);
-        }
-        td->members.push_back(std::move(m));
-        refresh_indices(*td);
-        resolve_all_inheritance();
-        return true;
+        auto changed = own_members_cache_.at(td->fq_name);
+        changed.push_back(std::move(m));
+        return apply_members(*td, std::move(changed));
     }
 
     bool update_member(const std::string& fq_type_name,
@@ -677,15 +754,20 @@ public:
             m.non_basic_type_name = resolve_type_fqn(m.non_basic_type_name, scope);
         }
         if (!resolve_typedef(m).valid_array_size()) { return false; }
-        if (auto oit = own_members_cache_.find(td->fq_name); oit != own_members_cache_.end()) {
-            for (auto& om : oit->second) {
-                if (om.name == member_name) { om = m; break; }
+        auto changed = own_members_cache_.at(td->fq_name);
+        for (auto& decl : changed) {
+            if (decl.name == member_name) {
+                // A descriptor without an ID updates the other attributes.
+                // A copy of the published field preserves its assignment mode.
+                if ((m.member_id == invalid_member_id) ||
+                        (m.member_id == td->members[static_cast<std::size_t>(idx)].member_id)) {
+                    m.member_id = decl.member_id;
+                }
+                decl = std::move(m);
+                return apply_members(*td, std::move(changed));
             }
         }
-        td->members[static_cast<size_t>(idx)] = std::move(m);
-        refresh_indices(*td);
-        resolve_all_inheritance();
-        return true;
+        return false; // inherited fields are editable at their declaration
     }
 
     bool remove_member(const std::string& fq_type_name, const std::string& member_name) {
@@ -699,16 +781,13 @@ public:
                       << "' not found in '" << td->fq_name << "'.\n";
             return false;
         }
-        if (auto oit = own_members_cache_.find(td->fq_name); oit != own_members_cache_.end()) {
-            auto& vec = oit->second;
-            vec.erase(std::remove_if(vec.begin(), vec.end(), [&](const MemberDescriptor& om) {
-                return om.name == member_name;
-            }), vec.end());
-        }
-        td->members.erase(td->members.begin() + idx);
-        refresh_indices(*td);
-        resolve_all_inheritance();
-        return true;
+        auto changed = own_members_cache_.at(td->fq_name);
+        const auto pos = std::find_if(changed.begin(), changed.end(), [&](const MemberDescriptor& m) {
+            return m.name == member_name;
+        });
+        if (pos == changed.end()) { return false; }
+        changed.erase(pos);
+        return apply_members(*td, std::move(changed));
     }
 
     bool set_member_flag(const std::string& fq_type_name,
@@ -724,20 +803,16 @@ public:
             std::cerr << "  [DSS ERROR] Member '" << member_name << "' not found in '" << td->fq_name << "'.\n";
             return false;
         }
-        auto apply_flag = [&](MemberDescriptor& m) {
+        auto changed = own_members_cache_.at(td->fq_name);
+        for (auto& m : changed) {
+            if (m.name != member_name) { continue; }
             if (flag_kind == 0) { m.is_key = flag_val; }
             else if (flag_kind == 1) { m.is_cond = flag_val; }
             else if (flag_kind == 2) { m.is_optional = flag_val; }
-        };
-        apply_flag(td->members[static_cast<size_t>(idx)]);
-        if (auto oit = own_members_cache_.find(td->fq_name); oit != own_members_cache_.end()) {
-            for (auto& om : oit->second) {
-                if (om.name == member_name) { apply_flag(om); break; }
-            }
+            else { return false; }
+            return apply_members(*td, std::move(changed));
         }
-        refresh_indices(*td);
-        resolve_all_inheritance();
-        return true;
+        return false;
     }
 
     // [Optimization] O(1) hash lookup for type descriptors
@@ -891,9 +966,23 @@ public:
                 write_str(ofs, td.short_name);
                 write_str(ofs, td.base_type);
 
-                write_count(ofs, td.members.size(), maxCacheEntries);
-                for (const auto& m : td.members) {
-                    write_member(ofs, m);
+                // Store each declaration once, preserving implicit ID requests.
+                // Use resolved bounds even if they came from constant expressions.
+                const auto declared = own_members_cache_.find(k);
+                const bool is_struct = td.category == TypeDescriptor::Category::STRUCT;
+                if (is_struct && ((declared == own_members_cache_.end()) ||
+                                  (declared->second.size() > td.members.size()))) {
+                    ofs.setstate(std::ios::failbit);
+                    break;
+                }
+                const auto count = is_struct ? declared->second.size() : td.members.size();
+                write_count(ofs, count, maxCacheEntries);
+                const auto inherited = td.members.size() - count;
+                for (std::size_t i{0U}; i < count; ++i) {
+                    write_member(ofs, td.members[inherited + i]);
+                    if (is_struct) {
+                        write_integer(ofs, declared->second[i].member_id);
+                    }
                 }
 
                 write_member(ofs, td.typedef_target);
@@ -962,7 +1051,7 @@ public:
         short_const_to_val_.swap(candidate.short_const_to_val_);
         enum_value_map_.swap(candidate.enum_value_map_);
         inheritance_resolved_.swap(candidate.inheritance_resolved_);
-        own_members_cache_.clear();
+        own_members_cache_.swap(candidate.own_members_cache_);
         out_file_count = static_cast<size_t>(fc);
         return true;
     }
@@ -1016,6 +1105,9 @@ private:
                 if (!read_member_checked(ifs, member)) {
                     return false;
                 }
+                if (td.category == TypeDescriptor::Category::STRUCT) {
+                    if (!read_integer(ifs, member.member_id)) { return false; }
+                }
                 if (member.is_key) {
                     td.key_member_indices.push_back(m);
                 }
@@ -1047,17 +1139,17 @@ private:
                 enum_value_map_[td.fq_name + "::" + enumerator.name] = enumerator.value;
             }
 
+            if (td.fq_name.empty() || (types_.count(td.fq_name) != 0U)) { return false; }
             short_name_to_fqn_[td.short_name] = td.fq_name;
-            inheritance_resolved_.insert(td.fq_name);
             types_[td.fq_name] = std::move(td);
         }
 
-        if (!ifs.good()) {
+        if (!ifs.good() || (ifs.peek() != std::char_traits<char>::eof())) {
             return false;
         }
 
-        rebuild_resolved_member_cache();
-        return valid_array_sizes();
+        resolve_all_inheritance();
+        return members_valid_ && valid_array_sizes();
     }
 
     struct SchemaFileMeta {
@@ -1088,7 +1180,8 @@ private:
     std::unordered_map<std::string, std::vector<MemberDescriptor>> own_members_cache_;
     mutable std::mutex freeze_mtx_;
     mutable std::unordered_set<std::string> frozen_types_;
-    bool hit_frozen_error_ = false;
+    bool parse_failed_ = false;
+    bool members_valid_{true};
 
     static void write_str(std::ostream& os, const std::string& s) {
         write_count(os, s.size(), maxCacheString);
@@ -1371,7 +1464,7 @@ private:
         return out;
     }
 
-    static MiniXmlNode parse_xml_document(std::string_view src) {
+    MiniXmlNode parse_xml_document(std::string_view src) {
         MiniXmlNode root{"root", {}, {}};
         std::vector<MiniXmlNode*> stack = {&root};
         stack.reserve(16);
@@ -1416,7 +1509,7 @@ private:
                 }
                 ++gt;
             }
-            if (gt >= src.size()) { break; }
+            if (gt >= src.size()) { parse_failed_ = true; break; }
 
             bool self_closing = (gt > pos && src[gt - 1] == '/');
             std::string_view tag_content = src.substr(pos, (self_closing ? gt - 1 : gt) - pos);
@@ -1431,7 +1524,7 @@ private:
         return root;
     }
 
-    static MiniXmlNode parse_xml_tag_header(std::string_view content) {
+    MiniXmlNode parse_xml_tag_header(std::string_view content) {
         MiniXmlNode node;
         size_t i = 0;
         while (i < content.size() && std::isspace(static_cast<unsigned char>(content[i]))) { ++i; }
@@ -1448,7 +1541,7 @@ private:
             if (i >= content.size()) { break; }
 
             size_t eq = content.find('=', i);
-            if (eq == std::string_view::npos) { break; }
+            if (eq == std::string_view::npos) { parse_failed_ = true; break; }
             std::string key(content.substr(i, eq - i));
             while (!key.empty() && std::isspace(static_cast<unsigned char>(key.back()))) { key.pop_back(); }
 
@@ -1457,10 +1550,13 @@ private:
             if (i < content.size() && (content[i] == '"' || content[i] == '\'')) {
                 char quote = content[i++];
                 size_t val_end = content.find(quote, i);
-                if (val_end == std::string_view::npos) { break; }
+                if (val_end == std::string_view::npos) { parse_failed_ = true; break; }
                 node.attrs.emplace_back(std::move(key), decode_xml_entities(content.substr(i, val_end - i)));
                 i = val_end + 1;
             } else {
+                // Unquoted attributes must not silently turn an explicit ID
+                // into a sequential ID.
+                parse_failed_ = true;
                 break;
             }
         }
@@ -1468,6 +1564,10 @@ private:
     }
 
     void parse_xml_scope(const MiniXmlNode& node, const std::string& current_scope, const fs::path& caller_dir = {}) {
+        if ((node.tag == "module") && !xml_id_policy(node, nullptr)) {
+            parse_failed_ = true;
+            return;
+        }
         for (const auto& child : node.children) {
             if (child.tag == "types") {
                 parse_xml_scope(child, current_scope, caller_dir);
@@ -1496,6 +1596,47 @@ private:
         }
     }
 
+    static bool parse_requested_id(std::string_view value, std::uint32_t& id) noexcept {
+        if ((id != invalid_member_id) || value.empty()) { return false; }
+        int radix{10};
+        if ((value.size() > 2U) && (value[0] == '0') &&
+                ((value[1] == 'x') || (value[1] == 'X'))) {
+            radix = 16;
+            value.remove_prefix(2U);
+        }
+        std::uint32_t parsed{0U};
+        const auto* const end = value.data() + value.size();
+        const auto result = std::from_chars(value.data(), end, parsed, radix);
+        if ((result.ec != std::errc{}) || (result.ptr != end) || (parsed > max_member_id)) {
+            return false;
+        }
+        id = parsed;
+        return true;
+    }
+
+    static bool xml_id_policy(const MiniXmlNode& node, std::uint32_t* id) {
+        const auto allowed = [id](const std::string& name, const std::string& value) {
+            const auto key = to_lower(normalize_fqn(name));
+            if ((key == "id") || (key == "idl::id") || (key == "builtin::id")) {
+                if (id == nullptr) { return false; }
+                return parse_requested_id(trim(value), *id);
+            }
+            if ((key == "autoid") || (key == "idl::autoid")) {
+                return to_lower(trim(value)) == "sequential";
+            }
+            return (key != "hashid") && (key != "idl::hashid") && (key != "builtin::hashid");
+        };
+        for (const auto& attribute : node.attrs) {
+            if (!allowed(attribute.first, attribute.second)) { return false; }
+        }
+        for (const auto& child : node.children) {
+            if ((child.tag == "annotate") || (child.tag == "annotation")) {
+                if (!allowed(child.attr("name"), child.attr("value"))) { return false; }
+            }
+        }
+        return true;
+    }
+
     void parse_xml_struct(const MiniXmlNode& node, const std::string& scope) {
         std::string short_name = node.attr("name");
         if (short_name.empty()) { return; }
@@ -1503,10 +1644,11 @@ private:
 
         if (is_type_frozen(fq_name)) {
             std::cerr << "  [DSS ERROR] Cannot redefine frozen XML struct '" << fq_name << "'\n";
-            hit_frozen_error_ = true;
+            parse_failed_ = true;
             return;
         }
-        if (auto it = types_.find(fq_name); it != types_.end() && !it->second.members.empty()) {
+        if (!xml_id_policy(node, nullptr)) {
+            parse_failed_ = true;
             return;
         }
 
@@ -1520,12 +1662,17 @@ private:
         for (const auto& child : node.children) {
             if (child.tag == "member") {
                 MemberDescriptor mem = parse_xml_member(child, scope);
+                if (!xml_id_policy(child, &mem.member_id)) {
+                    parse_failed_ = true;
+                    return;
+                }
                 size_t idx = td.members.size();
                 if (mem.is_key) { td.key_member_indices.push_back(idx); }
                 if (mem.is_cond) { td.cond_member_indices.push_back(idx); }
                 td.members.push_back(std::move(mem));
             }
         }
+        own_members_cache_.erase(td.fq_name);
         short_name_to_fqn_[td.short_name] = td.fq_name;
         types_[td.fq_name] = std::move(td);
     }
@@ -1810,6 +1957,50 @@ private:
         return std::isalnum(static_cast<unsigned char>(c)) || c == '_';
     }
 
+    // Called with pos immediately after '@'. Unknown annotations retain
+    // their prior balanced-argument handling. Do not guess hashed IDs.
+    bool parse_annotation(const std::vector<std::string>& tokens, std::size_t& pos,
+                          MemberDescriptor* member) {
+        if (pos >= tokens.size()) { return false; }
+        auto name = to_lower(normalize_fqn(tokens[pos++]));
+        if ((name.rfind("idl::", 0U) == 0U) || (name.rfind("builtin::", 0U) == 0U)) {
+            name = extract_short_name(name);
+        }
+        if (name == "hashid") { return false; }
+        std::string_view argument;
+        const bool has_args = (pos < tokens.size()) && (tokens[pos] == "(");
+        if (has_args) {
+            ++pos;
+            auto first = pos;
+            std::size_t depth{1U};
+            while ((pos < tokens.size()) && (depth > 0U)) {
+                if (tokens[pos] == "(") { ++depth; }
+                else if (tokens[pos] == ")") { --depth; }
+                ++pos;
+            }
+            if (depth != 0U) { return false; }
+            const auto last = pos - 1U;
+            if (((last - first) == 3U) && (tokens[first] == "value") && (tokens[first + 1U] == "=")) {
+                first += 2U;
+            }
+            if ((last - first) == 1U) { argument = tokens[first]; }
+        }
+        if (name == "autoid") {
+            return to_lower(std::string(argument)) == "sequential";
+        }
+        if (name == "id") {
+            if (member == nullptr) { return false; }
+            return parse_requested_id(argument, member->member_id);
+        }
+        if (member != nullptr) {
+            const bool enabled = !has_args || ((argument != "false") && (argument != "FALSE") && (argument != "0"));
+            if (name == "key") { member->is_key = enabled; }
+            else if ((name == "cond") || (name == "dss::cond")) { member->is_cond = enabled; }
+            else if (name == "optional") { member->is_optional = enabled; }
+        }
+        return true;
+    }
+
     void parse_idl_scope(const std::vector<std::string>& tok, size_t& pos, const std::string& scope) {
         while (pos < tok.size()) {
             if (tok[pos] == "}") { ++pos; return; }
@@ -1822,15 +2013,7 @@ private:
                     if (pos < tok.size()) { ++pos; }
                     continue;
                 }
-                if (pos < tok.size()) { ++pos; }
-                if (pos < tok.size() && tok[pos] == "(") {
-                    int depth = 1; ++pos;
-                    while (pos < tok.size() && depth > 0) {
-                        if (tok[pos] == "(") { ++depth; }
-                        else if (tok[pos] == ")") { --depth; }
-                        ++pos;
-                    }
-                }
+                if (!parse_annotation(tok, pos, nullptr)) { parse_failed_ = true; return; }
                 continue;
             }
 
@@ -1896,11 +2079,11 @@ private:
                 }
                 if (is_type_frozen(td.fq_name)) {
                     std::cerr << "  [DSS ERROR] Cannot redefine frozen enum '" << td.fq_name << "'\n";
-                    hit_frozen_error_ = true;
+                    parse_failed_ = true;
                 } else {
                     if (is_type_frozen(td.fq_name)) {
                         std::cerr << "  [DSS ERROR] Cannot redefine frozen type '" << td.fq_name << "'\n";
-                        hit_frozen_error_ = true;
+                        parse_failed_ = true;
                     } else {
                         short_name_to_fqn_[td.short_name] = td.fq_name;
                         types_[td.fq_name] = std::move(td);
@@ -1917,7 +2100,7 @@ private:
                 if (!td.short_name.empty()) {
                     if (is_type_frozen(td.fq_name)) {
                         std::cerr << "  [DSS ERROR] Cannot redefine frozen type '" << td.fq_name << "'\n";
-                        hit_frozen_error_ = true;
+                        parse_failed_ = true;
                     } else {
                         short_name_to_fqn_[td.short_name] = td.fq_name;
                         types_[td.fq_name] = std::move(td);
@@ -1983,7 +2166,7 @@ private:
                     if (pos < tok.size() && tok[pos] == "}") { ++pos; }
                     if (is_type_frozen(td.fq_name)) {
                         std::cerr << "  [DSS ERROR] Cannot redefine frozen type '" << td.fq_name << "'\n";
-                        hit_frozen_error_ = true;
+                        parse_failed_ = true;
                     } else {
                         short_name_to_fqn_[td.short_name] = td.fq_name;
                         types_[td.fq_name] = std::move(td);
@@ -2011,53 +2194,35 @@ private:
                     td.fq_name = fq;
                     td.base_type = base_t;
 
-                    bool next_key = false, next_cond = false, next_opt = false;
                     while (pos < tok.size() && tok[pos] != "}") {
                         if (tok[pos] == ";") { ++pos; continue; }
-                        if (tok[pos] == "optional") {
-                            next_opt = true; ++pos; continue;
-                        }
-                        if (tok[pos] == "@") {
-                            ++pos;
-                            if (pos < tok.size()) {
-                                std::string aname = to_lower(normalize_fqn(tok[pos++]));
-                                if (aname == "key" || aname == "idl::key") { next_key = true; }
-                                else if (aname == "cond" || aname == "dss::cond") { next_cond = true; }
-                                else if (aname == "optional" || aname == "idl::optional") { next_opt = true; }
+                        MemberDescriptor annotations;
+                        while ((pos < tok.size()) && ((tok[pos] == "@") || (tok[pos] == "optional"))) {
+                            if (tok[pos++] == "optional") {
+                                annotations.is_optional = true;
+                            } else if (!parse_annotation(tok, pos, &annotations)) {
+                                parse_failed_ = true;
+                                return;
                             }
-                            if (pos < tok.size() && tok[pos] == "(") {
-                                int d = 1; ++pos;
-                                while (pos < tok.size() && d > 0) {
-                                    if (tok[pos] == "(") { ++d; } else if (tok[pos] == ")") { --d; }
-                                    ++pos;
-                                }
-                            }
-                            continue;
                         }
-
+                        if ((pos >= tok.size()) || (tok[pos] == ";") || (tok[pos] == "}")) {
+                            parse_failed_ = true;
+                            return;
+                        }
                         MemberDescriptor mem = parse_idl_type_and_name(tok, pos, scope);
-                        mem.is_key = mem.is_key || next_key;
-                        mem.is_cond = mem.is_cond || next_cond;
-                        mem.is_optional = mem.is_optional || next_opt;
-                        next_key = next_cond = next_opt = false;
-
-                        while (pos < tok.size() && tok[pos] == "@") {
+                        mem.is_key = annotations.is_key;
+                        mem.is_cond = annotations.is_cond;
+                        mem.is_optional = annotations.is_optional;
+                        mem.member_id = annotations.member_id;
+                        while ((pos < tok.size()) && (tok[pos] == "@")) {
                             ++pos;
-                            if (pos < tok.size()) {
-                                std::string aname = to_lower(normalize_fqn(tok[pos++]));
-                                if (aname == "key" || aname == "idl::key" || aname == "builtin::key") { mem.is_key = true; }
-                                else if (aname == "cond" || aname == "dss::cond") { mem.is_cond = true; }
-                                else if (aname == "optional" || aname == "idl::optional") { mem.is_optional = true; }
-                            }
-                            if (pos < tok.size() && tok[pos] == "(") {
-                                int d = 1; ++pos;
-                                while (pos < tok.size() && d > 0) {
-                                    if (tok[pos] == "(") { ++d; } else if (tok[pos] == ")") { --d; }
-                                    ++pos;
-                                }
-                            }
+                            if (!parse_annotation(tok, pos, &mem)) { parse_failed_ = true; return; }
                         }
                         if (pos < tok.size() && tok[pos] == ";") { ++pos; }
+                        if (mem.name.empty() && (mem.member_id != invalid_member_id)) {
+                            parse_failed_ = true;
+                            return;
+                        }
 
                         if (!mem.name.empty()) {
                             size_t idx = td.members.size();
@@ -2069,8 +2234,9 @@ private:
                     if (pos < tok.size() && tok[pos] == "}") { ++pos; }
                     if (is_type_frozen(td.fq_name)) {
                         std::cerr << "  [DSS ERROR] Cannot redefine frozen type '" << td.fq_name << "'\n";
-                        hit_frozen_error_ = true;
+                        parse_failed_ = true;
                     } else {
+                        own_members_cache_.erase(td.fq_name);
                         short_name_to_fqn_[td.short_name] = td.fq_name;
                         types_[td.fq_name] = std::move(td);
                     }
@@ -2249,8 +2415,26 @@ private:
         return FieldKind::UNKNOWN;
     }
 
+    static bool assign_member_ids(TypeDescriptor& td) {
+        std::unordered_set<std::uint32_t> ids;
+        std::unordered_set<std::string_view> names;
+        std::uint32_t next{0U};
+        for (auto& m : td.members) {
+            if (m.member_id == invalid_member_id) { m.member_id = next; }
+            if ((m.member_id > max_member_id) || m.name.empty() || (m.is_key && m.is_optional)) {
+                return false;
+            }
+            const bool new_id = ids.insert(m.member_id).second;
+            const bool new_name = names.insert(m.name).second;
+            if (!new_id || !new_name) { return false; }
+            next = m.member_id + 1U;
+        }
+        return true;
+    }
+
     void resolve_inheritance_for(const std::string& fq_name, int depth = 0) {
-        if (depth > 32 || inheritance_resolved_.count(fq_name)) { return; }
+        if (inheritance_resolved_.count(fq_name) != 0U) { return; }
+        if (depth > 32) { members_valid_ = false; return; }
         if (is_type_frozen(fq_name)) {
             inheritance_resolved_.insert(fq_name);
             return;
@@ -2263,6 +2447,11 @@ private:
         std::string scope;
         if (auto p = fq_name.rfind("::"); p != std::string::npos) { scope = fq_name.substr(0, p); }
 
+        if (td.category == TypeDescriptor::Category::STRUCT) {
+            // Keep the source declaration separate from the effective fields.
+            const auto own = own_members_cache_.try_emplace(fq_name, td.members);
+            if (!own.second) { td.members = own.first->second; }
+        }
         for (auto& m : td.members) {
             re_evaluate_member_bounds(m, scope);
             if (!m.non_basic_type_name.empty()) {
@@ -2281,32 +2470,24 @@ private:
             }
         }
 
-        if (td.category == TypeDescriptor::Category::STRUCT && !td.base_type.empty()) {
-            td.base_type = resolve_type_fqn(td.base_type, scope);
-            resolve_inheritance_for(td.base_type, depth + 1);
-            const TypeDescriptor* parent = get_type(td.base_type);
-            if (parent && parent->category == TypeDescriptor::Category::STRUCT) {
-                if (own_members_cache_.find(fq_name) == own_members_cache_.end()) {
-                    own_members_cache_[fq_name] = td.members;
+        if (td.category == TypeDescriptor::Category::STRUCT) {
+            if (!td.base_type.empty()) {
+                td.base_type = resolve_type_fqn(td.base_type, scope);
+                resolve_inheritance_for(td.base_type, depth + 1);
+                if (!members_valid_) { return; }
+                const TypeDescriptor* const parent = get_type(td.base_type);
+                if ((parent == nullptr) || (parent->category != TypeDescriptor::Category::STRUCT)
+                        || (parent == &td)) {
+                    members_valid_ = false;
+                    return;
                 }
-                const auto& own_mems = own_members_cache_[fq_name];
-                std::vector<MemberDescriptor> merged = parent->members;
-                for (const auto& child_mem : own_mems) {
-                    bool exists = false;
-                    for (const auto& pm : merged) {
-                        if (pm.name == child_mem.name) { exists = true; break; }
-                    }
-                    if (!exists) { merged.push_back(child_mem); }
-                }
-                td.members = std::move(merged);
-
-                td.key_member_indices.clear();
-                td.cond_member_indices.clear();
-                for (size_t i = 0; i < td.members.size(); ++i) {
-                    if (td.members[i].is_key) { td.key_member_indices.push_back(i); }
-                    if (td.members[i].is_cond) { td.cond_member_indices.push_back(i); }
-                }
+                td.members.insert(td.members.begin(), parent->members.begin(), parent->members.end());
             }
+            if (!assign_member_ids(td)) {
+                members_valid_ = false;
+                return;
+            }
+            refresh_indices(td);
         }
         inheritance_resolved_.insert(fq_name);
     }
@@ -2348,6 +2529,7 @@ private:
     }
 
     void resolve_all_inheritance() {
+        members_valid_ = true;
         inheritance_resolved_.clear();
         std::vector<std::string> all_keys;
         all_keys.reserve(types_.size());
@@ -2356,6 +2538,7 @@ private:
         }
         for (const auto& name : all_keys) {
             resolve_inheritance_for(name);
+            if (!members_valid_) { return; }
         }
         rebuild_resolved_member_cache();
     }
@@ -2388,28 +2571,28 @@ const fs::path& CTypeRegistry::get_cache_file_path() const noexcept {
     return impl_ ? impl_->get_cache_file_path() : kEmpty;
 }
 size_t CTypeRegistry::load() {
-    return impl_ ? impl_->load() : 0;
+    return impl_ ? impl_->load_checked([](Impl& stage) { return stage.load(); }) : 0;
 }
 size_t CTypeRegistry::load_from_path(const fs::path& target_path) {
-    return impl_ ? impl_->load_from_path(target_path) : 0;
+    return impl_ ? impl_->load_checked([&](Impl& stage) { return stage.load_from_path(target_path); }) : 0;
 }
 size_t CTypeRegistry::load_all_from_directory() {
-    return impl_ ? impl_->load_all_from_directory() : 0;
+    return impl_ ? impl_->load_checked([](Impl& stage) { return stage.load_all_from_directory(); }) : 0;
 }
 bool CTypeRegistry::load_file(const fs::path& file_path) {
-    return impl_ ? impl_->load_file(file_path) : false;
+    return impl_ ? impl_->load_checked([&](Impl& stage) { return stage.load_file(file_path); }) : false;
 }
 bool CTypeRegistry::load_xml_file(const fs::path& xml_path) {
-    return impl_ ? impl_->load_xml_file(xml_path) : false;
+    return impl_ ? impl_->load_checked([&](Impl& stage) { return stage.load_xml_file(xml_path); }) : false;
 }
 bool CTypeRegistry::load_idl_file(const fs::path& idl_path) {
-    return impl_ ? impl_->load_idl_file(idl_path) : false;
+    return impl_ ? impl_->load_checked([&](Impl& stage) { return stage.load_idl_file(idl_path); }) : false;
 }
 bool CTypeRegistry::load_xml_string(std::string_view xml_content) {
-    return impl_ ? impl_->load_xml_string(xml_content) : false;
+    return impl_ ? impl_->load_checked([&](Impl& stage) { return stage.load_xml_string(xml_content); }) : false;
 }
 bool CTypeRegistry::load_idl_string(std::string_view idl_content, const fs::path& current_file_dir) {
-    return impl_ ? impl_->load_idl_string(idl_content, current_file_dir) : false;
+    return impl_ ? impl_->load_checked([&](Impl& stage) { return stage.load_idl_string(idl_content, current_file_dir); }) : false;
 }
 const TypeDescriptor* CTypeRegistry::get_type(const std::string& fq_name) const {
     return impl_ ? impl_->get_type(fq_name) : nullptr;

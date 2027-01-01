@@ -959,17 +959,19 @@ DSS_API int dss_registry_set_member_flags(DssRegistryHandle reg, const char* fq_
         return 0;
     }
     try {
-        bool ok = true;
-        if (ok && (is_key >= 0)) {
-            ok = reg->impl->set_member_key(fq_type_name, member_name, is_key != 0);
-        }
-        if (ok && (is_cond >= 0)) {
-            ok = reg->impl->set_member_cond(fq_type_name, member_name, is_cond != 0);
-        }
-        if (ok && (is_optional >= 0)) {
-            ok = reg->impl->set_member_optional(fq_type_name, member_name, is_optional != 0);
-        }
-        return ok ? 1 : 0;
+        const auto* const type = reg->impl->get_type(fq_type_name);
+        if (type == nullptr) { return 0; }
+        const int index = type->find_member_index(member_name);
+        if (index < 0) { return 0; }
+        if ((is_key < 0) && (is_cond < 0) && (is_optional < 0)) { return 1; }
+
+        // Validate the requested combination once. An intermediate @key +
+        // @optional state is invalid even for a valid transition between them.
+        auto next = type->members.at(static_cast<std::size_t>(index));
+        if (is_key >= 0) { next.is_key = is_key != 0; }
+        if (is_cond >= 0) { next.is_cond = is_cond != 0; }
+        if (is_optional >= 0) { next.is_optional = is_optional != 0; }
+        return reg->impl->update_member(fq_type_name, member_name, next) ? 1 : 0;
     } catch (...) {
         return 0;
     }

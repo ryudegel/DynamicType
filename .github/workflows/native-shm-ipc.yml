@@ -3,6 +3,7 @@ on:
   push:
     branches:
       - codex/native-shm-ipc-windows-misra
+      - codex/independent-dynamic-type
   workflow_dispatch:
 
 permissions:
@@ -30,8 +31,10 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
+      - name: Export the independent customer sources
+        run: python tools/export_customer_source.py customer
       - name: Configure native C++17 build
-        run: cmake -S . -B build ${{ matrix.options }} -DDSS_BUILD_TESTS=ON -DDSS_STRICT=ON
+        run: cmake -S customer -B build ${{ matrix.options }} -DDSS_BUILD_TESTS=ON -DDSS_STRICT=ON
       - name: Build DLL or shared library and tests
         run: cmake --build build --config ${{ matrix.config }} --parallel 2
       - name: Test storage, C API, code generation, IPC and process recovery
@@ -52,9 +55,10 @@ jobs:
         run: |
           export CLANG_TIDY=clang-tidy-18
           "$CLANG_TIDY" --version
-          sh tools/analyze_native.sh build
+          sh customer/tools/analyze_native.sh "$PWD/build"
       - name: Build and test the standalone Visual Studio batch script
         if: runner.os == 'Windows'
+        working-directory: customer
         shell: pwsh
         run: |
           $locator = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
