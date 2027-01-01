@@ -10,6 +10,9 @@
 #include "CTypeRegistry.h"
 
 #include <algorithm>
+#include <array>
+#include <limits>
+#include <type_traits>
 #include <cctype>
 #include <chrono>
 #include <cstring>
@@ -60,6 +63,87 @@ std::string to_string(FieldKind k) {
 
 namespace {
 
+// The DSS1 cache stores native integer representations. Do not convert the
+// byte order or write padding. Read the complete value before changing output.
+constexpr uint32_t maxCacheEntries{1000000U};
+constexpr uint32_t maxCacheString{1048576U};
+constexpr uint32_t maxCacheVector{65536U};
+constexpr uint32_t cacheMagic{0x44535331U};
+
+template<class Integer>
+void write_integer(std::ostream& stream, const Integer value) {
+    static_assert(std::is_integral_v<Integer> && !std::is_same_v<Integer, bool>);
+    std::array<char, sizeof(Integer)> bytes{};
+    static_cast<void>(std::memcpy(bytes.data(), &value, bytes.size()));
+    stream.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+}
+
+template<class Integer>
+[[nodiscard]] bool read_integer(std::istream& stream, Integer& value) {
+    static_assert(std::is_integral_v<Integer> && !std::is_same_v<Integer, bool>);
+    std::array<char, sizeof(Integer)> bytes{};
+    const auto width = static_cast<std::streamsize>(bytes.size());
+    stream.read(bytes.data(), width);
+    const bool complete = stream.good() && (stream.gcount() == width);
+    if (complete) {
+        static_cast<void>(std::memcpy(&value, bytes.data(), bytes.size()));
+    }
+    return complete;
+}
+
+void write_count(std::ostream& stream, const size_t count, const uint32_t maximum) {
+    if (count <= maximum) {
+        write_integer(stream, static_cast<uint32_t>(count));
+    } else {
+        stream.setstate(std::ios::failbit);
+    }
+}
+
+template<class Integer>
+void write_cache_vector(std::ostream& stream, const std::vector<Integer>& values) {
+    write_count(stream, values.size(), maxCacheVector);
+    if (stream.good()) {
+        for (const Integer value : values) {
+            write_integer(stream, value);
+        }
+    }
+}
+
+template<class Integer>
+[[nodiscard]] bool read_cache_vector(std::istream& stream, std::vector<Integer>& values) {
+    static_assert(std::is_same_v<Integer, uint32_t> || std::is_same_v<Integer, int32_t>);
+    uint32_t count{0U};
+    bool valid = read_integer(stream, count) && (count <= maxCacheVector);
+    std::vector<Integer> candidate{};
+    if (valid) {
+        candidate.reserve(count);
+        for (uint32_t i{0U}; valid && (i < count); ++i) {
+            Integer value{};
+            valid = read_integer(stream, value);
+            if (valid) {
+                candidate.push_back(value);
+            }
+        }
+    }
+    if (valid) {
+        values.swap(candidate);
+    }
+    return valid;
+}
+
+bool valid_extents(const std::vector<uint32_t>& dimensions) noexcept {
+    uint32_t elements{1U};
+    bool valid{true};
+    for (const uint32_t extent : dimensions) {
+        if ((extent == 0U) || (elements > (std::numeric_limits<uint32_t>::max() / extent))) {
+            valid = false;
+            break;
+        }
+        elements *= extent;
+    }
+    return valid;
+}
+
 // [Optimization] Contiguous small vector attribute list instead of std::unordered_map
 struct MiniXmlNode {
     std::string tag;
@@ -68,7 +152,7 @@ struct MiniXmlNode {
 
     std::string attr(std::string_view key, const std::string& def = "") const {
         for (const auto& kv : attrs) {
-            if (kv.first == key) return kv.second;
+            if (kv.first == key) { return kv.second; }
         }
         return def;
     }
@@ -130,7 +214,7 @@ public:
 
     size_t load_from_path(const fs::path& target_path) {
         std::error_code ec;
-        if (!fs::exists(target_path, ec)) return 0;
+        if (!fs::exists(target_path, ec)) { return 0; }
 
         // 1) Load a single schema file
         if (fs::is_regular_file(target_path, ec)) {
@@ -168,7 +252,7 @@ public:
                 if (ec) { ec.clear(); continue; }
                 const fs::path& p = entry.path();
                 // Check extension in-memory first to avoid stat() on subdirectories and non-schema files
-                if (!has_schema_extension(p)) continue;
+                if (!has_schema_extension(p)) { continue; }
 
                 SchemaFileMeta meta;
 #ifdef _WIN32
@@ -181,13 +265,13 @@ public:
                 meta.mtime_sec = file_time_to_unix_sec(ftime, clock_offset_sec);
 #else
                 struct stat st{};
-                if (::stat(p.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) continue;
+                if (::stat(p.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) { continue; }
                 meta.file_size = static_cast<uint64_t>(st.st_size);
                 meta.mtime_sec = static_cast<int64_t>(st.st_mtime);
 #endif
                 meta.full_path = p;
                 meta.rel_path = p.lexically_relative(root_dir_).generic_string();
-                if (meta.rel_path.empty()) meta.rel_path = p.generic_string();
+                if (meta.rel_path.empty()) { meta.rel_path = p.generic_string(); }
                 all_schema_files.push_back(std::move(meta));
             }
 
@@ -211,7 +295,7 @@ public:
             is_bulk_loading_ = true;
             size_t count = 0;
             for (const auto& meta : all_schema_files) {
-                if (load_file_fast_no_resolve(meta.full_path)) ++count;
+                if (load_file_fast_no_resolve(meta.full_path)) { ++count; }
             }
             is_bulk_loading_ = false;
 
@@ -268,15 +352,15 @@ public:
     }
 
     TypeDescriptor* get_mutable_type(const std::string& fq_name) {
-        if (fq_name.empty()) return nullptr;
+        if (fq_name.empty()) { return nullptr; }
         std::string norm = normalize_fqn(fq_name);
         auto it = types_.find(norm);
-        if (it != types_.end()) return &it->second;
+        if (it != types_.end()) { return &it->second; }
         std::string short_target = extract_short_name(norm);
         auto sit = short_name_to_fqn_.find(short_target);
         if (sit != short_name_to_fqn_.end()) {
             auto tit = types_.find(sit->second);
-            if (tit != types_.end()) return &tit->second;
+            if (tit != types_.end()) { return &tit->second; }
         }
         return nullptr;
     }
@@ -284,16 +368,16 @@ public:
     bool is_type_frozen(const std::string& fq_name) const noexcept {
         const TypeDescriptor* td = get_type(fq_name);
         std::string key = td ? td->fq_name : normalize_fqn(fq_name);
-        if (key.empty()) return false;
+        if (key.empty()) { return false; }
         std::lock_guard<std::mutex> lg(freeze_mtx_);
         return frozen_types_.count(key) > 0;
     }
 
     void freeze_recursive_locked(const std::string& fq_name, int depth) const {
-        if (depth > 32 || fq_name.empty()) return;
+        if (depth > 32 || fq_name.empty()) { return; }
         const TypeDescriptor* td = get_type(fq_name);
-        if (!td) return;
-        if (!frozen_types_.insert(td->fq_name).second) return;
+        if (!td) { return; }
+        if (!frozen_types_.insert(td->fq_name).second) { return; }
 
         if (!td->base_type.empty()) {
             freeze_recursive_locked(td->base_type, depth + 1);
@@ -319,7 +403,7 @@ public:
 
     bool freeze_type(const std::string& fq_type_name) const {
         const TypeDescriptor* td = get_type(fq_type_name);
-        if (!td) return false;
+        if (!td) { return false; }
         std::lock_guard<std::mutex> lg(freeze_mtx_);
         freeze_recursive_locked(td->fq_name, 0);
         return true;
@@ -334,8 +418,8 @@ public:
 
     static void hash_str(uint64_t& h, const std::string& s) noexcept {
         hash_u64(h, static_cast<uint64_t>(s.size()));
-        for (unsigned char c : s) {
-            h ^= c;
+        for (const char c : s) {
+            h ^= static_cast<unsigned char>(c);
             h *= 1099511628211ULL;
         }
     }
@@ -372,7 +456,7 @@ public:
                              std::unordered_set<std::string>& active_stack,
                              int depth) const
     {
-        if (depth > 32) return;
+        if (depth > 32) { return; }
         hash_u64(h, static_cast<uint64_t>(td.category));
         if (!active_stack.insert(td.fq_name).second) {
             hash_str(h, td.fq_name);
@@ -417,7 +501,7 @@ public:
 
     uint64_t compute_type_hash(const std::string& fq_type_name) const {
         const TypeDescriptor* td = get_type(fq_type_name);
-        if (!td) return 0;
+        if (!td) { return 0; }
         uint64_t h = 14695981039346656037ULL;
         std::unordered_set<std::string> stack;
         hash_type_recursive(h, *td, stack, 0);
@@ -441,14 +525,14 @@ public:
         td.key_member_indices.clear();
         td.cond_member_indices.clear();
         for (size_t i = 0; i < td.members.size(); ++i) {
-            if (td.members[i].is_key) td.key_member_indices.push_back(i);
-            if (td.members[i].is_cond) td.cond_member_indices.push_back(i);
+            if (td.members[i].is_key) { td.key_member_indices.push_back(i); }
+            if (td.members[i].is_cond) { td.cond_member_indices.push_back(i); }
         }
     }
 
     bool create_struct(const std::string& fq_name, const std::string& base_type) {
         std::string norm = normalize_fqn(fq_name);
-        if (norm.empty()) return false;
+        if (norm.empty()) { return false; }
         if (types_.count(norm)) {
             std::cerr << "  [DSS ERROR] create_struct: type '" << norm << "' already exists.\n";
             return false;
@@ -469,7 +553,7 @@ public:
 
     bool create_enum(const std::string& fq_name, const std::vector<EnumEnumerator>& enumerators) {
         std::string norm = normalize_fqn(fq_name);
-        if (norm.empty()) return false;
+        if (norm.empty()) { return false; }
         if (types_.count(norm)) {
             std::cerr << "  [DSS ERROR] create_enum: type '" << norm << "' already exists.\n";
             return false;
@@ -493,10 +577,10 @@ public:
 
     bool add_enumerator(const std::string& fq_enum_name, const std::string& enumerator_name, int32_t value) {
         TypeDescriptor* td = get_mutable_type(fq_enum_name);
-        if (!check_editable(td, fq_enum_name, "add_enumerator")) return false;
-        if (td->category != TypeDescriptor::Category::ENUM || enumerator_name.empty()) return false;
+        if (!check_editable(td, fq_enum_name, "add_enumerator")) { return false; }
+        if (td->category != TypeDescriptor::Category::ENUM || enumerator_name.empty()) { return false; }
         for (const auto& e : td->enumerators) {
-            if (e.name == enumerator_name) return false;
+            if (e.name == enumerator_name) { return false; }
         }
         td->enumerators.push_back(EnumEnumerator{enumerator_name, value});
         std::string scope = extract_scope(td->fq_name);
@@ -508,7 +592,7 @@ public:
 
     bool create_typedef(const std::string& fq_name, const MemberDescriptor& target) {
         std::string norm = normalize_fqn(fq_name);
-        if (norm.empty()) return false;
+        if (norm.empty()) { return false; }
         if (types_.count(norm)) {
             std::cerr << "  [DSS ERROR] create_typedef: type '" << norm << "' already exists.\n";
             return false;
@@ -530,7 +614,7 @@ public:
 
     bool remove_type(const std::string& fq_name) {
         TypeDescriptor* td = get_mutable_type(fq_name);
-        if (!check_editable(td, fq_name, "remove_type")) return false;
+        if (!check_editable(td, fq_name, "remove_type")) { return false; }
         std::string exact_fq = td->fq_name;
         std::string short_n = td->short_name;
         types_.erase(exact_fq);
@@ -545,7 +629,7 @@ public:
 
     bool add_member(const std::string& fq_type_name, const MemberDescriptor& member) {
         TypeDescriptor* td = get_mutable_type(fq_type_name);
-        if (!check_editable(td, fq_type_name, "add_member")) return false;
+        if (!check_editable(td, fq_type_name, "add_member")) { return false; }
         if (td->category != TypeDescriptor::Category::STRUCT) {
             std::cerr << "  [DSS ERROR] add_member: type '" << td->fq_name << "' is not a STRUCT.\n";
             return false;
@@ -580,8 +664,8 @@ public:
                        const MemberDescriptor& updated_member)
     {
         TypeDescriptor* td = get_mutable_type(fq_type_name);
-        if (!check_editable(td, fq_type_name, "update_member")) return false;
-        if (td->category != TypeDescriptor::Category::STRUCT) return false;
+        if (!check_editable(td, fq_type_name, "update_member")) { return false; }
+        if (td->category != TypeDescriptor::Category::STRUCT) { return false; }
 
         int idx = td->find_member_index(member_name);
         if (idx < 0) {
@@ -590,7 +674,7 @@ public:
             return false;
         }
         MemberDescriptor m = updated_member;
-        if (m.name.empty()) m.name = member_name;
+        if (m.name.empty()) { m.name = member_name; }
         if (m.name != member_name) {
             if (td->find_member_index(m.name) >= 0) {
                 std::cerr << "  [DSS ERROR] update_member: target member name '" << m.name
@@ -615,8 +699,8 @@ public:
 
     bool remove_member(const std::string& fq_type_name, const std::string& member_name) {
         TypeDescriptor* td = get_mutable_type(fq_type_name);
-        if (!check_editable(td, fq_type_name, "remove_member")) return false;
-        if (td->category != TypeDescriptor::Category::STRUCT) return false;
+        if (!check_editable(td, fq_type_name, "remove_member")) { return false; }
+        if (td->category != TypeDescriptor::Category::STRUCT) { return false; }
 
         int idx = td->find_member_index(member_name);
         if (idx < 0) {
@@ -642,17 +726,17 @@ public:
                          bool flag_val)
     {
         TypeDescriptor* td = get_mutable_type(fq_type_name);
-        if (!check_editable(td, fq_type_name, "set_member_flag")) return false;
-        if (td->category != TypeDescriptor::Category::STRUCT) return false;
+        if (!check_editable(td, fq_type_name, "set_member_flag")) { return false; }
+        if (td->category != TypeDescriptor::Category::STRUCT) { return false; }
         int idx = td->find_member_index(member_name);
         if (idx < 0) {
             std::cerr << "  [DSS ERROR] Member '" << member_name << "' not found in '" << td->fq_name << "'.\n";
             return false;
         }
         auto apply_flag = [&](MemberDescriptor& m) {
-            if (flag_kind == 0) m.is_key = flag_val;
-            else if (flag_kind == 1) m.is_cond = flag_val;
-            else if (flag_kind == 2) m.is_optional = flag_val;
+            if (flag_kind == 0) { m.is_key = flag_val; }
+            else if (flag_kind == 1) { m.is_cond = flag_val; }
+            else if (flag_kind == 2) { m.is_optional = flag_val; }
         };
         apply_flag(td->members[static_cast<size_t>(idx)]);
         if (auto oit = own_members_cache_.find(td->fq_name); oit != own_members_cache_.end()) {
@@ -667,33 +751,33 @@ public:
 
     // [Optimization] O(1) hash lookup for type descriptors
     const TypeDescriptor* get_type(const std::string& fq_name) const {
-        if (fq_name.empty()) return nullptr;
+        if (fq_name.empty()) { return nullptr; }
         std::string norm = normalize_fqn(fq_name);
         auto it = types_.find(norm);
-        if (it != types_.end()) return &it->second;
+        if (it != types_.end()) { return &it->second; }
 
         auto last_colon = norm.rfind("::");
         std::string short_target = (last_colon != std::string::npos) ? norm.substr(last_colon + 2) : norm;
         auto sit = short_name_to_fqn_.find(short_target);
         if (sit != short_name_to_fqn_.end()) {
             auto tit = types_.find(sit->second);
-            if (tit != types_.end()) return &tit->second;
+            if (tit != types_.end()) { return &tit->second; }
         }
         return nullptr;
     }
 
     std::string resolve_type_fqn(const std::string& raw_name, const std::string& current_scope) const {
         std::string norm = normalize_fqn(raw_name);
-        if (norm.empty()) return norm;
-        if (types_.count(norm)) return norm;
+        if (norm.empty()) { return norm; }
+        if (types_.count(norm)) { return norm; }
 
         std::string scope = current_scope;
         while (!scope.empty()) {
             std::string candidate = scope + "::" + norm;
-            if (types_.count(candidate)) return candidate;
+            if (types_.count(candidate)) { return candidate; }
             auto pos = scope.rfind("::");
-            if (pos == std::string::npos) scope.clear();
-            else scope = scope.substr(0, pos);
+            if (pos == std::string::npos) { scope.clear(); }
+            else { scope = scope.substr(0, pos); }
         }
 
         auto last_colon = norm.rfind("::");
@@ -709,7 +793,7 @@ public:
         int depth = 0;
         while ((resolved.kind == FieldKind::UNKNOWN || !resolved.non_basic_type_name.empty()) && depth++ < 32) {
             const TypeDescriptor* td = get_type(resolved.non_basic_type_name);
-            if (!td) break;
+            if (!td) { break; }
 
             if (td->category == TypeDescriptor::Category::STRUCT) {
                 resolved.kind = FieldKind::STRUCT;
@@ -726,18 +810,21 @@ public:
             } else if (td->category == TypeDescriptor::Category::TYPEDEF) {
                 resolved.kind = td->typedef_target.kind;
                 resolved.non_basic_type_name = td->typedef_target.non_basic_type_name;
-                if (resolved.string_max_length == 0)
+                if (resolved.string_max_length == 0) {
                     resolved.string_max_length = td->typedef_target.string_max_length;
-                if (resolved.sequence_max_length == 0)
+                }
+                if (resolved.sequence_max_length == 0) {
                     resolved.sequence_max_length = td->typedef_target.sequence_max_length;
+                }
                 if (!td->typedef_target.array_dimensions.empty()) {
                     resolved.array_dimensions.insert(
                         resolved.array_dimensions.end(),
                         td->typedef_target.array_dimensions.begin(),
                         td->typedef_target.array_dimensions.end());
                 }
-                if (resolved.kind != FieldKind::UNKNOWN && resolved.non_basic_type_name.empty())
+                if (resolved.kind != FieldKind::UNKNOWN && resolved.non_basic_type_name.empty()) {
                     break;
+                }
             }
         }
         return resolved;
@@ -746,9 +833,9 @@ public:
     // [Optimization] O(1) enum_value_map_ lookup
     int32_t resolve_enum_or_int(const std::string& raw_expr, const std::string& scope) const {
         std::string clean = strip_parens_and_quotes(raw_expr);
-        if (clean.empty()) return 0;
-        if (clean == "true" || clean == "TRUE") return 1;
-        if (clean == "false" || clean == "FALSE") return 0;
+        if (clean.empty()) { return 0; }
+        if (clean == "true" || clean == "TRUE") { return 1; }
+        if (clean == "false" || clean == "FALSE") { return 0; }
 
         if (std::isdigit(static_cast<unsigned char>(clean[0])) || clean[0] == '-') {
             return safe_stoi(clean);
@@ -789,52 +876,49 @@ public:
 
         {
             std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
-            if (!ofs) return false;
+            if (!ofs) {
+                return false;
+            }
 
-            const uint32_t magic = 0x44535331; // "DSS1"
-            uint64_t fc = file_count;
-            uint64_t fp = fingerprint;
-            ofs.write(reinterpret_cast<const char*>(&magic), sizeof(magic));
-            ofs.write(reinterpret_cast<const char*>(&fc), sizeof(fc));
-            ofs.write(reinterpret_cast<const char*>(&fp), sizeof(fp));
+            write_integer(ofs, cacheMagic);
+            write_integer(ofs, static_cast<uint64_t>(file_count));
+            write_integer(ofs, static_cast<uint64_t>(fingerprint));
 
             // 1. Constants
-            uint32_t num_consts = static_cast<uint32_t>(constants_.size());
-            ofs.write(reinterpret_cast<const char*>(&num_consts), sizeof(num_consts));
+            write_count(ofs, constants_.size(), maxCacheEntries);
             for (const auto& [k, v] : constants_) {
                 write_str(ofs, k);
                 write_str(ofs, v);
             }
 
             // 2. Types
-            uint32_t num_types = static_cast<uint32_t>(types_.size());
-            ofs.write(reinterpret_cast<const char*>(&num_types), sizeof(num_types));
+            write_count(ofs, types_.size(), maxCacheEntries);
             for (const auto& [k, td] : types_) {
                 uint8_t cat = static_cast<uint8_t>(td.category);
-                ofs.write(reinterpret_cast<const char*>(&cat), sizeof(cat));
+                write_integer(ofs, cat);
                 write_str(ofs, td.fq_name);
                 write_str(ofs, td.short_name);
                 write_str(ofs, td.base_type);
 
-                uint32_t num_mem = static_cast<uint32_t>(td.members.size());
-                ofs.write(reinterpret_cast<const char*>(&num_mem), sizeof(num_mem));
-                for (const auto& m : td.members) write_member(ofs, m);
+                write_count(ofs, td.members.size(), maxCacheEntries);
+                for (const auto& m : td.members) {
+                    write_member(ofs, m);
+                }
 
                 write_member(ofs, td.typedef_target);
                 write_member(ofs, td.union_discriminator);
 
-                uint32_t num_enums = static_cast<uint32_t>(td.enumerators.size());
-                ofs.write(reinterpret_cast<const char*>(&num_enums), sizeof(num_enums));
+                write_count(ofs, td.enumerators.size(), maxCacheEntries);
                 for (const auto& e : td.enumerators) {
                     write_str(ofs, e.name);
-                    ofs.write(reinterpret_cast<const char*>(&e.value), sizeof(e.value));
+                    write_integer(ofs, e.value);
                 }
             }
             ofs.flush();
+            ofs.close();
             if (!ofs.good()) {
-                ofs.close();
                 std::error_code rm_ec;
-                fs::remove(tmp_path, rm_ec);
+                static_cast<void>(fs::remove(tmp_path, rm_ec));
                 return false;
             }
         }
@@ -842,17 +926,11 @@ public:
         std::error_code ren_ec;
         fs::rename(tmp_path, cache_path, ren_ec);
         if (ren_ec) {
-            // Some VM shared folder drivers fail rename over an existing target: retry once after remove
+            // Leave the old cache in place if replacement fails.
             std::error_code rm_ec;
-            fs::remove(cache_path, rm_ec);
-            ren_ec.clear();
-            fs::rename(tmp_path, cache_path, ren_ec);
-            if (ren_ec) {
-                fs::remove(tmp_path, rm_ec);
-                return false;
-            }
+            static_cast<void>(fs::remove(tmp_path, rm_ec));
         }
-        return true;
+        return !ren_ec;
     }
 
     bool load_binary_cache(const fs::path& cache_path,
@@ -861,77 +939,121 @@ public:
                            size_t expected_file_count = 0)
     {
         std::ifstream ifs(cache_path, std::ios::binary);
-        if (!ifs) return false;
-
-        uint32_t magic = 0;
-        uint64_t fc = 0, fp = 0;
-        if (!ifs.read(reinterpret_cast<char*>(&magic), sizeof(magic)) || magic != 0x44535331) return false;
-        if (!ifs.read(reinterpret_cast<char*>(&fc), sizeof(fc)) || fc == 0) return false;
-        if (expected_file_count != 0 && fc != expected_file_count) return false;
-        if (!ifs.read(reinterpret_cast<char*>(&fp), sizeof(fp)) || (expected_fingerprint != 0 && fp != expected_fingerprint)) return false;
-
-        auto fail_and_rollback = [&]() -> bool {
-            clear_registry_state();
+        uint32_t magic{0U};
+        uint64_t fc{0U};
+        uint64_t fp{0U};
+        if ((!read_integer(ifs, magic)) || (magic != cacheMagic)) {
             return false;
-        };
+        }
+        if ((!read_integer(ifs, fc)) || (fc == 0U) ||
+            ((expected_file_count != 0U) && (fc != expected_file_count))) {
+            return false;
+        }
+        if ((!read_integer(ifs, fp)) ||
+            ((expected_fingerprint != 0U) && (fp != expected_fingerprint))) {
+            return false;
+        }
 
-        clear_registry_state();
+        // Parse away from the live registry. A short read or allocation
+        // failure must not discard preexisting types or publish partial state.
+        Impl candidate{root_dir_, false};
+        if (!candidate.read_cache_body(ifs)) {
+            return false;
+        }
+        const std::lock_guard<std::mutex> guard{freeze_mtx_};
+        if (!frozen_types_.empty()) {
+            // Existing instances borrow descriptors from these maps.
+            return false;
+        }
+        types_.swap(candidate.types_);
+        short_name_to_fqn_.swap(candidate.short_name_to_fqn_);
+        constants_.swap(candidate.constants_);
+        short_const_to_val_.swap(candidate.short_const_to_val_);
+        enum_value_map_.swap(candidate.enum_value_map_);
+        inheritance_resolved_.swap(candidate.inheritance_resolved_);
+        own_members_cache_.clear();
+        out_file_count = static_cast<size_t>(fc);
+        return true;
+    }
 
-        constexpr uint32_t MAX_CACHE_ENTRIES = 1000000;
-
+private:
+    bool read_cache_body(std::istream& ifs) {
         uint32_t num_consts = 0;
-        if (!ifs.read(reinterpret_cast<char*>(&num_consts), sizeof(num_consts)) || num_consts > MAX_CACHE_ENTRIES) {
-            return fail_and_rollback();
+        if (!read_integer(ifs, num_consts) || num_consts > maxCacheEntries) {
+            return false;
         }
         for (uint32_t i = 0; i < num_consts; ++i) {
             std::string k, v;
-            if (!read_str_checked(ifs, k) || !read_str_checked(ifs, v)) return fail_and_rollback();
+            if (!read_str_checked(ifs, k)) {
+                return false;
+            }
+            if (!read_str_checked(ifs, v)) {
+                return false;
+            }
             register_constant(k, v);
         }
 
         uint32_t num_types = 0;
-        if (!ifs.read(reinterpret_cast<char*>(&num_types), sizeof(num_types)) || num_types > MAX_CACHE_ENTRIES) {
-            return fail_and_rollback();
+        if (!read_integer(ifs, num_types) || num_types > maxCacheEntries) {
+            return false;
         }
         for (uint32_t i = 0; i < num_types; ++i) {
             TypeDescriptor td;
             uint8_t cat = 0;
-            if (!ifs.read(reinterpret_cast<char*>(&cat), sizeof(cat)) || cat > 3) return fail_and_rollback();
+            if (!read_integer(ifs, cat) || cat > static_cast<uint8_t>(TypeDescriptor::Category::UNION)) {
+                return false;
+            }
             td.category = static_cast<TypeDescriptor::Category>(cat);
-            if (!read_str_checked(ifs, td.fq_name) ||
-                !read_str_checked(ifs, td.short_name) ||
-                !read_str_checked(ifs, td.base_type)) {
-                return fail_and_rollback();
+            if (!read_str_checked(ifs, td.fq_name)) {
+                return false;
+            }
+            if (!read_str_checked(ifs, td.short_name)) {
+                return false;
+            }
+            if (!read_str_checked(ifs, td.base_type)) {
+                return false;
             }
 
             uint32_t num_mem = 0;
-            if (!ifs.read(reinterpret_cast<char*>(&num_mem), sizeof(num_mem)) || num_mem > MAX_CACHE_ENTRIES) {
-                return fail_and_rollback();
+            if (!read_integer(ifs, num_mem) || num_mem > maxCacheEntries) {
+                return false;
             }
-            td.members.resize(num_mem);
-            for (uint32_t m = 0; m < num_mem; ++m) {
-                if (!read_member_checked(ifs, td.members[m])) return fail_and_rollback();
-                if (td.members[m].is_key) td.key_member_indices.push_back(m);
-                if (td.members[m].is_cond) td.cond_member_indices.push_back(m);
+            // Grow only as records are consumed. An invalid count in a short
+            // file must not allocate a million default descriptors up front.
+            for (uint32_t m = 0U; m < num_mem; ++m) {
+                auto& member = td.members.emplace_back();
+                if (!read_member_checked(ifs, member)) {
+                    return false;
+                }
+                if (member.is_key) {
+                    td.key_member_indices.push_back(m);
+                }
+                if (member.is_cond) {
+                    td.cond_member_indices.push_back(m);
+                }
             }
 
-            if (!read_member_checked(ifs, td.typedef_target) ||
-                !read_member_checked(ifs, td.union_discriminator)) {
-                return fail_and_rollback();
+            if (!read_member_checked(ifs, td.typedef_target)) {
+                return false;
+            }
+            if (!read_member_checked(ifs, td.union_discriminator)) {
+                return false;
             }
 
             uint32_t num_enums = 0;
-            if (!ifs.read(reinterpret_cast<char*>(&num_enums), sizeof(num_enums)) || num_enums > MAX_CACHE_ENTRIES) {
-                return fail_and_rollback();
+            if (!read_integer(ifs, num_enums) || num_enums > maxCacheEntries) {
+                return false;
             }
-            td.enumerators.resize(num_enums);
-            for (uint32_t e = 0; e < num_enums; ++e) {
-                if (!read_str_checked(ifs, td.enumerators[e].name)) return fail_and_rollback();
-                if (!ifs.read(reinterpret_cast<char*>(&td.enumerators[e].value), sizeof(int32_t))) {
-                    return fail_and_rollback();
+            for (uint32_t e = 0U; e < num_enums; ++e) {
+                auto& enumerator = td.enumerators.emplace_back();
+                if (!read_str_checked(ifs, enumerator.name)) {
+                    return false;
                 }
-                enum_value_map_[td.enumerators[e].name] = td.enumerators[e].value;
-                enum_value_map_[td.fq_name + "::" + td.enumerators[e].name] = td.enumerators[e].value;
+                if (!read_integer(ifs, enumerator.value)) {
+                    return false;
+                }
+                enum_value_map_[enumerator.name] = enumerator.value;
+                enum_value_map_[td.fq_name + "::" + enumerator.name] = enumerator.value;
             }
 
             short_name_to_fqn_[td.short_name] = td.fq_name;
@@ -939,14 +1061,14 @@ public:
             types_[td.fq_name] = std::move(td);
         }
 
-        if (!ifs.good()) return fail_and_rollback();
+        if (!ifs.good()) {
+            return false;
+        }
 
         rebuild_resolved_member_cache();
-        out_file_count = static_cast<size_t>(fc);
         return true;
     }
 
-private:
     struct SchemaFileMeta {
         fs::path full_path;
         std::string rel_path;
@@ -978,18 +1100,10 @@ private:
     bool hit_frozen_error_ = false;
 
     static void write_str(std::ostream& os, const std::string& s) {
-        uint32_t len = static_cast<uint32_t>(s.size());
-        os.write(reinterpret_cast<const char*>(&len), sizeof(len));
-        if (len > 0) os.write(s.data(), len);
-    }
-
-    void clear_registry_state() {
-        types_.clear();
-        short_name_to_fqn_.clear();
-        constants_.clear();
-        short_const_to_val_.clear();
-        enum_value_map_.clear();
-        inheritance_resolved_.clear();
+        write_count(os, s.size(), maxCacheString);
+        if (os.good() && (!s.empty())) {
+            os.write(s.data(), static_cast<std::streamsize>(s.size()));
+        }
     }
 
     static fs::path normalize_root_dir(const fs::path& p) {
@@ -1004,7 +1118,7 @@ private:
 
     static bool has_schema_extension(const fs::path& p) {
         const std::string ext = p.extension().string();
-        if (ext.size() != 4 || ext[0] != '.') return false;
+        if (ext.size() != 4 || ext[0] != '.') { return false; }
         const char c1 = static_cast<char>(std::tolower(static_cast<unsigned char>(ext[1])));
         const char c2 = static_cast<char>(std::tolower(static_cast<unsigned char>(ext[2])));
         const char c3 = static_cast<char>(std::tolower(static_cast<unsigned char>(ext[3])));
@@ -1035,7 +1149,9 @@ private:
         auto mix = [&](uint64_t v) noexcept { h ^= v; h *= 1099511628211ULL; };
         mix(static_cast<uint64_t>(files.size()));
         for (const auto& f : files) {
-            for (unsigned char c : f.rel_path) mix(c);
+            for (const char c : f.rel_path) {
+                mix(static_cast<unsigned char>(c));
+            }
             mix(0xFFULL); // Delimiter prevents path concatenation ambiguity
             mix(f.file_size);
             mix(static_cast<uint64_t>(f.mtime_sec));
@@ -1044,60 +1160,63 @@ private:
     }
 
     static bool read_str_checked(std::istream& is, std::string& out) {
-        constexpr uint32_t MAX_STR_LEN = 1048576; // 1 MB sanity cap for cache identifiers
-        uint32_t len = 0;
-        if (!is.read(reinterpret_cast<char*>(&len), sizeof(len)) || len > MAX_STR_LEN) return false;
+        uint32_t len{0U};
+        if ((!read_integer(is, len)) || (len > maxCacheString)) {
+            return false;
+        }
         out.resize(len);
-        if (len > 0 && !is.read(&out[0], len)) return false;
-        return true;
+        if (len > 0U) {
+            is.read(out.data(), static_cast<std::streamsize>(len));
+        }
+        return is.good();
     }
 
     static void write_member(std::ostream& os, const MemberDescriptor& m) {
         write_str(os, m.name);
-        uint8_t k = static_cast<uint8_t>(m.kind);
-        os.write(reinterpret_cast<const char*>(&k), sizeof(k));
+        write_integer(os, static_cast<uint8_t>(m.kind));
         write_str(os, m.non_basic_type_name);
-        uint8_t flags = (m.is_key ? 1 : 0) | (m.is_cond ? 2 : 0) | (m.is_optional ? 4 : 0) | (m.is_default_case ? 8 : 0);
-        os.write(reinterpret_cast<const char*>(&flags), sizeof(flags));
-        os.write(reinterpret_cast<const char*>(&m.string_max_length), sizeof(m.string_max_length));
-        os.write(reinterpret_cast<const char*>(&m.sequence_max_length), sizeof(m.sequence_max_length));
-
-        uint32_t ad_sz = static_cast<uint32_t>(m.array_dimensions.size());
-        os.write(reinterpret_cast<const char*>(&ad_sz), sizeof(ad_sz));
-        if (ad_sz > 0) os.write(reinterpret_cast<const char*>(m.array_dimensions.data()), ad_sz * sizeof(uint32_t));
-
-        uint32_t cd_sz = static_cast<uint32_t>(m.case_discriminators.size());
-        os.write(reinterpret_cast<const char*>(&cd_sz), sizeof(cd_sz));
-        if (cd_sz > 0) os.write(reinterpret_cast<const char*>(m.case_discriminators.data()), cd_sz * sizeof(int32_t));
+        const uint32_t flags = (m.is_key ? 1U : 0U) | (m.is_cond ? 2U : 0U) |
+                               (m.is_optional ? 4U : 0U) | (m.is_default_case ? 8U : 0U);
+        write_integer(os, static_cast<uint8_t>(flags));
+        write_integer(os, m.string_max_length);
+        write_integer(os, m.sequence_max_length);
+        if (!valid_extents(m.array_dimensions)) {
+            os.setstate(std::ios::failbit);
+        }
+        write_cache_vector(os, m.array_dimensions);
+        write_cache_vector(os, m.case_discriminators);
     }
 
     static bool read_member_checked(std::istream& is, MemberDescriptor& m) {
-        constexpr uint32_t MAX_DIM_COUNT = 65536;
-        if (!read_str_checked(is, m.name)) return false;
-        uint8_t k = 0;
-        if (!is.read(reinterpret_cast<char*>(&k), sizeof(k)) ||
-            k > static_cast<uint8_t>(FieldKind::UNKNOWN)) return false;
-        m.kind = static_cast<FieldKind>(k);
-        if (!read_str_checked(is, m.non_basic_type_name)) return false;
-        uint8_t flags = 0;
-        if (!is.read(reinterpret_cast<char*>(&flags), sizeof(flags))) return false;
-        m.is_key = (flags & 1) != 0;
-        m.is_cond = (flags & 2) != 0;
-        m.is_optional = (flags & 4) != 0;
-        m.is_default_case = (flags & 8) != 0;
-        if (!is.read(reinterpret_cast<char*>(&m.string_max_length), sizeof(m.string_max_length))) return false;
-        if (!is.read(reinterpret_cast<char*>(&m.sequence_max_length), sizeof(m.sequence_max_length))) return false;
-
-        uint32_t ad_sz = 0;
-        if (!is.read(reinterpret_cast<char*>(&ad_sz), sizeof(ad_sz)) || ad_sz > MAX_DIM_COUNT) return false;
-        m.array_dimensions.resize(ad_sz);
-        if (ad_sz > 0 && !is.read(reinterpret_cast<char*>(m.array_dimensions.data()), ad_sz * sizeof(uint32_t))) return false;
-
-        uint32_t cd_sz = 0;
-        if (!is.read(reinterpret_cast<char*>(&cd_sz), sizeof(cd_sz)) || cd_sz > MAX_DIM_COUNT) return false;
-        m.case_discriminators.resize(cd_sz);
-        if (cd_sz > 0 && !is.read(reinterpret_cast<char*>(m.case_discriminators.data()), cd_sz * sizeof(int32_t))) return false;
-        return true;
+        uint8_t kind{0U};
+        uint8_t flags{0U};
+        if (!read_str_checked(is, m.name)) {
+            return false;
+        }
+        if ((!read_integer(is, kind)) || (kind > static_cast<uint8_t>(FieldKind::UNKNOWN))) {
+            return false;
+        }
+        if (!read_str_checked(is, m.non_basic_type_name)) {
+            return false;
+        }
+        if ((!read_integer(is, flags)) || (flags > 15U)) {
+            return false;
+        }
+        m.kind = static_cast<FieldKind>(kind);
+        m.is_key = (flags & 1U) != 0U;
+        m.is_cond = (flags & 2U) != 0U;
+        m.is_optional = (flags & 4U) != 0U;
+        m.is_default_case = (flags & 8U) != 0U;
+        if (!read_integer(is, m.string_max_length)) {
+            return false;
+        }
+        if (!read_integer(is, m.sequence_max_length)) {
+            return false;
+        }
+        if ((!read_cache_vector(is, m.array_dimensions)) || (!valid_extents(m.array_dimensions))) {
+            return false;
+        }
+        return read_cache_vector(is, m.case_discriminators);
     }
 
     void register_constant(const std::string& fq_cname, const std::string& cval) {
@@ -1111,10 +1230,10 @@ private:
     }
 
     void build_directory_file_index(const fs::path& base_dir) {
-        if (file_index_built_) return;
+        if (file_index_built_) { return; }
         file_index_built_ = true;
         std::error_code ec;
-        if (!fs::exists(base_dir, ec) || !fs::is_directory(base_dir, ec)) return;
+        if (!fs::exists(base_dir, ec) || !fs::is_directory(base_dir, ec)) { return; }
 
         for (const auto& entry : fs::recursive_directory_iterator(base_dir, ec)) {
             if (ec) { ec.clear(); continue; }
@@ -1125,14 +1244,14 @@ private:
     }
 
     static std::string to_lower(std::string s) {
-        for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        for (char& c : s) { c = static_cast<char>(std::tolower(static_cast<unsigned char>(c))); }
         return s;
     }
 
     static std::string trim(std::string_view sv) {
         size_t s = 0, e = sv.size();
-        while (s < e && std::isspace(static_cast<unsigned char>(sv[s]))) ++s;
-        while (e > s && std::isspace(static_cast<unsigned char>(sv[e - 1]))) --e;
+        while (s < e && std::isspace(static_cast<unsigned char>(sv[s]))) { ++s; }
+        while (e > s && std::isspace(static_cast<unsigned char>(sv[e - 1]))) { --e; }
         return std::string(sv.substr(s, e - s));
     }
 
@@ -1150,7 +1269,7 @@ private:
     // [Optimization] Single-allocation file read instead of std::stringstream
     static bool read_file_fast(const fs::path& p, std::string& out_content) {
         std::ifstream ifs(p, std::ios::in | std::ios::binary | std::ios::ate);
-        if (!ifs) return false;
+        if (!ifs) { return false; }
         auto sz = ifs.tellg();
         if (sz <= 0) { out_content.clear(); return true; }
         out_content.resize(static_cast<size_t>(sz));
@@ -1161,10 +1280,10 @@ private:
 
     bool load_file_fast_no_resolve(const fs::path& exact_path) {
         std::string path_key = exact_path.string();
-        if (!loaded_files_.insert(path_key).second) return true;
+        if (!loaded_files_.insert(path_key).second) { return true; }
 
         std::string content;
-        if (!read_file_fast(exact_path, content)) return false;
+        if (!read_file_fast(exact_path, content)) { return false; }
 
         std::string ext = to_lower(exact_path.extension().string());
         if (ext == ".idl") {
@@ -1182,7 +1301,7 @@ private:
 
     bool load_file_internal(const fs::path& file_path, const fs::path& caller_dir = {}) {
         // Skip redundant <include> resolution during bulk directory loading
-        if (is_bulk_loading_) return true;
+        if (is_bulk_loading_) { return true; }
 
         std::string raw_key = file_path.filename().string();
         if (!raw_key.empty() && included_raw_names_.count(raw_key)) {
@@ -1190,9 +1309,9 @@ private:
         }
 
         fs::path resolved_p = resolve_path(file_path, caller_dir);
-        if (resolved_p.empty()) return false;
+        if (resolved_p.empty()) { return false; }
 
-        if (!raw_key.empty()) included_raw_names_.insert(raw_key);
+        if (!raw_key.empty()) { included_raw_names_.insert(raw_key); }
         return load_file_fast_no_resolve(resolved_p);
     }
 
@@ -1211,7 +1330,7 @@ private:
 
         // 2) Fallback filesystem check using absolute/lexically_normal
         std::error_code ec;
-        if (fs::exists(p, ec) && fs::is_regular_file(p, ec)) return fs::absolute(p, ec).lexically_normal();
+        if (fs::exists(p, ec) && fs::is_regular_file(p, ec)) { return fs::absolute(p, ec).lexically_normal(); }
         if (!caller_dir.empty() && fs::exists(caller_dir / p, ec) && fs::is_regular_file(caller_dir / p, ec)) {
             return fs::absolute(caller_dir / p, ec).lexically_normal();
         }
@@ -1227,7 +1346,7 @@ private:
             if (fs::exists(cur / flat_name, ec) && fs::is_regular_file(cur / flat_name, ec)) {
                 return fs::absolute(cur / flat_name, ec).lexically_normal();
             }
-            if (cur == cur.parent_path()) break;
+            if (cur == cur.parent_path()) { break; }
             cur = cur.parent_path();
         }
         return {};
@@ -1235,17 +1354,17 @@ private:
 
     static std::string normalize_fqn(std::string name) {
         name = strip_parens_and_quotes(name);
-        if (name.rfind("::", 0) == 0) return name.substr(2);
+        if (name.rfind("::", 0) == 0) { return name.substr(2); }
         return name;
     }
 
     static std::string join_scope(const std::string& scope, const std::string& name) {
-        if (name.empty()) return scope;
+        if (name.empty()) { return scope; }
         return scope.empty() ? name : (scope + "::" + name);
     }
 
     static std::string decode_xml_entities(std::string_view sv) {
-        if (sv.find('&') == std::string_view::npos) return std::string(sv);
+        if (sv.find('&') == std::string_view::npos) { return std::string(sv); }
         std::string out;
         out.reserve(sv.size());
         for (size_t i = 0; i < sv.size(); ++i) {
@@ -1269,9 +1388,9 @@ private:
 
         while (pos < src.size()) {
             size_t lt = src.find('<', pos);
-            if (lt == std::string_view::npos) break;
+            if (lt == std::string_view::npos) { break; }
             pos = lt + 1;
-            if (pos >= src.size()) break;
+            if (pos >= src.size()) { break; }
 
             if (src.substr(pos, 3) == "!--") {
                 size_t end_comment = src.find("-->", pos + 3);
@@ -1285,7 +1404,7 @@ private:
             }
             if (src[pos] == '/') {
                 size_t gt = src.find('>', pos);
-                if (stack.size() > 1) stack.pop_back();
+                if (stack.size() > 1) { stack.pop_back(); }
                 pos = (gt == std::string_view::npos) ? src.size() : gt + 1;
                 continue;
             }
@@ -1295,7 +1414,7 @@ private:
             char quote_char = 0;
             while (gt < src.size()) {
                 if (in_quote) {
-                    if (src[gt] == quote_char) in_quote = false;
+                    if (src[gt] == quote_char) { in_quote = false; }
                 } else {
                     if (src[gt] == '"' || src[gt] == '\'') {
                         in_quote = true;
@@ -1306,7 +1425,7 @@ private:
                 }
                 ++gt;
             }
-            if (gt >= src.size()) break;
+            if (gt >= src.size()) { break; }
 
             bool self_closing = (gt > pos && src[gt - 1] == '/');
             std::string_view tag_content = src.substr(pos, (self_closing ? gt - 1 : gt) - pos);
@@ -1324,9 +1443,9 @@ private:
     static MiniXmlNode parse_xml_tag_header(std::string_view content) {
         MiniXmlNode node;
         size_t i = 0;
-        while (i < content.size() && std::isspace(static_cast<unsigned char>(content[i]))) ++i;
+        while (i < content.size() && std::isspace(static_cast<unsigned char>(content[i]))) { ++i; }
         size_t name_start = i;
-        while (i < content.size() && !std::isspace(static_cast<unsigned char>(content[i])) && content[i] != '/') ++i;
+        while (i < content.size() && !std::isspace(static_cast<unsigned char>(content[i])) && content[i] != '/') { ++i; }
         node.tag = std::string(content.substr(name_start, i - name_start));
         if (auto colon = node.tag.find(':'); colon != std::string::npos) {
             node.tag = node.tag.substr(colon + 1);
@@ -1334,20 +1453,20 @@ private:
 
         node.attrs.reserve(4);
         while (i < content.size()) {
-            while (i < content.size() && std::isspace(static_cast<unsigned char>(content[i]))) ++i;
-            if (i >= content.size()) break;
+            while (i < content.size() && std::isspace(static_cast<unsigned char>(content[i]))) { ++i; }
+            if (i >= content.size()) { break; }
 
             size_t eq = content.find('=', i);
-            if (eq == std::string_view::npos) break;
+            if (eq == std::string_view::npos) { break; }
             std::string key(content.substr(i, eq - i));
-            while (!key.empty() && std::isspace(static_cast<unsigned char>(key.back()))) key.pop_back();
+            while (!key.empty() && std::isspace(static_cast<unsigned char>(key.back()))) { key.pop_back(); }
 
             i = eq + 1;
-            while (i < content.size() && std::isspace(static_cast<unsigned char>(content[i]))) ++i;
+            while (i < content.size() && std::isspace(static_cast<unsigned char>(content[i]))) { ++i; }
             if (i < content.size() && (content[i] == '"' || content[i] == '\'')) {
                 char quote = content[i++];
                 size_t val_end = content.find(quote, i);
-                if (val_end == std::string_view::npos) break;
+                if (val_end == std::string_view::npos) { break; }
                 node.attrs.emplace_back(std::move(key), decode_xml_entities(content.substr(i, val_end - i)));
                 i = val_end + 1;
             } else {
@@ -1364,7 +1483,7 @@ private:
             } else if (child.tag == "include") {
                 if (!is_bulk_loading_) {
                     std::string file = child.attr("file");
-                    if (!file.empty()) load_file_internal(file, caller_dir);
+                    if (!file.empty()) { load_file_internal(file, caller_dir); }
                 }
             } else if (child.tag == "module") {
                 parse_xml_scope(child, join_scope(current_scope, child.attr("name")), caller_dir);
@@ -1388,7 +1507,7 @@ private:
 
     void parse_xml_struct(const MiniXmlNode& node, const std::string& scope) {
         std::string short_name = node.attr("name");
-        if (short_name.empty()) return;
+        if (short_name.empty()) { return; }
         std::string fq_name = join_scope(scope, short_name);
 
         if (is_type_frozen(fq_name)) {
@@ -1411,8 +1530,8 @@ private:
             if (child.tag == "member") {
                 MemberDescriptor mem = parse_xml_member(child, scope);
                 size_t idx = td.members.size();
-                if (mem.is_key) td.key_member_indices.push_back(idx);
-                if (mem.is_cond) td.cond_member_indices.push_back(idx);
+                if (mem.is_key) { td.key_member_indices.push_back(idx); }
+                if (mem.is_cond) { td.cond_member_indices.push_back(idx); }
                 td.members.push_back(std::move(mem));
             }
         }
@@ -1422,7 +1541,7 @@ private:
 
     void parse_xml_union(const MiniXmlNode& node, const std::string& scope) {
         std::string short_name = node.attr("name");
-        if (short_name.empty()) return;
+        if (short_name.empty()) { return; }
         std::string fq_name = join_scope(scope, short_name);
 
         if (auto it = types_.find(fq_name); it != types_.end() && !it->second.members.empty()) {
@@ -1446,8 +1565,8 @@ private:
                 for (const auto& cchild : child.children) {
                     if (cchild.tag == "caseDiscriminator") {
                         std::string v = strip_parens_and_quotes(cchild.attr("value"));
-                        if (to_lower(v) == "default") is_def = true;
-                        else raw_discs.push_back(v);
+                        if (to_lower(v) == "default") { is_def = true; }
+                        else { raw_discs.push_back(v); }
                     } else if (cchild.tag == "member") {
                         MemberDescriptor mem = parse_xml_member(cchild, scope);
                         mem.raw_case_discriminators = raw_discs;
@@ -1463,9 +1582,9 @@ private:
 
     void parse_xml_typedef(const MiniXmlNode& node, const std::string& scope) {
         std::string short_name = node.attr("name");
-        if (short_name.empty()) return;
+        if (short_name.empty()) { return; }
         std::string fq_name = join_scope(scope, short_name);
-        if (types_.find(fq_name) != types_.end()) return;
+        if (types_.find(fq_name) != types_.end()) { return; }
 
         TypeDescriptor td;
         td.category = TypeDescriptor::Category::TYPEDEF;
@@ -1478,9 +1597,9 @@ private:
 
     void parse_xml_enum(const MiniXmlNode& node, const std::string& scope) {
         std::string short_name = node.attr("name");
-        if (short_name.empty()) return;
+        if (short_name.empty()) { return; }
         std::string fq_name = join_scope(scope, short_name);
-        if (types_.find(fq_name) != types_.end()) return;
+        if (types_.find(fq_name) != types_.end()) { return; }
 
         TypeDescriptor td;
         td.category = TypeDescriptor::Category::ENUM;
@@ -1534,9 +1653,9 @@ private:
         for (const auto& child : node.children) {
             if (child.tag == "annotate" || child.tag == "annotation") {
                 std::string anno_name = to_lower(normalize_fqn(child.attr("name")));
-                if (anno_name == "cond" || anno_name == "dss::cond") m.is_cond = true;
-                else if (anno_name == "key" || anno_name == "idl::key" || anno_name == "builtin::key") m.is_key = true;
-                else if (anno_name == "optional" || anno_name == "idl::optional") m.is_optional = true;
+                if (anno_name == "cond" || anno_name == "dss::cond") { m.is_cond = true; }
+                else if (anno_name == "key" || anno_name == "idl::key" || anno_name == "builtin::key") { m.is_key = true; }
+                else if (anno_name == "optional" || anno_name == "idl::optional") { m.is_optional = true; }
             }
         }
         return m;
@@ -1544,31 +1663,31 @@ private:
 
     static std::string extract_comment_annotations(std::string_view comment_body) {
         std::string s = trim(comment_body);
-        if (s.empty() || s[0] != '@') return {};
+        if (s.empty() || s[0] != '@') { return {}; }
 
         std::string out;
         size_t p = 0;
         while (p < s.size()) {
-            while (p < s.size() && (std::isspace(static_cast<unsigned char>(s[p])) || s[p] == '/')) ++p;
-            if (p >= s.size() || s[p] != '@') break;
+            while (p < s.size() && (std::isspace(static_cast<unsigned char>(s[p])) || s[p] == '/')) { ++p; }
+            if (p >= s.size() || s[p] != '@') { break; }
 
             size_t start = p++;
             while (p < s.size() && (std::isalnum(static_cast<unsigned char>(s[p])) || s[p] == '_' || s[p] == ':')) {
                 ++p;
             }
-            if (p == start + 1) break; // '@' with no identifier
+            if (p == start + 1) { break; } // '@' with no identifier
 
-            while (p < s.size() && std::isspace(static_cast<unsigned char>(s[p]))) ++p;
+            while (p < s.size() && std::isspace(static_cast<unsigned char>(s[p]))) { ++p; }
             if (p < s.size() && s[p] == '(') {
                 int depth = 1;
                 ++p;
                 while (p < s.size() && depth > 0) {
-                    if (s[p] == '(') ++depth;
-                    else if (s[p] == ')') --depth;
+                    if (s[p] == '(') { ++depth; }
+                    else if (s[p] == ')') { --depth; }
                     ++p;
                 }
             }
-            if (!out.empty()) out.push_back(' ');
+            if (!out.empty()) { out.push_back(' '); }
             out.append(s.substr(start, p - start));
         }
         return out;
@@ -1602,7 +1721,7 @@ private:
                 if (!extracted.empty()) {
                     append_or_attach_idl_annotation(clean, extracted);
                 }
-                if (line_end != std::string_view::npos) clean.push_back('\n');
+                if (line_end != std::string_view::npos) { clean.push_back('\n'); }
                 i = (line_end == std::string_view::npos) ? src.size() : line_end + 1;
                 continue;
             }
@@ -1651,10 +1770,10 @@ private:
             if (s[i] == '"') {
                 size_t start = i++;
                 while (i < s.size() && s[i] != '"') {
-                    if (s[i] == '\\' && i + 1 < s.size()) ++i;
+                    if (s[i] == '\\' && i + 1 < s.size()) { ++i; }
                     ++i;
                 }
-                if (i < s.size()) ++i;
+                if (i < s.size()) { ++i; }
                 tokens.emplace_back(s.substr(start, i - start));
                 continue;
             }
@@ -1695,7 +1814,7 @@ private:
     }
 
     static bool is_ident(const std::string& t) {
-        if (t.empty()) return false;
+        if (t.empty()) { return false; }
         char c = t[0];
         return std::isalnum(static_cast<unsigned char>(c)) || c == '_';
     }
@@ -1708,16 +1827,16 @@ private:
             if (tok[pos] == "@") {
                 ++pos;
                 if (pos < tok.size() && tok[pos] == "annotation") {
-                    while (pos < tok.size() && tok[pos] != "}") ++pos;
-                    if (pos < tok.size()) ++pos;
+                    while (pos < tok.size() && tok[pos] != "}") { ++pos; }
+                    if (pos < tok.size()) { ++pos; }
                     continue;
                 }
-                if (pos < tok.size()) ++pos;
+                if (pos < tok.size()) { ++pos; }
                 if (pos < tok.size() && tok[pos] == "(") {
                     int depth = 1; ++pos;
                     while (pos < tok.size() && depth > 0) {
-                        if (tok[pos] == "(") ++depth;
-                        else if (tok[pos] == ")") --depth;
+                        if (tok[pos] == "(") { ++depth; }
+                        else if (tok[pos] == ")") { --depth; }
                         ++pos;
                     }
                 }
@@ -1726,7 +1845,7 @@ private:
 
             if (tok[pos] == "module") {
                 ++pos;
-                if (pos >= tok.size()) break;
+                if (pos >= tok.size()) { break; }
                 std::string mod_name = tok[pos++];
                 if (pos < tok.size() && tok[pos] == "{") {
                     ++pos;
@@ -1750,7 +1869,7 @@ private:
                 }
             } else if (tok[pos] == "enum") {
                 ++pos;
-                if (pos >= tok.size()) break;
+                if (pos >= tok.size()) { break; }
                 TypeDescriptor td;
                 td.category = TypeDescriptor::Category::ENUM;
                 td.short_name = tok[pos++];
@@ -1761,10 +1880,10 @@ private:
                     while (pos < tok.size() && tok[pos] != "}") {
                         if (tok[pos] == "," || tok[pos] == "@") {
                             if (tok[pos] == "@") {
-                                ++pos; if (pos < tok.size()) ++pos;
+                                ++pos; if (pos < tok.size()) { ++pos; }
                                 if (pos < tok.size() && tok[pos] == "(") {
-                                    while (pos < tok.size() && tok[pos] != ")") ++pos;
-                                    if (pos < tok.size()) ++pos;
+                                    while (pos < tok.size() && tok[pos] != ")") { ++pos; }
+                                    if (pos < tok.size()) { ++pos; }
                                 }
                             } else { ++pos; }
                             continue;
@@ -1774,7 +1893,7 @@ private:
                         e.value = auto_v++;
                         if (pos < tok.size() && tok[pos] == "=") {
                             ++pos;
-                            if (pos < tok.size()) e.value = parse_length(tok[pos++], scope);
+                            if (pos < tok.size()) { e.value = parse_length(tok[pos++], scope); }
                             auto_v = e.value + 1;
                         }
                         enum_value_map_[e.name] = e.value;
@@ -1782,7 +1901,7 @@ private:
                         enum_value_map_[td.fq_name + "::" + e.name] = e.value;
                         td.enumerators.push_back(std::move(e));
                     }
-                    if (pos < tok.size() && tok[pos] == "}") ++pos;
+                    if (pos < tok.size() && tok[pos] == "}") { ++pos; }
                 }
                 if (is_type_frozen(td.fq_name)) {
                     std::cerr << "  [DSS ERROR] Cannot redefine frozen enum '" << td.fq_name << "'\n";
@@ -1815,7 +1934,7 @@ private:
                 }
             } else if (tok[pos] == "union") {
                 ++pos;
-                if (pos >= tok.size()) break;
+                if (pos >= tok.size()) { break; }
                 std::string uname = tok[pos++];
                 if (pos < tok.size() && tok[pos] == ";") { ++pos; continue; }
 
@@ -1832,7 +1951,7 @@ private:
                         ++pos;
                         td.union_discriminator = parse_idl_type_only(tok, pos, scope);
                         td.union_discriminator.name = "_d";
-                        if (pos < tok.size() && tok[pos] == ")") ++pos;
+                        if (pos < tok.size() && tok[pos] == ")") { ++pos; }
                     }
                 }
                 if (pos < tok.size() && tok[pos] == "{") {
@@ -1844,19 +1963,19 @@ private:
                         if (tok[pos] == "case") {
                             ++pos;
                             std::string cval;
-                            while (pos < tok.size() && tok[pos] != ":") cval += tok[pos++];
-                            if (pos < tok.size() && tok[pos] == ":") ++pos;
+                            while (pos < tok.size() && tok[pos] != ":") { cval += tok[pos++]; }
+                            if (pos < tok.size() && tok[pos] == ":") { ++pos; }
                             current_cases.push_back(strip_parens_and_quotes(cval));
                         } else if (tok[pos] == "default") {
                             ++pos;
-                            if (pos < tok.size() && tok[pos] == ":") ++pos;
+                            if (pos < tok.size() && tok[pos] == ":") { ++pos; }
                             is_def = true;
                         } else if (tok[pos] == "@") {
-                            ++pos; if (pos < tok.size()) ++pos;
+                            ++pos; if (pos < tok.size()) { ++pos; }
                             if (pos < tok.size() && tok[pos] == "(") {
                                 int d = 1; ++pos;
                                 while (pos < tok.size() && d > 0) {
-                                    if (tok[pos] == "(") ++d; else if (tok[pos] == ")") --d;
+                                    if (tok[pos] == "(") { ++d; } else if (tok[pos] == ")") { --d; }
                                     ++pos;
                                 }
                             }
@@ -1866,11 +1985,11 @@ private:
                             mem.is_default_case = is_def;
                             current_cases.clear();
                             is_def = false;
-                            if (pos < tok.size() && tok[pos] == ";") ++pos;
-                            if (!mem.name.empty()) td.members.push_back(std::move(mem));
+                            if (pos < tok.size() && tok[pos] == ";") { ++pos; }
+                            if (!mem.name.empty()) { td.members.push_back(std::move(mem)); }
                         }
                     }
-                    if (pos < tok.size() && tok[pos] == "}") ++pos;
+                    if (pos < tok.size() && tok[pos] == "}") { ++pos; }
                     if (is_type_frozen(td.fq_name)) {
                         std::cerr << "  [DSS ERROR] Cannot redefine frozen type '" << td.fq_name << "'\n";
                         hit_frozen_error_ = true;
@@ -1881,7 +2000,7 @@ private:
                 }
             } else if (tok[pos] == "struct" || tok[pos] == "valuetype") {
                 ++pos;
-                if (pos >= tok.size()) break;
+                if (pos >= tok.size()) { break; }
                 std::string sname = tok[pos++];
                 std::string fq = join_scope(scope, sname);
 
@@ -1890,7 +2009,7 @@ private:
                 std::string base_t;
                 if (pos < tok.size() && tok[pos] == ":") {
                     ++pos;
-                    if (pos < tok.size()) base_t = normalize_fqn(tok[pos++]);
+                    if (pos < tok.size()) { base_t = normalize_fqn(tok[pos++]); }
                 }
 
                 if (pos < tok.size() && tok[pos] == "{") {
@@ -1911,14 +2030,14 @@ private:
                             ++pos;
                             if (pos < tok.size()) {
                                 std::string aname = to_lower(normalize_fqn(tok[pos++]));
-                                if (aname == "key" || aname == "idl::key") next_key = true;
-                                else if (aname == "cond" || aname == "dss::cond") next_cond = true;
-                                else if (aname == "optional" || aname == "idl::optional") next_opt = true;
+                                if (aname == "key" || aname == "idl::key") { next_key = true; }
+                                else if (aname == "cond" || aname == "dss::cond") { next_cond = true; }
+                                else if (aname == "optional" || aname == "idl::optional") { next_opt = true; }
                             }
                             if (pos < tok.size() && tok[pos] == "(") {
                                 int d = 1; ++pos;
                                 while (pos < tok.size() && d > 0) {
-                                    if (tok[pos] == "(") ++d; else if (tok[pos] == ")") --d;
+                                    if (tok[pos] == "(") { ++d; } else if (tok[pos] == ")") { --d; }
                                     ++pos;
                                 }
                             }
@@ -1935,28 +2054,28 @@ private:
                             ++pos;
                             if (pos < tok.size()) {
                                 std::string aname = to_lower(normalize_fqn(tok[pos++]));
-                                if (aname == "key" || aname == "idl::key" || aname == "builtin::key") mem.is_key = true;
-                                else if (aname == "cond" || aname == "dss::cond") mem.is_cond = true;
-                                else if (aname == "optional" || aname == "idl::optional") mem.is_optional = true;
+                                if (aname == "key" || aname == "idl::key" || aname == "builtin::key") { mem.is_key = true; }
+                                else if (aname == "cond" || aname == "dss::cond") { mem.is_cond = true; }
+                                else if (aname == "optional" || aname == "idl::optional") { mem.is_optional = true; }
                             }
                             if (pos < tok.size() && tok[pos] == "(") {
                                 int d = 1; ++pos;
                                 while (pos < tok.size() && d > 0) {
-                                    if (tok[pos] == "(") ++d; else if (tok[pos] == ")") --d;
+                                    if (tok[pos] == "(") { ++d; } else if (tok[pos] == ")") { --d; }
                                     ++pos;
                                 }
                             }
                         }
-                        if (pos < tok.size() && tok[pos] == ";") ++pos;
+                        if (pos < tok.size() && tok[pos] == ";") { ++pos; }
 
                         if (!mem.name.empty()) {
                             size_t idx = td.members.size();
-                            if (mem.is_key) td.key_member_indices.push_back(idx);
-                            if (mem.is_cond) td.cond_member_indices.push_back(idx);
+                            if (mem.is_key) { td.key_member_indices.push_back(idx); }
+                            if (mem.is_cond) { td.cond_member_indices.push_back(idx); }
                             td.members.push_back(std::move(mem));
                         }
                     }
-                    if (pos < tok.size() && tok[pos] == "}") ++pos;
+                    if (pos < tok.size() && tok[pos] == "}") { ++pos; }
                     if (is_type_frozen(td.fq_name)) {
                         std::cerr << "  [DSS ERROR] Cannot redefine frozen type '" << td.fq_name << "'\n";
                         hit_frozen_error_ = true;
@@ -1973,7 +2092,7 @@ private:
 
     MemberDescriptor parse_idl_type_and_name(const std::vector<std::string>& tok, size_t& pos, const std::string& scope) const {
         MemberDescriptor m;
-        if (pos >= tok.size()) return m;
+        if (pos >= tok.size()) { return m; }
 
         if (tok[pos] == "sequence") {
             ++pos;
@@ -1988,11 +2107,11 @@ private:
                 if (pos < tok.size() && tok[pos] == ",") {
                     ++pos;
                     std::string bound_expr;
-                    while (pos < tok.size() && tok[pos] != ">") bound_expr += tok[pos++];
+                    while (pos < tok.size() && tok[pos] != ">") { bound_expr += tok[pos++]; }
                     m.raw_sequence_max_length = bound_expr;
                     m.sequence_max_length = parse_length(bound_expr, scope);
                 }
-                if (pos < tok.size() && tok[pos] == ">") ++pos;
+                if (pos < tok.size() && tok[pos] == ">") { ++pos; }
             }
         } else {
             MemberDescriptor base = parse_idl_type_only(tok, pos, scope);
@@ -2010,20 +2129,20 @@ private:
         while (pos < tok.size() && tok[pos] == "[") {
             ++pos;
             std::string dim_expr;
-            while (pos < tok.size() && tok[pos] != "]") dim_expr += tok[pos++];
-            if (pos < tok.size() && tok[pos] == "]") ++pos;
-            if (!raw_dims.empty()) raw_dims += ",";
+            while (pos < tok.size() && tok[pos] != "]") { dim_expr += tok[pos++]; }
+            if (pos < tok.size() && tok[pos] == "]") { ++pos; }
+            if (!raw_dims.empty()) { raw_dims += ","; }
             raw_dims += dim_expr;
             int32_t d = parse_length(dim_expr, scope);
-            if (d > 0) m.array_dimensions.push_back(static_cast<uint32_t>(d));
+            if (d > 0) { m.array_dimensions.push_back(static_cast<uint32_t>(d)); }
         }
-        if (!raw_dims.empty()) m.raw_array_dimensions = raw_dims;
+        if (!raw_dims.empty()) { m.raw_array_dimensions = raw_dims; }
         return m;
     }
 
     MemberDescriptor parse_idl_type_only(const std::vector<std::string>& tok, size_t& pos, const std::string& scope) const {
         MemberDescriptor m;
-        if (pos >= tok.size()) return m;
+        if (pos >= tok.size()) { return m; }
 
         std::string t = tok[pos++];
         if (t == "unsigned") {
@@ -2032,7 +2151,7 @@ private:
                 else if (tok[pos] == "long") {
                     ++pos;
                     if (pos < tok.size() && tok[pos] == "long") { ++pos; t = "uint64"; }
-                    else t = "uint32";
+                    else { t = "uint32"; }
                 }
             }
         } else if (t == "long") {
@@ -2042,8 +2161,8 @@ private:
             if (pos < tok.size() && tok[pos] == "<") {
                 ++pos;
                 std::string bound_expr;
-                while (pos < tok.size() && tok[pos] != ">") bound_expr += tok[pos++];
-                if (pos < tok.size() && tok[pos] == ">") ++pos;
+                while (pos < tok.size() && tok[pos] != ">") { bound_expr += tok[pos++]; }
+                if (pos < tok.size() && tok[pos] == ">") { ++pos; }
                 m.raw_string_max_length = bound_expr;
                 m.string_max_length = parse_length(bound_expr, scope);
             }
@@ -2058,9 +2177,9 @@ private:
 
     // [Optimization] O(1) short_const_to_val_ hash lookup
     int32_t parse_length(const std::string& raw_val, const std::string& scope, int depth = 0) const {
-        if (depth > 8) return -1;
+        if (depth > 8) { return -1; }
         std::string val = strip_parens_and_quotes(raw_val);
-        if (val.empty() || val == "-1" || val == "UNBOUNDED") return -1;
+        if (val.empty() || val == "-1" || val == "UNBOUNDED") { return -1; }
 
         if (!std::isdigit(static_cast<unsigned char>(val[0])) && val[0] != '-') {
             std::string norm = normalize_fqn(val);
@@ -2100,8 +2219,8 @@ private:
             size_t comma = dims_str.find(',', start);
             std::string token = dims_str.substr(start, comma - start);
             int32_t len = parse_length(token, scope);
-            if (len > 0) out.push_back(static_cast<uint32_t>(len));
-            if (comma == std::string::npos) break;
+            if (len > 0) { out.push_back(static_cast<uint32_t>(len)); }
+            if (comma == std::string::npos) { break; }
             start = comma + 1;
         }
     }
@@ -2124,34 +2243,34 @@ private:
     }
 
     static FieldKind map_primitive_type(const std::string& t) {
-        if (t == "boolean" || t == "bool") return FieldKind::BOOLEAN;
-        if (t == "byte" || t == "octet" || t == "uint8") return FieldKind::BYTE;
-        if (t == "short" || t == "int16") return FieldKind::INT16;
-        if (t == "unsignedShort" || t == "uint16") return FieldKind::UINT16;
-        if (t == "long" || t == "int32") return FieldKind::INT32;
-        if (t == "unsignedLong" || t == "uint32") return FieldKind::UINT32;
-        if (t == "longLong" || t == "int64") return FieldKind::INT64;
-        if (t == "unsignedLongLong" || t == "uint64") return FieldKind::UINT64;
-        if (t == "float" || t == "float32") return FieldKind::FLOAT32;
-        if (t == "double" || t == "float64") return FieldKind::FLOAT64;
-        if (t == "char" || t == "char8" || t == "wchar") return FieldKind::CHAR8;
-        if (t == "string" || t == "wstring") return FieldKind::STRING;
+        if (t == "boolean" || t == "bool") { return FieldKind::BOOLEAN; }
+        if (t == "byte" || t == "octet" || t == "uint8") { return FieldKind::BYTE; }
+        if (t == "short" || t == "int16") { return FieldKind::INT16; }
+        if (t == "unsignedShort" || t == "uint16") { return FieldKind::UINT16; }
+        if (t == "long" || t == "int32") { return FieldKind::INT32; }
+        if (t == "unsignedLong" || t == "uint32") { return FieldKind::UINT32; }
+        if (t == "longLong" || t == "int64") { return FieldKind::INT64; }
+        if (t == "unsignedLongLong" || t == "uint64") { return FieldKind::UINT64; }
+        if (t == "float" || t == "float32") { return FieldKind::FLOAT32; }
+        if (t == "double" || t == "float64") { return FieldKind::FLOAT64; }
+        if (t == "char" || t == "char8" || t == "wchar") { return FieldKind::CHAR8; }
+        if (t == "string" || t == "wstring") { return FieldKind::STRING; }
         return FieldKind::UNKNOWN;
     }
 
     void resolve_inheritance_for(const std::string& fq_name, int depth = 0) {
-        if (depth > 32 || inheritance_resolved_.count(fq_name)) return;
+        if (depth > 32 || inheritance_resolved_.count(fq_name)) { return; }
         if (is_type_frozen(fq_name)) {
             inheritance_resolved_.insert(fq_name);
             return;
         }
 
         auto it = types_.find(fq_name);
-        if (it == types_.end()) return;
+        if (it == types_.end()) { return; }
         TypeDescriptor& td = it->second;
 
         std::string scope;
-        if (auto p = fq_name.rfind("::"); p != std::string::npos) scope = fq_name.substr(0, p);
+        if (auto p = fq_name.rfind("::"); p != std::string::npos) { scope = fq_name.substr(0, p); }
 
         for (auto& m : td.members) {
             re_evaluate_member_bounds(m, scope);
@@ -2186,15 +2305,15 @@ private:
                     for (const auto& pm : merged) {
                         if (pm.name == child_mem.name) { exists = true; break; }
                     }
-                    if (!exists) merged.push_back(child_mem);
+                    if (!exists) { merged.push_back(child_mem); }
                 }
                 td.members = std::move(merged);
 
                 td.key_member_indices.clear();
                 td.cond_member_indices.clear();
                 for (size_t i = 0; i < td.members.size(); ++i) {
-                    if (td.members[i].is_key) td.key_member_indices.push_back(i);
-                    if (td.members[i].is_cond) td.cond_member_indices.push_back(i);
+                    if (td.members[i].is_key) { td.key_member_indices.push_back(i); }
+                    if (td.members[i].is_cond) { td.cond_member_indices.push_back(i); }
                 }
             }
         }
@@ -2203,7 +2322,7 @@ private:
 
     void rebuild_resolved_member_cache() {
         for (auto& [fq, td] : types_) {
-            if (is_type_frozen(fq)) continue;
+            if (is_type_frozen(fq)) { continue; }
             td.member_index_map.clear();
             td.resolved_members.resize(td.members.size());
             for (size_t i = 0; i < td.members.size(); ++i) {
@@ -2212,7 +2331,7 @@ private:
                 if (res.kind == FieldKind::UNKNOWN &&
                     res.non_basic_type_name.find("NumericGUID") != std::string::npos) {
                     res.kind = FieldKind::BYTE;
-                    if (res.array_dimensions.empty()) res.array_dimensions.push_back(16);
+                    if (res.array_dimensions.empty()) { res.array_dimensions.push_back(16); }
                 }
                 td.resolved_members[i] = std::move(res);
             }
@@ -2247,16 +2366,16 @@ CTypeRegistry::CTypeRegistry(CTypeRegistry&& other) noexcept = default;
 CTypeRegistry& CTypeRegistry::operator=(CTypeRegistry&& other) noexcept = default;
 
 void CTypeRegistry::set_use_binary_cache(bool enable) {
-    if (impl_) impl_->set_use_binary_cache(enable);
+    if (impl_) { impl_->set_use_binary_cache(enable); }
 }
 void CTypeRegistry::set_cache_validation_mode(CacheValidationMode mode) {
-    if (impl_) impl_->set_cache_validation_mode(mode);
+    if (impl_) { impl_->set_cache_validation_mode(mode); }
 }
 CacheValidationMode CTypeRegistry::get_cache_validation_mode() const noexcept {
     return impl_ ? impl_->get_cache_validation_mode() : CacheValidationMode::DISABLED;
 }
 void CTypeRegistry::set_cache_file_path(const fs::path& cache_path) {
-    if (impl_) impl_->set_cache_file_path(cache_path);
+    if (impl_) { impl_->set_cache_file_path(cache_path); }
 }
 const fs::path& CTypeRegistry::get_cache_file_path() const noexcept {
     static const fs::path kEmpty;
@@ -2346,7 +2465,7 @@ bool CTypeRegistry::add_member(const std::string& fq_type_name,
                                const std::vector<uint32_t>& array_dimensions,
                                const std::string& non_basic_type_name)
 {
-    if (!impl_) return false;
+    if (!impl_) { return false; }
     MemberDescriptor m;
     m.name = member_name;
     m.kind = kind;

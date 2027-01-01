@@ -110,7 +110,7 @@ size_t copy_str_to_c_buf(const std::string& s, char* out_buf, size_t buf_cap) {
     if ((out_buf != nullptr) && (buf_cap > 0U)) {
         const size_t copy_len = std::min(s.size(), buf_cap - 1U);
         if (copy_len > 0U) {
-            std::memcpy(out_buf, s.data(), copy_len);
+            static_cast<void>(std::memcpy(out_buf, s.data(), copy_len));
         }
         out_buf[copy_len] = '\0';
     }
@@ -120,7 +120,7 @@ size_t copy_str_to_c_buf(const std::string& s, char* out_buf, size_t buf_cap) {
 size_t copy_bytes_to_c_buf(const std::vector<uint8_t>& b, uint8_t* out_buf, size_t buf_cap) {
     if ((out_buf != nullptr) && (buf_cap > 0U) && (!b.empty())) {
         const size_t copy_len = std::min(b.size(), buf_cap);
-        std::memcpy(out_buf, b.data(), copy_len);
+        static_cast<void>(std::memcpy(out_buf, b.data(), copy_len));
     }
     return b.size();
 }

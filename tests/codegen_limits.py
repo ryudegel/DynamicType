@@ -16,6 +16,8 @@ with tempfile.TemporaryDirectory(dir=sys.argv[1]) as folder:
         if count == 4:
             if result.returncode or "COND_COUNT = 4u" not in header.read_text(encoding="utf-8"):
                 raise RuntimeError(f"four conditions rejected: {result.stderr}")
+            if any(cast in header.read_text(encoding="utf-8") for cast in ("reinterpret_cast", "const_cast")):
+                raise RuntimeError("unsafe cast in generated header")
         elif (not result.returncode or header.exists() or
               "at most four @cond" not in result.stderr):
             raise RuntimeError("fifth condition must fail before writing the header")

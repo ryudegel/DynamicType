@@ -100,7 +100,7 @@ void write_bytes(SharedByte* destination, const Byte* source, size_t length) noe
     static_assert(std::is_same_v<Byte, char> || std::is_same_v<Byte, uint8_t>);
     for (size_t i = 0U; i < length; ++i) {
         uint8_t value{0U};
-        std::memcpy(&value, &source[i], sizeof(value));
+        static_cast<void>(std::memcpy(&value, &source[i], sizeof(value)));
         destination[i].store(value, std::memory_order_relaxed);
     }
 }
@@ -110,7 +110,7 @@ void read_bytes(Byte* destination, const SharedByte* source, size_t length) noex
     static_assert(std::is_same_v<Byte, char> || std::is_same_v<Byte, uint8_t>);
     for (size_t i = 0U; i < length; ++i) {
         const uint8_t value{source[i].load(std::memory_order_relaxed)};
-        std::memcpy(&destination[i], &value, sizeof(value));
+        static_cast<void>(std::memcpy(&destination[i], &value, sizeof(value)));
     }
 }
 
@@ -205,11 +205,15 @@ struct EventBusState {
     }
 
     void initialize_mapping() noexcept {
-        hdr = ::new (static_cast<void*>(hdr)) ShmEventBusHeader{};
+        // The mapping retains ownership. Placement construction never acquires a heap block.
+        static_cast<void>(::new (static_cast<void*>(hdr)) ShmEventBusHeader{});
+        hdr = std::launder(hdr);
         for (uint32_t i = 0U; i < capacity; ++i) {
-            auto* slot = ::new (static_cast<void*>(slot_at_seq(i + 1ULL))) ShmEventSlotHeader{};
+            auto* const storage = slot_at_seq(i + 1ULL);
+            static_cast<void>(::new (static_cast<void*>(storage)) ShmEventSlotHeader{});
+            auto* const slot = std::launder(storage);
             slot->seq.store(0U, std::memory_order_relaxed);
-            ::new (static_cast<void*>(slot_data_ptr(slot))) SharedByte[max_data_bytes]{};
+            static_cast<void>(::new (static_cast<void*>(slot_data_ptr(slot))) SharedByte[max_data_bytes]{});
         }
         hdr->magic = SHM_EVBUS_MAGIC;
         hdr->version = SHM_EVBUS_VERSION;

@@ -47,3 +47,19 @@ jobs:
         if: runner.os == 'Linux' && matrix.config == 'Release'
         working-directory: build
         run: ./verify_all_rules
+      - name: Selected static checks for storage, IPC, C API, registry and codecs
+        if: runner.os == 'Linux' && matrix.config == 'Release'
+        run: |
+          export CLANG_TIDY=clang-tidy-18
+          "$CLANG_TIDY" --version
+          sh tools/analyze_native.sh build
+      - name: Build and test the standalone Visual Studio batch script
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $locator = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $locator -latest -version '[17.0,18.0)' -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw "Visual Studio 2022 C++ build tools missing" }
+          $init = Join-Path $vs 'Common7\Tools\VsDevCmd.bat'
+          cmd.exe /d /c "call `"$init`" -arch=x64 -host_arch=x64 && call build_windows_dll.bat && verify_all_rules.exe"
+          exit $LASTEXITCODE

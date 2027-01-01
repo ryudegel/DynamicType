@@ -49,9 +49,9 @@ struct MemberDescriptor {
     bool is_sequence() const noexcept { return sequence_max_length != 0; }
     bool is_array() const noexcept { return !array_dimensions.empty(); }
     uint32_t total_array_elements() const noexcept {
-        if (array_dimensions.empty()) return 0;
+        if (array_dimensions.empty()) { return 0; }
         uint32_t total = 1;
-        for (uint32_t d : array_dimensions) total *= d;
+        for (uint32_t d : array_dimensions) { total *= d; }
         return total;
     }
 };
@@ -83,7 +83,7 @@ struct TypeDescriptor {
     int find_member_index(std::string_view field_name) const {
         if (members.size() <= 16) {
             for (size_t i = 0; i < members.size(); ++i) {
-                if (members[i].name == field_name) return static_cast<int>(i);
+                if (members[i].name == field_name) { return static_cast<int>(i); }
             }
             return -1;
         }
@@ -103,9 +103,9 @@ struct TypeDescriptor {
     const MemberDescriptor* find_union_member_by_disc(int32_t disc_val) const {
         const MemberDescriptor* default_mem = nullptr;
         for (const auto& m : members) {
-            if (m.is_default_case) default_mem = &m;
+            if (m.is_default_case) { default_mem = &m; }
             for (int32_t cval : m.case_discriminators) {
-                if (cval == disc_val) return &m;
+                if (cval == disc_val) { return &m; }
             }
         }
         return default_mem ? default_mem : (members.empty() ? nullptr : &members.front());

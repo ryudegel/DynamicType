@@ -1,5 +1,15 @@
 # 검증 결과와 재현 절차
 
+## Windows 및 Linux Actions
+
+[브랜치별 실행 기록](https://github.com/ryudegel/DynamicType/actions/workflows/native-shm-ipc.yml)에서 대상 커밋의 결과를 확인할 수 있습니다. [첫 Windows 성공 실행](https://github.com/ryudegel/DynamicType/actions/runs/53116662683)은 MSVC 19.44 x64 Release의 CTest 6개와 `verify_all_rules`를 통과했습니다. Linux Release 및 Linux Debug의 ASan, UBSan 및 누수 검사도 통과했습니다.
+
+현재 구성은 독립 시험 7개를 각 환경에서 실행합니다. 새 `codec_cache_test`가 다차원 배열의 CDR 왕복, 길이 초과와 문자열 종단 오류, 캐시의 모든 잘림 위치와 동결 타입 보호를 검사합니다. Windows에서는 CMake와 독립 배치 빌드를, Linux Release에서는 선택한 clang-tidy 진단도 확인합니다. 선택 외부 모듈의 소스는 Actions에서 가져오지 않습니다.
+
+로컬 Linux 후속 검증에서 독립 구성은 7/7, ShmIPC와 XTypes 및 CDR을 함께 연결한 구성은 9/9 통과했습니다. 잘린 캐시 208개에서 원래 타입 및 출력 개수를 보존했습니다. 기존 Boost 인덱스 구현과 5만 건씩 다섯 차례 비교해 각 회의 바이트가 일치했습니다.
+
+## 최초 후보의 로컬 측정
+
 Linux x86-64 환경에서 GCC 14.2.0, CMake 4.5.2, Python 3.12.16, clang-tidy 23.1.8을 사용했습니다. 아래 수치는 Native v2 최초 후보의 로컬 실행 결과입니다. 후속 커밋의 결과는 해당 커밋의 Actions 기록을 기준으로 확인합니다.
 
 | 대상 | 결과 | 범위 |
@@ -84,4 +94,4 @@ sh tools/compare_indexes.sh ../DynamicType-original build/boost-ref build/native
 
 ## 검증하지 않은 범위
 
-Windows 네이티브 빌드·실행, MSVC 경고, 실제 RTI DDS 통신, 전체 XTypes 문법과 표현 방식, Python/C# 런타임, LeakSanitizer, 제품 워크로드와 MISRA 전체 규칙은 검증하지 않았습니다. 본 구현은 별도 도메인에서 평가하는 후보입니다.
+Windows의 외부 모듈 통합, ARM64, 실제 RTI DDS 통신, 전체 XTypes 문법과 표현 방식, Python/C# 런타임, 제품 워크로드와 MISRA 전체 규칙은 검증하지 않았습니다. 본 구현은 별도 도메인에서 평가하는 후보입니다.

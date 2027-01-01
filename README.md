@@ -39,7 +39,13 @@ cmake --build build/native -j 3
 (cd build/native && ctest --output-on-failure)
 ```
 
-Windows에서는 Visual Studio x64 Native Tools Command Prompt에서 `build_windows_dll.bat`를 실행하거나 CMake로 빌드할 수 있습니다. 이 경로는 Windows 환경에서 추가 검증이 필요합니다.
+Windows에서는 Visual Studio x64 Native Tools Command Prompt에서 `build_windows_dll.bat`를 실행하거나 CMake로 빌드할 수 있습니다. Windows Server 2022 x64와 Visual Studio 2022의 CMake Release 구성은 [GitHub Actions](https://github.com/ryudegel/DynamicType/actions/workflows/native-shm-ipc.yml)에서 시험합니다.
+
+```powershell
+cmake -S . -B build/win -G "Visual Studio 17 2022" -A x64 -DDSS_BUILD_TESTS=ON -DDSS_STRICT=ON
+cmake --build build/win --config Release --parallel 2
+ctest --test-dir build/win -C Release --output-on-failure
+```
 
 ## IDL/XML 파일로 C++ 구조체 생성
 

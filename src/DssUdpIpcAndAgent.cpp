@@ -26,6 +26,7 @@ using DssPacketLen = std::size_t;
 constexpr int INVALID_SOCKET = -1;
 #endif
 
+#include <array>
 #include <cstring>
 #include <iomanip>
 #include <iostream>
@@ -43,7 +44,7 @@ constexpr std::size_t frame_header{cdr_size_offset + sizeof(uint32_t)};
 static_assert(sizeof(sockaddr) == sizeof(sockaddr_in), "Unsupported IPv4 address layout");
 sockaddr socket_address(const sockaddr_in& ipv4) noexcept {
     sockaddr address{};
-    std::memcpy(&address, &ipv4, sizeof(address));
+    static_cast<void>(std::memcpy(&address, &ipv4, sizeof(address)));
     return address;
 }
 
@@ -54,35 +55,39 @@ bool fits_datagram(const UdpIpcFrame& frame) noexcept {
     return (topic <= budget) && (key <= (budget - topic)) &&
            (frame.cdr_payload.size() <= ((budget - topic) - key));
 }
-} // namespace
-
-std::vector<uint8_t> UdpIpcFrame::pack_for_udp() const {
-    if (!fits_datagram(*this)) {
+// Windows uses char buffers and the public API uses uint8_t. Both
+// representations share one length-checked codec without pointer casts.
+template<typename Octet>
+std::vector<Octet> encode(const UdpIpcFrame& frame) {
+    static_assert(sizeof(Octet) == 1U);
+    if (!fits_datagram(frame)) {
         throw std::length_error("UDP frame exceeds IPv4 datagram capacity");
     }
-    const uint16_t topic_len = static_cast<uint16_t>(topic_name.size());
-    const uint16_t pk_len    = static_cast<uint16_t>(pk_bytes.size());
-    const uint32_t cdr_len   = static_cast<uint32_t>(cdr_payload.size());
+    const uint16_t topic_len = static_cast<uint16_t>(frame.topic_name.size());
+    const uint16_t pk_len    = static_cast<uint16_t>(frame.pk_bytes.size());
+    const uint32_t cdr_len   = static_cast<uint32_t>(frame.cdr_payload.size());
 
     const std::size_t key_offset{frame_header + topic_len};
     const std::size_t body_offset{key_offset + pk_len};
-    std::vector<uint8_t> packet(body_offset + cdr_len);
-    std::memcpy(packet.data(), &topic_len, sizeof(topic_len));
-    std::memcpy(&packet.at(key_size_offset), &pk_len, sizeof(pk_len));
-    std::memcpy(&packet.at(cdr_size_offset), &cdr_len, sizeof(cdr_len));
+    std::vector<Octet> packet(body_offset + cdr_len);
+    static_cast<void>(std::memcpy(packet.data(), &topic_len, sizeof(topic_len)));
+    static_cast<void>(std::memcpy(&packet.at(key_size_offset), &pk_len, sizeof(pk_len)));
+    static_cast<void>(std::memcpy(&packet.at(cdr_size_offset), &cdr_len, sizeof(cdr_len)));
     if (topic_len > 0U) {
-        std::memcpy(&packet.at(frame_header), topic_name.data(), topic_len);
+        static_cast<void>(std::memcpy(&packet.at(frame_header), frame.topic_name.data(), topic_len));
     }
     if (pk_len > 0U) {
-        std::memcpy(&packet.at(key_offset), pk_bytes.data(), pk_len);
+        static_cast<void>(std::memcpy(&packet.at(key_offset), frame.pk_bytes.data(), pk_len));
     }
     if (cdr_len > 0U) {
-        std::memcpy(&packet.at(body_offset), cdr_payload.data(), cdr_len);
+        static_cast<void>(std::memcpy(&packet.at(body_offset), frame.cdr_payload.data(), cdr_len));
     }
     return packet;
 }
 
-UdpIpcFrame UdpIpcFrame::unpack_from_udp(const uint8_t* buf, size_t size) {
+template<typename Octet>
+UdpIpcFrame decode(const Octet* buf, size_t size) {
+    static_assert(sizeof(Octet) == 1U);
     if ((buf == nullptr) || (size < frame_header) || (size > max_datagram)) {
         throw std::runtime_error("Invalid UDP datagram size");
     }
@@ -90,9 +95,9 @@ UdpIpcFrame UdpIpcFrame::unpack_from_udp(const uint8_t* buf, size_t size) {
     uint16_t topic_len{0U};
     uint16_t pk_len{0U};
     uint32_t cdr_len{0U};
-    std::memcpy(&topic_len, buf, sizeof(topic_len));
-    std::memcpy(&pk_len, &buf[key_size_offset], sizeof(pk_len));
-    std::memcpy(&cdr_len, &buf[cdr_size_offset], sizeof(cdr_len));
+    static_cast<void>(std::memcpy(&topic_len, buf, sizeof(topic_len)));
+    static_cast<void>(std::memcpy(&pk_len, &buf[key_size_offset], sizeof(pk_len)));
+    static_cast<void>(std::memcpy(&cdr_len, &buf[cdr_size_offset], sizeof(cdr_len)));
 
     const auto remaining = size - frame_header;
     const auto prefix = static_cast<std::size_t>(topic_len) + static_cast<std::size_t>(pk_len);
@@ -105,17 +110,27 @@ UdpIpcFrame UdpIpcFrame::unpack_from_udp(const uint8_t* buf, size_t size) {
     const std::size_t body_offset{key_offset + pk_len};
     if (topic_len > 0U) {
         frame.topic_name.resize(topic_len);
-        std::memcpy(frame.topic_name.data(), &buf[frame_header], topic_len);
+        static_cast<void>(std::memcpy(frame.topic_name.data(), &buf[frame_header], topic_len));
     }
     if (pk_len > 0U) {
         frame.pk_bytes.resize(pk_len);
-        std::memcpy(frame.pk_bytes.data(), &buf[key_offset], pk_len);
+        static_cast<void>(std::memcpy(frame.pk_bytes.data(), &buf[key_offset], pk_len));
     }
     if (cdr_len > 0U) {
         frame.cdr_payload.resize(cdr_len);
-        std::memcpy(frame.cdr_payload.data(), &buf[body_offset], cdr_len);
+        static_cast<void>(std::memcpy(frame.cdr_payload.data(), &buf[body_offset], cdr_len));
     }
     return frame;
+}
+
+} // namespace
+
+std::vector<uint8_t> UdpIpcFrame::pack_for_udp() const {
+    return encode<uint8_t>(*this);
+}
+
+UdpIpcFrame UdpIpcFrame::unpack_from_udp(const uint8_t* buf, size_t size) {
+    return decode(buf, size);
 }
 
 struct DssUdpNode::Impl {
@@ -140,9 +155,10 @@ struct DssUdpNode::Impl {
 
 #ifdef _WIN32
         constexpr DWORD timeout_ms{500U};
-        const void* const timeout = &timeout_ms;
+        std::array<char, sizeof(timeout_ms)> timeout{};
+        static_cast<void>(std::memcpy(timeout.data(), &timeout_ms, sizeof(timeout_ms)));
         const int timeout_result = ::setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO,
-                                               static_cast<const char*>(timeout), static_cast<int>(sizeof(timeout_ms)));
+                                               timeout.data(), static_cast<int>(sizeof(timeout_ms)));
 #else
         struct timeval tv{0, 500000};
         const int timeout_result = ::setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
@@ -164,7 +180,7 @@ struct DssUdpNode::Impl {
             if ((::getsockname(sock, &bound, &len) == 0) &&
                 (len == static_cast<DssSockLen>(sizeof(bound))) && (bound.sa_family == AF_INET)) {
                 sockaddr_in bound_addr{};
-                std::memcpy(&bound_addr, &bound, sizeof(bound));
+                static_cast<void>(std::memcpy(&bound_addr, &bound, sizeof(bound)));
                 port = ntohs(bound_addr.sin_port);
                 is_bound = (port != 0U);
             }
@@ -201,15 +217,14 @@ bool DssUdpNode::send_cdr_frame(uint16_t target_port, const UdpIpcFrame& frame) 
     if (!impl_ || !impl_->is_bound || (target_port == 0U) || !fits_datagram(frame)) {
         return false;
     }
-    const auto packet = frame.pack_for_udp();
+    const auto packet = encode<char>(frame);
     sockaddr_in dest{};
     dest.sin_family = AF_INET;
     dest.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     dest.sin_port = htons(target_port);
 
     const sockaddr address{socket_address(dest)};
-    const void* const data = packet.data();
-    const auto sent = ::sendto(impl_->sock, static_cast<const char*>(data),
+    const auto sent = ::sendto(impl_->sock, packet.data(),
                                static_cast<DssPacketLen>(packet.size()), 0, &address, static_cast<DssSockLen>(sizeof(address)));
     return (sent >= 0) && (static_cast<std::size_t>(sent) == packet.size());
 }
@@ -218,15 +233,14 @@ bool DssUdpNode::receive_cdr_frame(UdpIpcFrame& out_frame) const {
     if (!impl_ || !impl_->is_bound) {
         return false;
     }
-    std::vector<uint8_t> buf(max_datagram);
-    void* const data = buf.data();
-    const auto n = ::recvfrom(impl_->sock, static_cast<char*>(data),
+    std::vector<char> buf(max_datagram);
+    const auto n = ::recvfrom(impl_->sock, buf.data(),
                               static_cast<DssPacketLen>(buf.size()), 0, nullptr, nullptr);
     if (n <= 0) {
         return false;
     }
     try {
-        out_frame = UdpIpcFrame::unpack_from_udp(buf.data(), static_cast<std::size_t>(n));
+        out_frame = decode(buf.data(), static_cast<std::size_t>(n));
         return true;
     } catch (const std::runtime_error&) {
         return false;

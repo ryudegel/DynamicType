@@ -59,6 +59,32 @@ std::string segment_name() {
            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
 }
 
+void check_open_guards() {
+    const Segment segment{segment_name()};
+    Table table;
+    bool rejected = false;
+    try {
+        static_cast<void>(table.available());
+    } catch (const std::runtime_error&) {
+        rejected = true;
+    }
+    require(rejected, "operation before open");
+    table.open(segment.name, 4096U);
+    const Bytes key{9U};
+    const Bytes data{3U, 1U, 4U};
+    require(table.upsert("T", key, {}, 0U, data), "seed before second open");
+    rejected = false;
+    try {
+        table.open(segment.name, 65536U);
+    } catch (const std::logic_error&) {
+        rejected = true;
+    }
+    require(rejected, "second open on a live table");
+    Bytes observed;
+    require(table.select("T", Table::primary, key, nullptr, &observed) == 1U &&
+            observed == data, "rejected open changed the original mapping");
+}
+
 void check_lifetime() {
     const Segment segment{segment_name()};
     constexpr std::size_t bytes{4096U};
@@ -209,6 +235,7 @@ void exercise(std::size_t capacity, std::mt19937& random) {
 
 int main() {
     try {
+        check_open_guards();
         check_lifetime();
         std::mt19937 random(seed);
         for (const auto capacity : std::array<std::size_t, 3U>{4096U, 20613U, 524288U}) {

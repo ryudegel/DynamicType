@@ -209,7 +209,9 @@ struct CShmRobustMutex::Impl {
             throw std::runtime_error("CShmRobustMutex: incompatible shared mutex");
         }
         if (block->magic != SHM_ROBUST_MTX_MAGIC || block->init_state.load(std::memory_order_acquire) != 2u) {
-            block = ::new (mapped) ShmRobustMutexBlock{};
+            // The mapping owns this storage before and after construction.
+            static_cast<void>(::new (mapped) ShmRobustMutexBlock{});
+            block = std::launder(block);
             pthread_mutexattr_t attr;
             if (::pthread_mutexattr_init(&attr) != 0) {
                 static_cast<void>(::munmap(block, map_size));

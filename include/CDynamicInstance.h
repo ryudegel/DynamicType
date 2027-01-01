@@ -37,6 +37,33 @@ struct is_arithmetic_container<T, std::void_t<
 
 template <typename T>
 inline constexpr bool is_arithmetic_container_v = is_arithmetic_container<T>::value;
+
+// Iterate one extent at a time. Advancing a scalar pointer across the end
+// of an inner C array would not be a valid traversal of its sibling rows.
+template <typename Elem, std::size_t N, typename Visitor>
+void visit_array_elements(const Elem (&array)[N], const Visitor& visit)
+{
+    for (const auto& element : array) {
+        if constexpr (std::is_array_v<Elem>) {
+            visit_array_elements(element, visit);
+        } else {
+            visit(element);
+        }
+    }
+}
+
+template <typename Out, typename Array>
+std::vector<Out> convert_numeric_array(const Array& source)
+{
+    using Element = std::remove_cv_t<std::remove_all_extents_t<Array>>;
+    static_assert(std::is_array_v<Array> && std::is_arithmetic_v<Element>);
+    std::vector<Out> converted;
+    converted.reserve(sizeof(Array) / sizeof(Element));
+    visit_array_elements(source, [&converted](const Element value) {
+        converted.push_back(static_cast<Out>(value));
+    });
+    return converted;
+}
 } // namespace detail
 
 class CDynamicInstance;
@@ -116,7 +143,7 @@ public:
         bool operator==(const ConstFieldProxy& rhs) const {
             std::vector<uint8_t> b1 = inst_.get_as_bytes(path_);
             std::vector<uint8_t> b2 = rhs.inst_.get_as_bytes(rhs.path_);
-            if (!b1.empty() || !b2.empty()) return b1 == b2;
+            if (!b1.empty() || !b2.empty()) { return b1 == b2; }
             return inst_.get_as_string(path_) == rhs.inst_.get_as_string(rhs.path_);
         }
         bool operator!=(const ConstFieldProxy& rhs) const { return !(*this == rhs); }
@@ -125,7 +152,7 @@ public:
         bool operator==(T rhs) const { return inst_.get_as<T>(path_) == rhs; }
         bool operator==(const std::string& rhs) const {
             std::string cur = inst_.get_as_string(path_);
-            if (cur == rhs) return true;
+            if (cur == rhs) { return true; }
             auto paren = cur.find('(');
             return (paren != std::string::npos && cur.substr(0, paren) == rhs);
         }
@@ -138,24 +165,18 @@ public:
                                               std::is_arithmetic_v<BaseElemT> &&
                                               !std::is_same_v<BaseElemT, char>>>
         bool operator==(const ArrT& rhs) const {
-            constexpr size_t N = sizeof(ArrT) / sizeof(BaseElemT);
-            const BaseElemT* flat_ptr = reinterpret_cast<const BaseElemT*>(std::addressof(rhs));
             if constexpr (std::is_same_v<BaseElemT, bool>) {
-                std::vector<uint8_t> tmp(N);
-                for (size_t i = 0; i < N; ++i) tmp[i] = flat_ptr[i] ? 1 : 0;
-                return inst_.equals_bool_array(path_, tmp.data(), N);
+                const auto tmp = detail::convert_numeric_array<uint8_t>(rhs);
+                return inst_.equals_bool_array(path_, tmp.data(), tmp.size());
             } else if constexpr (std::is_floating_point_v<BaseElemT>) {
-                std::vector<double> tmp(N);
-                for (size_t i = 0; i < N; ++i) tmp[i] = static_cast<double>(flat_ptr[i]);
-                return inst_.equals_double_array(path_, tmp.data(), N);
+                const auto tmp = detail::convert_numeric_array<double>(rhs);
+                return inst_.equals_double_array(path_, tmp.data(), tmp.size());
             } else if constexpr (std::is_signed_v<BaseElemT>) {
-                std::vector<int64_t> tmp(N);
-                for (size_t i = 0; i < N; ++i) tmp[i] = static_cast<int64_t>(flat_ptr[i]);
-                return inst_.equals_int64_array(path_, tmp.data(), N);
+                const auto tmp = detail::convert_numeric_array<int64_t>(rhs);
+                return inst_.equals_int64_array(path_, tmp.data(), tmp.size());
             } else {
-                std::vector<uint64_t> tmp(N);
-                for (size_t i = 0; i < N; ++i) tmp[i] = static_cast<uint64_t>(flat_ptr[i]);
-                return inst_.equals_uint64_array(path_, tmp.data(), N);
+                const auto tmp = detail::convert_numeric_array<uint64_t>(rhs);
+                return inst_.equals_uint64_array(path_, tmp.data(), tmp.size());
             }
         }
 
@@ -294,56 +315,50 @@ public:
             return set_bool(path, val);
         } else if constexpr (std::is_enum_v<DecayedT>) {
             using UnderT = std::underlying_type_t<DecayedT>;
-            if constexpr (std::is_signed_v<UnderT>) return set_int64(path, static_cast<int64_t>(val));
-            else return set_uint64(path, static_cast<uint64_t>(val));
+            if constexpr (std::is_signed_v<UnderT>) { return set_int64(path, static_cast<int64_t>(val)); }
+            else { return set_uint64(path, static_cast<uint64_t>(val)); }
         } else if constexpr (std::is_floating_point_v<DecayedT>) {
             return set_double(path, static_cast<double>(val));
         } else if constexpr (std::is_integral_v<DecayedT>) {
-            if constexpr (std::is_signed_v<DecayedT>) return set_int64(path, static_cast<int64_t>(val));
-            else return set_uint64(path, static_cast<uint64_t>(val));
+            if constexpr (std::is_signed_v<DecayedT>) { return set_int64(path, static_cast<int64_t>(val)); }
+            else { return set_uint64(path, static_cast<uint64_t>(val)); }
         } else if constexpr (std::is_same_v<DecayedT, std::vector<uint8_t>>) {
             return set_uint8_vector(path, val);
         } else if constexpr (detail::is_arithmetic_container_v<DecayedT>) {
             using ElemT = std::decay_t<typename DecayedT::value_type>;
             if constexpr (std::is_same_v<ElemT, bool>) {
                 std::vector<uint8_t> tmp; tmp.reserve(val.size());
-                for (const auto& item : val) tmp.push_back(item ? 1 : 0);
+                for (const auto& item : val) { tmp.push_back(item ? 1 : 0); }
                 return set_bool_array(path, tmp.data(), tmp.size());
             } else if constexpr (std::is_floating_point_v<ElemT>) {
                 std::vector<double> tmp; tmp.reserve(val.size());
-                for (const auto& item : val) tmp.push_back(static_cast<double>(item));
+                for (const auto& item : val) { tmp.push_back(static_cast<double>(item)); }
                 return set_double_array(path, tmp.data(), tmp.size());
             } else if constexpr (std::is_signed_v<ElemT>) {
                 std::vector<int64_t> tmp; tmp.reserve(val.size());
-                for (const auto& item : val) tmp.push_back(static_cast<int64_t>(item));
+                for (const auto& item : val) { tmp.push_back(static_cast<int64_t>(item)); }
                 return set_int64_array(path, tmp.data(), tmp.size());
             } else {
                 std::vector<uint64_t> tmp; tmp.reserve(val.size());
-                for (const auto& item : val) tmp.push_back(static_cast<uint64_t>(item));
+                for (const auto& item : val) { tmp.push_back(static_cast<uint64_t>(item)); }
                 return set_uint64_array(path, tmp.data(), tmp.size());
             }
         } else if constexpr (std::is_array_v<std::remove_cv_t<std::remove_reference_t<T>>>) {
             using RawArrayT = std::remove_cv_t<std::remove_reference_t<T>>;
             using BaseElemT = std::remove_cv_t<std::remove_all_extents_t<RawArrayT>>;
-            constexpr size_t N = sizeof(RawArrayT) / sizeof(BaseElemT);
             if constexpr (std::is_arithmetic_v<BaseElemT>) {
-                const BaseElemT* flat_ptr = reinterpret_cast<const BaseElemT*>(std::addressof(val));
                 if constexpr (std::is_same_v<BaseElemT, bool>) {
-                    std::vector<uint8_t> tmp(N);
-                    for (size_t i = 0; i < N; ++i) tmp[i] = flat_ptr[i] ? 1 : 0;
-                    return set_bool_array(path, tmp.data(), N);
+                    const auto tmp = detail::convert_numeric_array<uint8_t>(val);
+                    return set_bool_array(path, tmp.data(), tmp.size());
                 } else if constexpr (std::is_floating_point_v<BaseElemT>) {
-                    std::vector<double> tmp(N);
-                    for (size_t i = 0; i < N; ++i) tmp[i] = static_cast<double>(flat_ptr[i]);
-                    return set_double_array(path, tmp.data(), N);
+                    const auto tmp = detail::convert_numeric_array<double>(val);
+                    return set_double_array(path, tmp.data(), tmp.size());
                 } else if constexpr (std::is_signed_v<BaseElemT>) {
-                    std::vector<int64_t> tmp(N);
-                    for (size_t i = 0; i < N; ++i) tmp[i] = static_cast<int64_t>(flat_ptr[i]);
-                    return set_int64_array(path, tmp.data(), N);
+                    const auto tmp = detail::convert_numeric_array<int64_t>(val);
+                    return set_int64_array(path, tmp.data(), tmp.size());
                 } else {
-                    std::vector<uint64_t> tmp(N);
-                    for (size_t i = 0; i < N; ++i) tmp[i] = static_cast<uint64_t>(flat_ptr[i]);
-                    return set_uint64_array(path, tmp.data(), N);
+                    const auto tmp = detail::convert_numeric_array<uint64_t>(val);
+                    return set_uint64_array(path, tmp.data(), tmp.size());
                 }
             }
             return false;
@@ -365,19 +380,19 @@ public:
     bool set(const std::string& path, std::initializer_list<ElemT> list) {
         if constexpr (std::is_same_v<ElemT, bool>) {
             std::vector<uint8_t> tmp; tmp.reserve(list.size());
-            for (bool b : list) tmp.push_back(b ? 1 : 0);
+            for (bool b : list) { tmp.push_back(b ? 1 : 0); }
             return set_bool_array(path, tmp.data(), tmp.size());
         } else if constexpr (std::is_floating_point_v<ElemT>) {
             std::vector<double> tmp; tmp.reserve(list.size());
-            for (ElemT x : list) tmp.push_back(static_cast<double>(x));
+            for (ElemT x : list) { tmp.push_back(static_cast<double>(x)); }
             return set_double_array(path, tmp.data(), tmp.size());
         } else if constexpr (std::is_signed_v<ElemT>) {
             std::vector<int64_t> tmp; tmp.reserve(list.size());
-            for (ElemT x : list) tmp.push_back(static_cast<int64_t>(x));
+            for (ElemT x : list) { tmp.push_back(static_cast<int64_t>(x)); }
             return set_int64_array(path, tmp.data(), tmp.size());
         } else {
             std::vector<uint64_t> tmp; tmp.reserve(list.size());
-            for (ElemT x : list) tmp.push_back(static_cast<uint64_t>(x));
+            for (ElemT x : list) { tmp.push_back(static_cast<uint64_t>(x)); }
             return set_uint64_array(path, tmp.data(), tmp.size());
         }
     }
@@ -406,21 +421,21 @@ public:
 
     template <typename T>
     T get_as(const std::string& path) const {
-        if constexpr (std::is_same_v<T, bool>) return get_as_bool(path);
-        else if constexpr (std::is_floating_point_v<T>) return static_cast<T>(get_as_double(path));
-        else if constexpr (std::is_signed_v<T>) return static_cast<T>(get_as_int64(path));
-        else return static_cast<T>(get_as_uint64(path));
+        if constexpr (std::is_same_v<T, bool>) { return get_as_bool(path); }
+        else if constexpr (std::is_floating_point_v<T>) { return static_cast<T>(get_as_double(path)); }
+        else if constexpr (std::is_signed_v<T>) { return static_cast<T>(get_as_int64(path)); }
+        else { return static_cast<T>(get_as_uint64(path)); }
     }
 
     template <typename T>
     T get(const std::string& path) const {
-        if constexpr (std::is_same_v<T, std::string>) return get_as_string(path);
-        else if constexpr (std::is_same_v<T, std::vector<uint8_t>>) return get_as_bytes(path);
-        else if constexpr (std::is_arithmetic_v<T>) return get_as<T>(path);
+        if constexpr (std::is_same_v<T, std::string>) { return get_as_string(path); }
+        else if constexpr (std::is_same_v<T, std::vector<uint8_t>>) { return get_as_bytes(path); }
+        else if constexpr (std::is_arithmetic_v<T>) { return get_as<T>(path); }
         else {
             const FieldValue* fv = nullptr;
             if (try_get_raw_value(path, fv) && fv) {
-                if (auto* p = std::get_if<T>(fv)) return *p;
+                if (auto* p = std::get_if<T>(fv)) { return *p; }
             }
             return T{};
         }
@@ -470,56 +485,50 @@ public:
             return make_cond_search_key_bool(reg, td, cond_slot, val);
         } else if constexpr (std::is_enum_v<DecayedT>) {
             using UnderT = std::underlying_type_t<DecayedT>;
-            if constexpr (std::is_signed_v<UnderT>) return make_cond_search_key_int64(reg, td, cond_slot, static_cast<int64_t>(val));
-            else return make_cond_search_key_uint64(reg, td, cond_slot, static_cast<uint64_t>(val));
+            if constexpr (std::is_signed_v<UnderT>) { return make_cond_search_key_int64(reg, td, cond_slot, static_cast<int64_t>(val)); }
+            else { return make_cond_search_key_uint64(reg, td, cond_slot, static_cast<uint64_t>(val)); }
         } else if constexpr (std::is_floating_point_v<DecayedT>) {
             return make_cond_search_key_double(reg, td, cond_slot, static_cast<double>(val));
         } else if constexpr (std::is_integral_v<DecayedT>) {
-            if constexpr (std::is_signed_v<DecayedT>) return make_cond_search_key_int64(reg, td, cond_slot, static_cast<int64_t>(val));
-            else return make_cond_search_key_uint64(reg, td, cond_slot, static_cast<uint64_t>(val));
+            if constexpr (std::is_signed_v<DecayedT>) { return make_cond_search_key_int64(reg, td, cond_slot, static_cast<int64_t>(val)); }
+            else { return make_cond_search_key_uint64(reg, td, cond_slot, static_cast<uint64_t>(val)); }
         } else if constexpr (std::is_same_v<DecayedT, std::vector<uint8_t>>) {
             return make_cond_search_key_uint8_vector(reg, td, cond_slot, val);
         } else if constexpr (detail::is_arithmetic_container_v<DecayedT>) {
             using ElemT = std::decay_t<typename DecayedT::value_type>;
             if constexpr (std::is_same_v<ElemT, bool>) {
                 std::vector<uint8_t> tmp; tmp.reserve(val.size());
-                for (const auto& e : val) tmp.push_back(e ? 1 : 0);
+                for (const auto& e : val) { tmp.push_back(e ? 1 : 0); }
                 return make_cond_search_key_bool_array(reg, td, cond_slot, tmp.data(), tmp.size());
             } else if constexpr (std::is_floating_point_v<ElemT>) {
                 std::vector<double> tmp; tmp.reserve(val.size());
-                for (const auto& e : val) tmp.push_back(static_cast<double>(e));
+                for (const auto& e : val) { tmp.push_back(static_cast<double>(e)); }
                 return make_cond_search_key_double_array(reg, td, cond_slot, tmp.data(), tmp.size());
             } else if constexpr (std::is_signed_v<ElemT>) {
                 std::vector<int64_t> tmp; tmp.reserve(val.size());
-                for (const auto& e : val) tmp.push_back(static_cast<int64_t>(e));
+                for (const auto& e : val) { tmp.push_back(static_cast<int64_t>(e)); }
                 return make_cond_search_key_int64_array(reg, td, cond_slot, tmp.data(), tmp.size());
             } else {
                 std::vector<uint64_t> tmp; tmp.reserve(val.size());
-                for (const auto& e : val) tmp.push_back(static_cast<uint64_t>(e));
+                for (const auto& e : val) { tmp.push_back(static_cast<uint64_t>(e)); }
                 return make_cond_search_key_uint64_array(reg, td, cond_slot, tmp.data(), tmp.size());
             }
         } else if constexpr (std::is_array_v<std::remove_cv_t<std::remove_reference_t<ValType>>>) {
             using RawArrayT = std::remove_cv_t<std::remove_reference_t<ValType>>;
             using BaseElemT = std::remove_cv_t<std::remove_all_extents_t<RawArrayT>>;
-            constexpr size_t N = sizeof(RawArrayT) / sizeof(BaseElemT);
             if constexpr (std::is_arithmetic_v<BaseElemT>) {
-                const BaseElemT* fp = reinterpret_cast<const BaseElemT*>(std::addressof(val));
                 if constexpr (std::is_same_v<BaseElemT, bool>) {
-                    std::vector<uint8_t> tmp(N);
-                    for (size_t i = 0; i < N; ++i) tmp[i] = fp[i] ? 1 : 0;
-                    return make_cond_search_key_bool_array(reg, td, cond_slot, tmp.data(), N);
+                    const auto tmp = detail::convert_numeric_array<uint8_t>(val);
+                    return make_cond_search_key_bool_array(reg, td, cond_slot, tmp.data(), tmp.size());
                 } else if constexpr (std::is_floating_point_v<BaseElemT>) {
-                    std::vector<double> tmp(N);
-                    for (size_t i = 0; i < N; ++i) tmp[i] = static_cast<double>(fp[i]);
-                    return make_cond_search_key_double_array(reg, td, cond_slot, tmp.data(), N);
+                    const auto tmp = detail::convert_numeric_array<double>(val);
+                    return make_cond_search_key_double_array(reg, td, cond_slot, tmp.data(), tmp.size());
                 } else if constexpr (std::is_signed_v<BaseElemT>) {
-                    std::vector<int64_t> tmp(N);
-                    for (size_t i = 0; i < N; ++i) tmp[i] = static_cast<int64_t>(fp[i]);
-                    return make_cond_search_key_int64_array(reg, td, cond_slot, tmp.data(), N);
+                    const auto tmp = detail::convert_numeric_array<int64_t>(val);
+                    return make_cond_search_key_int64_array(reg, td, cond_slot, tmp.data(), tmp.size());
                 } else {
-                    std::vector<uint64_t> tmp(N);
-                    for (size_t i = 0; i < N; ++i) tmp[i] = static_cast<uint64_t>(fp[i]);
-                    return make_cond_search_key_uint64_array(reg, td, cond_slot, tmp.data(), N);
+                    const auto tmp = detail::convert_numeric_array<uint64_t>(val);
+                    return make_cond_search_key_uint64_array(reg, td, cond_slot, tmp.data(), tmp.size());
                 }
             }
             return {};
@@ -538,7 +547,7 @@ public:
                 return make_cond_search_key_static(*get_registry_ptr(), *schema, slot, val);
             }
         }
-        if (!set(field_path, val)) return {};
+        if (!set(field_path, val)) { return {}; }
         return serialize_field_for_search_key(field_path);
     }
 

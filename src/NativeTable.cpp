@@ -126,11 +126,11 @@ void Table::open(const std::string& name, const std::size_t size)
     if (mapping_.created()) {
         // Newly mapped pages are zeroed by the kernel. Publish only after
         // the allocator and all index heads are initialized.
-        std::memcpy(&mapping_.data()[signatureOffset], &expected, sizeof(expected));
+        static_cast<void>(std::memcpy(&mapping_.data()[signatureOffset], &expected, sizeof(expected)));
         rebuild(false);
     } else {
         Signature actual{};
-        std::memcpy(&actual, &mapping_.data()[signatureOffset], sizeof(actual));
+        static_cast<void>(std::memcpy(&actual, &mapping_.data()[signatureOffset], sizeof(actual)));
         require((actual.bytes == expected.bytes) && (actual.magic == expected.magic) &&
                 (actual.version == expected.version) && (actual.rowSize == expected.rowSize) &&
                 (actual.pages == expected.pages) && (actual.buckets == expected.buckets) &&
@@ -156,14 +156,14 @@ Table::Id Table::readId(const std::size_t offset) const
 {
     require(offset <= (mapping_.size() - sizeof(Id)));
     Id result{0U};
-    std::memcpy(&result, &mapping_.data()[offset], sizeof(result));
+    static_cast<void>(std::memcpy(&result, &mapping_.data()[offset], sizeof(result)));
     return result;
 }
 
 void Table::writeId(const std::size_t offset, const Id value)
 {
     require(offset <= (mapping_.size() - sizeof(Id)));
-    std::memcpy(&mapping_.data()[offset], &value, sizeof(value));
+    static_cast<void>(std::memcpy(&mapping_.data()[offset], &value, sizeof(value)));
 }
 
 Table::Id Table::nextPage(const Id page) const
@@ -196,7 +196,7 @@ void Table::phase(const Phase value) noexcept
 Table::Row Table::readRow(const Id page) const
 {
     Row result{};
-    std::memcpy(&result, &mapping_.data()[address(page) + prefix], sizeof(result));
+    static_cast<void>(std::memcpy(&result, &mapping_.data()[address(page) + prefix], sizeof(result)));
     require((result.conditionCount <= 4U) && (result.isSchema <= 1U));
     require((result.lengths.at(topicField) > 0U) &&
             (length(result) <= (static_cast<std::size_t>(pages_) * (pageSize - prefix))));
@@ -207,7 +207,7 @@ void Table::writeLinks(const Id page, const Row& row)
 {
     // Never rewrite immutable lengths or payload while changing indexes.
     const std::size_t offset{address(page) + prefix + offsetof(Row, links)};
-    std::memcpy(&mapping_.data()[offset], &row.links, sizeof(row.links));
+    static_cast<void>(std::memcpy(&mapping_.data()[offset], &row.links, sizeof(row.links)));
 }
 
 std::size_t Table::length(const Row& row) noexcept
@@ -421,7 +421,7 @@ void Table::put(Cursor& cursor, const Input input)
 #endif
         }
         const auto n{std::min(input.size - done, pageSize - cursor.offset)};
-        std::memcpy(&mapping_.data()[address(cursor.page) + cursor.offset], input.address(done), n);
+        static_cast<void>(std::memcpy(&mapping_.data()[address(cursor.page) + cursor.offset], input.address(done), n));
         cursor.offset += n;
         done += n;
     }
@@ -459,7 +459,7 @@ Bytes Table::body(const Id page, const Row& row) const
             cursor.offset = prefix;
         }
         const auto n{std::min(size - done, pageSize - cursor.offset)};
-        std::memcpy(&result.at(done), &mapping_.data()[address(cursor.page) + cursor.offset], n);
+        static_cast<void>(std::memcpy(&result.at(done), &mapping_.data()[address(cursor.page) + cursor.offset], n));
         cursor.offset += n;
         done += n;
     }
@@ -510,7 +510,7 @@ Table::Id Table::stage(const Row& row, const Inputs& input)
 {
     const Id page{allocate()};
     Cursor cursor{page, prefix + sizeof(Row)};
-    std::memcpy(&mapping_.data()[address(page) + prefix], &row, sizeof(row));
+    static_cast<void>(std::memcpy(&mapping_.data()[address(page) + prefix], &row, sizeof(row)));
     for (const Input field : input) {
         put(cursor, field);
     }

@@ -9,10 +9,26 @@ C++17 프로젝트에 맞춰 MISRA C++:2023을 목표로 정했습니다. 이 �
 | 공유 데이터 표현 | 정폭 정수와 페이지 번호 사용. 매핑 길이, 서명, 행 크기와 인덱스 범위 확인. 정렬되지 않은 메타데이터는 직접 역참조하지 않고 복사 |
 | 자원과 동시성 | 매핑과 잠금 수명에 RAII 적용. 복사 금지. 프로세스 종료 감지, 미완료 변경 복구, 알림 슬롯의 원자적 접근 |
 | 오류 경로 | 필드 수, 길이 합산, UDP 최대 크기, 슬롯 범위와 공간 부족 확인. 콜백 예외가 리스너 스레드 경계를 넘지 않게 처리. C 핸들 생성 실패 시 소유권 정리 |
-| 재현성 | Linux에서 아래 6개 구현 파일의 엄격한 경고를 오류로 처리. clang-tidy를 선택 검사로 실행. ASan, UBSan 및 장애 주입 시험을 별도로 수행 |
+| 재현성 | Linux와 Windows에서 아래 7개 구현 파일의 엄격한 경고를 오류로 처리. clang-tidy를 선택 검사로 실행. ASan, UBSan 및 장애 주입 시험을 별도로 수행 |
 | 코드 격리 | 저장소에서 Boost 헤더 및 링크 요구 제거. 선택적 외부 링과 XTypes 코드는 코어 밖에 배치. 복구 시험용 강제 종료 훅은 전용 테스트에만 컴파일 |
 
-엄격한 경고 적용 대상은 NativeMapping, NativeTable, DssShmDataStore, CShmRobustMutex, CShmEventBus, DssUdpIpcAndAgent의 cpp 파일입니다. GCC에서는 `-Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Wshadow -Wcast-qual -Wold-style-cast -Werror`를 사용했습니다. `tools/analyze_native.sh`에 clang-tidy 검사명과 헤더 필터가 들어 있습니다. Linux에서 활성화된 코드에 대한 선정 검사에서 보고된 진단은 0건입니다. 이 검사기는 MISRA 전체 규칙을 판정하지 않습니다.
+엄격한 경고 적용 대상은 NativeMapping, NativeTable, DssShmDataStore, CShmRobustMutex, CShmEventBus, DssUdpIpcAndAgent, dss_c_api의 cpp 파일입니다. MSVC에는 `/W4 /WX`를 적용합니다. GCC에서는 `-Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Wshadow -Wcast-qual -Wold-style-cast -Werror`를 사용했습니다. `tools/analyze_native.sh`에 clang-tidy 검사명과 헤더 필터가 들어 있습니다. Linux에서 활성화된 코드에 대한 선정 검사에서 보고된 진단은 0건입니다. 이 검사기는 MISRA 전체 규칙을 판정하지 않습니다.
+
+## 규칙을 기준으로 수정한 부분
+
+번호 링크는 공개된 규칙 설명입니다. 표는 확인한 소스와 조치의 범위를 나타냅니다. 같은 규칙이 프로젝트 전체에서 해결됐다는 판정은 보류합니다.
+
+| MISRA C++:2023 | 확인한 문제와 조치 |
+|---|---|
+| [0.1.2](https://www.mathworks.com/help/bugfinder/ref/misracpp2023rule0.1.2.html) | 캐시 입출력과 동기화 관련 반환값을 점검했습니다. 복사 대상과 같은 주소를 돌려주는 `memcpy` 등은 반환값을 의도적으로 버리는 지점을 명시했습니다. |
+| [8.2.5](https://www.mathworks.com/help/bugfinder/ref/misracpp2023rule8.2.5.html) | 코어, 공개 헤더, 정적 타입 생성 결과에서 `reinterpret_cast`를 제거했습니다. 다차원 배열은 행별로 순회하고 원시값은 길이를 확인한 후 복사합니다. |
+| [8.2.6](https://www.mathworks.com/help/bugfinder/ref/misracpp2023rule8.2.6.html) | 테이블 입출력과 WinSock 패킷에서 불필요한 포인터 변환을 제거했습니다. OS 매핑과 C 핸들 경계의 변환은 별도 검토 대상입니다. |
+| [8.14.1](https://www.mathworks.com/help/bugfinder/ref/misracpp2023rule8.14.1.html) | 테이블에서 커서나 출력 상태를 바꾸는 연산을 논리 연산자 우변에서 분리했습니다. |
+| [9.3.1](https://www.mathworks.com/help/bugfinder/ref/misracpp2023rule9.3.1.html) | 저장소, IPC, 동적 데이터, 레지스트리 및 생성 코드의 제어문 본문에 중괄호를 추가했습니다. |
+
+`tools/analyze_native.sh`는 위 7개 구현과 관련 헤더에 소유권, 오류 경로, 변환, 제어문 등을 검사합니다. `CDynamicInstance`와 `CTypeRegistry`의 구현과 헤더 두 쌍에는 형 변환 및 제어문 검사만 추가로 수행합니다. Linux Release에서 실행하며, 시스템 헤더와 필터 밖 진단은 판정 범위에서 제외합니다. `CLANG_TIDY` 환경 변수로 실행 파일을 지정할 수 있습니다. Windows 전용 분기에는 MSVC 경고 검사와 실행 시험을 적용합니다.
+
+`codec_cache_test`는 잘린 캐시를 읽을 때 레지스트리와 파일 개수가 유지되는지, 동결된 타입을 덮어쓰지 않는지 확인합니다. `c_api_test`는 상위 핸들을 먼저 해제해도 하위 핸들이 유효한지 확인합니다. 이 시험들은 규칙 검토 과정에서 발견한 수명 및 경계 오류의 재발을 방지합니다.
 
 ## 미결 항목
 
@@ -20,11 +36,11 @@ C++17 프로젝트에 맞춰 MISRA C++:2023을 목표로 정했습니다. 이 �
 
 | 항목 | 남은 위험 | 제품 적용 전 필요한 판단 또는 변경 |
 |---|---|---|
-| 동적 메모리, 규칙 21.6.1 | 공유 레코드는 지정 영역에서 페이지를 할당하지만 공개 API 및 스냅샷, 문자열, PIMPL, 콜백과 스레드는 힙을 사용합니다. 읽기 중에도 할당 실패 가능성이 있습니다. | 허용 시점 및 메모리 상한을 정하고 편차 검토. 힙 금지 프로파일에서는 호출자 버퍼와 고정 용량 컨테이너를 사용하는 API로 변경 |
+| 동적 메모리, [21.6.1](https://www.mathworks.com/help/bugfinder/ref/misrac2023rule21.6.1.html) | 공유 레코드는 지정 영역에서 페이지를 할당하지만 공개 API 및 스냅샷, 문자열, PIMPL, 콜백과 스레드는 힙을 사용합니다. 읽기 중에도 할당 실패 가능성이 있습니다. | 허용 시점 및 메모리 상한을 정하고 편차 검토. 힙 금지 프로파일에서는 호출자 버퍼와 고정 용량 컨테이너를 사용하는 API로 변경 |
 | 초기화와 객체 수명 | POSIX 및 Windows 매핑, void 포인터에서 타입이 있는 포인터로 변환, placement new, 바이트 주소 계산에 OS와 ABI 전제가 존재합니다. | 포인터 변환과 객체 수명에 대한 규칙별 검사 및 정렬 근거 검토. 표준 C++만으로는 프로세스 간 공유가 보장되지 않습니다. |
 | 오류 처리 | 초기화와 구조 손상 시 예외, C API의 0/빈 값 반환, 소멸자 정리 시 일부 시스템 반환값 무시가 남습니다. | 오류 분류, 실패 안전 상태, 예외 허용 정책, 콜백 종료 감시와 정리 실패 보고 수단 결정 |
 | 동시성 | 프로세스 공유 atomic, futex syscall, robust mutex와 Windows API에 의존합니다. 잠금 대기와 장애 복구의 최악 실행 시간은 보장하지 않습니다. | 대상 컴파일러, CPU, OS 및 빌드 옵션을 고정해 메모리 순서, 우선순위 역전, 블로킹과 시간 제한 검증 |
-| 코드 지침 | 기존 코드의 단일 행 분기, 여러 return, 매크로, 타입 변환, 표준 라이브러리 및 플랫폼 분기 등이 남아 있습니다. | 전체 번역 단위와 생성 코드에 대한 규칙 분석 및 수동 검토. 실제 위반은 수정하고 필요한 편차는 번호와 사유, 보완 조치 및 승인자를 기록 |
-| 적용 범위 | 기존 타입 파서와 직렬화, dss_c_api.cpp, C++ 템플릿의 모든 인스턴스, 선택 어댑터, 외부 헤더, 테스트·예제는 위 6개 파일과 동일한 엄격 검사 범위가 아닙니다. | 공급 코드와 개발 코드를 구분하고 Windows와 Linux 설정별 추가 분석. C API 및 생성 코드도 별도 범위로 관리 |
+| 코드 지침 | 기존 코드의 매크로, 타입 변환, 표준 라이브러리 및 플랫폼 분기 등이 남아 있습니다. | 전체 번역 단위와 생성 코드에 대한 규칙 분석 및 수동 검토. 실제 위반은 수정하고 필요한 편차는 번호와 사유, 보완 조치 및 승인자를 기록 |
+| 적용 범위 | 기존 타입 파서와 직렬화, C++ 템플릿의 모든 인스턴스, 선택 어댑터, 외부 헤더, 테스트·예제는 위 7개 파일과 동일한 엄격 검사 범위가 아닙니다. | 공급 코드와 개발 코드를 구분하고 Windows와 Linux 설정별 추가 분석. C API 및 생성 코드도 별도 범위로 관리 |
 
 최종 검토에는 프로젝트 규칙 적용 계획, 도구와 설정의 검증, 미자동화 규칙의 수동 검토, 잔여 위반 및 편차 승인 기록과 준수 요약이 필요합니다. [MISRA Compliance:2020](https://www.misra.org.uk/app/uploads/2021/06/MISRA-Compliance-2020.pdf)과 해당 프로젝트의 정식 MISRA C++:2023 규칙집을 기준으로 확정하세요.
