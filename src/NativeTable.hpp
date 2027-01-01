@@ -52,6 +52,9 @@ public:
     bool registerSchema(const std::string& topic, const Schema& value);
     bool upsert(const std::string& topic, const Bytes& key, const Conditions& conditions,
                 std::size_t count, const Bytes& payload);
+    bool upsertWords(const std::string& topic, const Bytes& frame, std::size_t keys,
+                     const std::array<std::size_t, 4U>& positions, std::size_t count,
+                     const Schema* committed);
     // The first returned-count entries of many are valid. Existing entries
     // are reusable buffers, so the vector can remain larger after a shorter read.
     std::size_t select(const std::string& topic, std::size_t column, const Bytes& value,
@@ -150,8 +153,10 @@ private:
     bool equal(Cursor& cursor, Input input) const;
     void body(Id page, const Row& row, Bytes& out, Prefix* prefixOut = nullptr) const;
     bool matches(Id page, const Row& row, const Query& request) const;
-    Id find(const Query& request) const;
+    Id find(const Query& request, Row& found) const;
     Id stage(const Row& row, const Inputs& input);
+    bool upsertInputs(const std::string& topic, Inputs& input, std::size_t count, const Schema* committed);
+    bool updateBody(Id page, const Row& row, const Inputs& input, std::size_t count, Input body);
     bool replace(Id oldPage, Row& row, const Inputs& input);
     void retire(Id page, const Row& row, Id previous);
     void commit(Id added, Id removed);

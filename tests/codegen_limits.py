@@ -43,6 +43,16 @@ with tempfile.TemporaryDirectory(dir=sys.argv[1]) as folder:
             raise RuntimeError(result.stderr)
         return header.read_text(encoding="utf-8")
 
+    direct = generate("struct Direct { @key long id; long value; @cond unsigned long zone; };")
+    if "using DssIndexOwner = Direct;" not in direct or "return {2U};" not in direct:
+        raise RuntimeError("expected condition offset after a required 32-bit prefix")
+    for fields in ("long value; @key long id;", "@key long a; long v; @key long b;",
+                   "@key long a; string v; @cond long b;", "@key long a; @cond short b;",
+                   "@key long a; @optional long v; @cond long b;", "@key long a[2];",
+                   "@key long a; long dss_indexed_frame;"):
+        if "using DssIndexOwner" in generate("struct Fallback {" + fields + "};"):
+            raise RuntimeError("unsafe fixed index in " + fields)
+
     sample = "struct Item { @id(0x03) @key long id; @optional @id(value=7) long count; long seq; };"
     xml = ('<types><struct name="Item"><member name="id" type="long" key="true" id="3"/>'
            '<member name="count" type="long" optional="true"><annotate name="id" value="7"/></member>'

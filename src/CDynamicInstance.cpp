@@ -3753,6 +3753,23 @@ bool CDynamicInstance::equals_int64_array(const std::string& path, const int64_t
 bool CDynamicInstance::equals_uint64_array(const std::string& path, const uint64_t* data, size_t count) const { return impl_ ? impl_->equals_typed_array(path, data, count) : false; }
 bool CDynamicInstance::equals_double_array(const std::string& path, const double* data, size_t count) const { return impl_ ? impl_->equals_typed_array(path, data, count) : false; }
 
+bool CDynamicInstance::index_words(std::array<std::size_t, 4U>& conditions) const noexcept {
+    if (!impl_ || !schema || (schema != impl_->schema) || (impl_->words_ == 0U)) { return false; }
+    const auto& keys{schema->key_member_indices};
+    const auto& slots{schema->cond_member_indices};
+    if (keys.empty() || (keys.size() > impl_->words_) || (slots.size() > conditions.size())) {
+        return false;
+    }
+    for (std::size_t i{0U}; i < keys.size(); ++i) {
+        if (keys[i] != i) { return false; }
+    }
+    for (std::size_t i{0U}; i < slots.size(); ++i) {
+        if (slots[i] >= impl_->words_) { return false; }
+        conditions[i] = slots[i];
+    }
+    return true;
+}
+
 void CDynamicInstance::extract_key_into(std::vector<std::uint8_t>& out) const {
     if (impl_) { impl_->extract_key_into(out); } else { out.clear(); }
 }

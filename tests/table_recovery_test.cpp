@@ -22,6 +22,8 @@ using DSS::CShmRobustLockGuard;
 using DSS::CShmRobustMutex;
 
 constexpr std::size_t capacity{256U * 1024U};
+const Bytes small(2048U, 63U);
+const Bytes replacement(2048U, 72U);
 const Bytes good(65000U, 12U);
 const Bytes changed(70001U, 17U);
 const Conditions oldIndex{Bytes{1U}, Bytes{5U}, {}, {}};
@@ -51,7 +53,9 @@ struct Names final {
     const CShmRobustLockGuard held{mutex};
     Table t;
     t.open(segment, capacity);
-    if (erase) {
+    if (std::string{phase}.compare(0U, 5U, "undo-") == 0) {
+        static_cast<void>(t.upsert("small", Bytes{0U}, oldIndex, 2U, replacement));
+    } else if (erase) {
         static_cast<void>(t.erase("data", 2U, Bytes{5U}));
     } else {
         static_cast<void>(t.upsert("data", Bytes{0U}, newIndex, 2U, changed));
@@ -95,6 +99,38 @@ void verify(Table& table, CShmRobustMutex& mutex, bool updated)
     require(table.select("data", 1U, Bytes{1U}, nullptr, nullptr) == (updated ? 1U : 2U), "old index");
     require(table.select("data", 1U, Bytes{2U}, nullptr, nullptr) == (updated ? 1U : 0U), "new index");
     require(table.select("data", 2U, Bytes{5U}, nullptr, nullptr) == 2U, "shared index");
+}
+void checkBodyUpdate(const char* program, const Names& names, Table& table,
+                     CShmRobustMutex& mutex, const std::size_t initial)
+{
+    for (const auto* const stage : {"undo-prepared", "undo-partial", "undo-written",
+                                    "undo-committed", "undo-reclaim"}) {
+        std::size_t remaining{0U};
+        {
+            const CShmRobustLockGuard lock{mutex};
+            require(table.upsert("small", {0U}, oldIndex, 2U, small), "small insert");
+            require(table.upsert("small", {1U}, oldIndex, 2U, good), "neighbour insert");
+            remaining = table.available();
+        }
+        interrupt(program, names, stage, false);
+        if (std::string{stage} == "undo-partial") {
+            interrupt(program, names, "rebuild", false);
+        }
+        const CShmRobustLockGuard lock{mutex};
+        require(lock.recovered(), "body update owner death");
+        Bytes data;
+        const bool committed = (std::string{stage} == "undo-committed") ||
+                               (std::string{stage} == "undo-reclaim");
+        require(table.select("small", Table::primary, {0U}, nullptr, &data) == 1U &&
+                data == (committed ? replacement : small), "torn small payload");
+        require(table.select("small", Table::primary, {1U}, nullptr, &data) == 1U &&
+                data == good, "neighbour changed");
+        require(table.select("small", 1U, oldIndex[0], nullptr, nullptr) == 2U &&
+                table.select("small", 2U, oldIndex[1], nullptr, nullptr) == 2U &&
+                table.available() == remaining, "lost indexes or pages");
+        require(table.erase("small", 1U, oldIndex[0]) == 2U &&
+                table.available() == initial, "body update reclamation");
+    }
 }
 } // namespace
 
@@ -151,7 +187,8 @@ int main(int argc, char* argv[]) try {
         require(lock.recovered() && table.available() == initial, "post-publication cleanup");
         require(table.select("data", Table::all, {}, nullptr, nullptr) == 0U, "committed erase");
     }
-    std::cout << "PASS  11 interrupted transactions/recoveries, no torn reads or page loss\n";
+    checkBodyUpdate(argv[0], names, table, mutex, initial);
+    std::cout << "PASS  17 interrupted transactions/recoveries, no torn reads or page loss\n";
 } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';
     return 1;

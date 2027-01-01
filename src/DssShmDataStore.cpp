@@ -315,6 +315,17 @@ bool DssDomainShmStore::upsert_raw(const std::string& topic, const Bytes& key,
     return impl_->table.upsert(topic, key, conditions, count, cdr);
 }
 
+bool DssDomainShmStore::upsert_words(const std::string& topic, const Bytes& frame,
+                                      const std::size_t keys,
+                                      const std::array<std::size_t, MAX_COND_FIELDS>& conditions,
+                                      const std::size_t count)
+{
+    const CShmRobustLockGuard guard{impl_->mutex};
+    const auto known{impl_->registered.find(topic)};
+    const Schema* const committed{(known == impl_->registered.end()) ? nullptr : &known->second};
+    return impl_->table.upsertWords(topic, frame, keys, conditions, count, committed);
+}
+
 Bytes DssDomainShmStore::upsert(const std::string& topic, const CDynamicInstance& inst)
 {
     const auto* const types{inst.get_registry_ptr()};
@@ -329,8 +340,19 @@ Bytes DssDomainShmStore::upsert(const std::string& topic, const CDynamicInstance
         (impl_->registry->compute_type_hash(schema.type) != schema.hash)) {
         return {};
     }
-    const Bytes key{inst.extract_composite_key_bytes()};
     Bytes payload{inst.to_cdr_buffer(impl_->profile)};
+    std::array<std::size_t, MAX_COND_FIELDS> slots{};
+    if (inst.index_words(slots)) {
+        const CShmRobustLockGuard guard{impl_->mutex};
+        if (!impl_->bind(topic, schema)) {
+            return {};
+        }
+        if (!impl_->table.upsertWords(topic, payload, schema.keys, slots, schema.conditions, &schema)) {
+            payload.clear();
+        }
+        return payload;
+    }
+    const Bytes key{inst.extract_composite_key_bytes()};
     Conditions conditions{};
     for (std::size_t i{0U}; i < schema.conditions; ++i) {
         conditions.at(i) = inst.extract_cond_slot_bytes(i);

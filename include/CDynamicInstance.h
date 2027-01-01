@@ -582,6 +582,7 @@ public:
 private:
     MemberStatus read_member(std::uint32_t id, const FieldValue*& out) const noexcept;
     friend class DssDomainShmStore;
+    bool index_words(std::array<std::size_t, 4U>& conditions) const noexcept;
     void extract_key_into(std::vector<std::uint8_t>& out) const;
     // Only the store can offer an owned octet sequence for transfer.
     std::size_t octet_prefix_size();

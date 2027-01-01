@@ -188,13 +188,13 @@ void check_large_chains() {
 }
 
 void check_update_collisions() {
-    // The 5216 B arena has five buckets per column. These one-byte keys
+    // The 5600 B arena has five buckets per column. These one-byte keys
     // and both values of slot 1 collide in the revision 1/2 hash.
     const Segment segment{segment_name()};
     Table writer;
     Table reader;
-    writer.open(segment.name, 5216U);
-    reader.open(segment.name, 5216U);
+    writer.open(segment.name, 5600U);
+    reader.open(segment.name, 5600U);
     const auto initial = writer.available();
     const std::string topic{"T"};
     const Conditions a{Bytes{1U}, Bytes{9U}, {}, {}};
@@ -211,7 +211,14 @@ void check_update_collisions() {
             reader.select(topic, 2U, a[1], nullptr, nullptr) == 2U &&
             reader.select(topic, 2U, b[1], nullptr, &found) == 1U && found == expanded,
             "changed value in same and different buckets");
+    require(writer.upsert(topic, {6U}, a, 2U, expanded), "equal-size move");
+    require(writer.upsert(topic, {6U}, b, 2U, expanded), "equal-size move back");
     require(writer.upsert(topic, {6U}, b, 2U, {8U}), "same-index shrink");
+    const Conditions collision{Bytes{1U}, b[1], {}, {}};
+    require(writer.upsert(topic, {6U}, collision, 2U, {7U}), "same bucket changed condition");
+    require(reader.select(topic, 1U, b[0], nullptr, nullptr) == 0U &&
+            reader.select(topic, 1U, a[0], nullptr, nullptr) == 3U, "bucket identity is not equality");
+    require(writer.upsert(topic, {6U}, b, 2U, {8U}), "restore colliding value");
     require(reader.select(topic, Table::primary, {6U}, nullptr, &found) == 1U &&
             found == Bytes{8U}, "stale body after shrink");
     require(writer.upsert(topic, {11U}, {}, 0U, {9U}), "drop indexes at head");

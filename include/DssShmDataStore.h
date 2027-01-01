@@ -32,6 +32,39 @@ struct StaticProfile<StaticT, std::void_t<decltype(StaticT::XCDR1_OPTIONAL)>> {
     static constexpr CdrProfile value{StaticT::XCDR1_OPTIONAL
         ? CdrProfile::Xcdr1Final : CdrProfile::DssLegacy};
 };
+
+template<typename T, typename = void>
+struct WordIndexes : std::false_type {};
+
+template<typename T>
+struct WordIndexes<T, std::void_t<typename T::DssIndexOwner, decltype(T::dss_condition_words()),
+                                  decltype(T::KEY_COUNT)>> : std::is_same<T, typename T::DssIndexOwner> {};
+
+template<typename T, typename = void>
+struct IndexedFrame : std::false_type {};
+
+template<typename T>
+struct IndexedFrame<T, std::void_t<decltype(std::declval<const T&>().dss_indexed_frame()),
+                                   decltype(std::declval<T&>().dss_read_indexed(nullptr, 0U))>>
+    : WordIndexes<T> {};
+
+template<typename T>
+std::vector<uint8_t> encode_record(const T& value) {
+    if constexpr (IndexedFrame<T>::value) {
+        return value.dss_indexed_frame();
+    } else {
+        return value.to_cdr_buffer();
+    }
+}
+
+template<typename T>
+bool decode_record(T& value, const uint8_t* data, size_t length) {
+    if constexpr (IndexedFrame<T>::value) {
+        return value.dss_read_indexed(data, length);
+    } else {
+        return value.from_cdr_buffer(data, length);
+    }
+}
 } // namespace detail
 
 class DSS_API DssDomainShmStore {
@@ -256,6 +289,14 @@ public:
         if constexpr (num_conds > MAX_COND_FIELDS) {
             return {};
         }
+        if constexpr (detail::WordIndexes<StaticT>::value) {
+            auto frame = detail::encode_record(obj);
+            if (!upsert_words(topic_name, frame, StaticT::KEY_COUNT,
+                              StaticT::dss_condition_words(), num_conds)) {
+                frame.clear();
+            }
+            return frame;
+        }
         const auto pk_bytes = obj.extract_composite_key_bytes();
         auto cdr_bytes = obj.to_cdr_buffer();
         std::array<std::vector<uint8_t>, MAX_COND_FIELDS> conds{};
@@ -275,7 +316,7 @@ public:
         if (!get_raw_cdr_by_key(topic_name, key_probe.extract_composite_key_bytes(), raw_cdr)) {
             return false;
         }
-        return out_obj.from_cdr_buffer(raw_cdr.data(), raw_cdr.size());
+        return detail::decode_record(out_obj, raw_cdr.data(), raw_cdr.size());
     }
 
     template <typename StaticT>
@@ -299,7 +340,7 @@ public:
                 for (size_t i{0U}; i < count; ++i) {
                     const auto& bytes{rows.at(i)};
                     StaticT item{};
-                    if (item.from_cdr_buffer(bytes.data(), bytes.size())) {
+                    if (detail::decode_record(item, bytes.data(), bytes.size())) {
                         out_list.push_back(std::move(item));
                     }
                 }
@@ -347,6 +388,10 @@ public:
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
+
+    bool upsert_words(const std::string& topic, const std::vector<uint8_t>& frame,
+                      std::size_t keys, const std::array<std::size_t, MAX_COND_FIELDS>& conditions,
+                      std::size_t count);
 
     using RowVisitor = std::function<void(const std::vector<std::vector<uint8_t>>&, std::size_t)>;
     std::size_t visit_condition_rows(const std::string& topic, std::size_t slot,

@@ -31,6 +31,9 @@ using Conditions = std::array<Bytes, DSS::MAX_COND_FIELDS>;
 constexpr std::size_t capacity = 4U * 1024U * 1024U;
 constexpr std::int32_t writer_rows = 48;
 static_assert(Sensor::KEY_COUNT == 2U && Sensor::COND_COUNT == 2U);
+struct DerivedSensor : Sensor {};
+static_assert(DSS::detail::WordIndexes<Sensor>::value);
+static_assert(!DSS::detail::WordIndexes<DerivedSensor>::value);
 
 void require(bool result, const char* message) {
     if (!result) {
@@ -47,6 +50,37 @@ public:
     const int id = 100000000 + static_cast<int>(DSS::CShmRobustMutex::current_pid() % 1000000) * 100
                    + static_cast<int>(std::chrono::steady_clock::now().time_since_epoch().count() % 100);
 };
+
+void check_index_bytes(Store& store) {
+    const Sensor original{-9, 4, 2, -3, 11, Bytes(2020U, 99U)};
+    const auto frame = original.to_cdr_buffer();
+    Sensor copy{};
+    require(original.dss_indexed_frame() == frame && frame.size() == 2048U &&
+            copy.dss_read_indexed(frame.data(), frame.size()) && copy.to_cdr_buffer() == frame,
+            "indexed frame differs from normal CDR");
+    for (std::size_t end{0U}; end < frame.size(); ++end) {
+        require(!copy.dss_read_indexed(frame.data(), end), "truncated indexed frame");
+    }
+    require(copy.to_cdr_buffer() == frame, "indexed frame changed on truncated input");
+    const Sensor empty{2, 3, 4, 5, 6, {}};
+    const auto shortFrame = empty.to_cdr_buffer();
+    require(copy.dss_read_indexed(shortFrame.data(), shortFrame.size()) &&
+            copy.to_cdr_buffer() == shortFrame, "empty indexed sequence");
+    DSS::CTypeRegistry types;
+    require(types.load_idl_string(
+        "@annotation cond {}; struct Probe { @key long a; long value; @key long b; @cond long zone; };"),
+        "non-contiguous keys");
+    auto item = DSS::CDynamicInstance::create(types, "Probe");
+    require(item && item->set_int64("a", -2) && item->set_int64("b", 7) &&
+            item->set_int64("value", 99) && item->set_int64("zone", 18), "fallback values");
+    const auto key = item->extract_composite_key_bytes();
+    const auto expected = item->to_cdr_buffer();
+    Bytes read{};
+    require(store.upsert("Probe", *item) == expected &&
+            store.get_raw_cdr_by_key("Probe", key, read) && (read == expected) &&
+            store.find_first_raw_cdr_by_cond_slot("Probe", 0U, item->extract_cond_slot_bytes(0U), read) &&
+            (read == expected), "non-leading keys must use normal encoding");
+}
 
 void check_schema(int domain, Store& store, const DSS::CTypeRegistry& registry) {
     std::string type;
@@ -417,6 +451,8 @@ int main(int argc, char* argv[]) {
             DSS::CTypeRegistry registry;
             require(registry.load_idl_file(argc == 2 ? argv[1] : "tests/Sensor.idl"), "load fixture");
             Store store(domain.id, capacity, registry);
+            Store probes(domain.id, capacity);
+            check_index_bytes(probes);
             check_schema(domain.id, store, registry);
             check_interop(domain.id, store, registry);
             check_schema_cache(domain.id, store, registry);

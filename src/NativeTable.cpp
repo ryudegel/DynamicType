@@ -21,6 +21,7 @@ constexpr std::size_t freeCount{8U};
 // long chain of recently freed single-page rows while a large hole exists.
 constexpr std::size_t smallHead{12U};
 constexpr std::uint32_t largeRun{64U};
+constexpr std::size_t smallRowLimit{4096U};
 constexpr std::size_t signatureOffset{16U};
 constexpr std::size_t headerSize{64U};
 constexpr std::uint32_t hashSeed{5381U};
@@ -351,6 +352,12 @@ Table::Id Table::allocate(std::size_t& remaining)
     const Id count{readId(freeCount)};
     auto list{(packed_ && (remaining < largeRun)) ? smallHead : freeHead};
     Id page{readId(list)};
+    // Preserve one-extent small rows when the first recycled hole is short.
+    if ((list == smallHead) && (page != 0U) && (remaining > 1U) &&
+        (remaining <= needed(smallRowLimit)) && (span(page) < remaining) && (readId(freeHead) != 0U)) {
+        list = freeHead;
+        page = readId(list);
+    }
     if (packed_ && (page == 0U)) {
         list = (list == smallHead) ? freeHead : smallHead;
         page = readId(list);
@@ -660,13 +667,13 @@ bool Table::matches(const Id page, const Row& row, const Query& request) const
     return true;
 }
 
-Table::Id Table::find(const Query& request) const
+Table::Id Table::find(const Query& request, Row& row) const
 {
     Id page{readId(bucketAddress(request.column, request.bucket))};
     Id visited{0U};
     while (page != 0U) {
         require(visited < pages_);
-        const Row row{readRow(page)};
+        row = readRow(page);
         if (matches(page, row, request)) {
             break;
         }
@@ -766,9 +773,9 @@ bool Table::registerSchema(const std::string& topic, const Schema& value)
         return false;
     }
     const Query request{query(topic, directory, empty())};
-    const Id existing{find(request)};
+    Row old{};
+    const Id existing{find(request, old)};
     if (existing != 0U) {
-        const Row old{readRow(existing)};
         if (value.hash == 0U) {
             return true;
         }
@@ -798,11 +805,11 @@ bool Table::registerSchema(const std::string& topic, const Schema& value)
 bool Table::schema(const std::string& topic, Schema& out)
 {
     recover();
-    const Id page{find(query(topic, directory, empty()))};
+    Row row{};
+    const Id page{find(query(topic, directory, empty()), row)};
     if (page == 0U) {
         return false;
     }
-    const Row row{readRow(page)};
     Bytes name{};
     body(page, row, name);
     out.type.assign(name.begin(), name.end());
@@ -812,6 +819,94 @@ bool Table::schema(const std::string& topic, Schema& out)
     return row.schemaHash != 0U;
 }
 
+bool Table::updateBody(const Id page, const Row& row, const Inputs& input,
+                       const std::size_t count, const Input body)
+{
+    if ((row.conditionCount != count) || (row.lengths.at(bodyField) != body.size)) {
+        return false;
+    }
+    const auto bytes{length(row)};
+    const auto pages{static_cast<Id>(needed(bytes))};
+    if (span(page) != pages) {
+        return false;
+    }
+    require(nextPage(page) == 0U);
+    auto* const data{mapping_.data()};
+    const auto start{payload(page)};
+    const auto end{start + bytes - body.size};
+    auto offset{start + sizeof(Row) + row.lengths.at(topicField) + row.lengths.at(keyField)};
+    for (std::size_t i{0U}; i < count; ++i) {
+        const auto value{input.at(keyField + 1U + i)};
+        if ((row.lengths.at(keyField + 1U + i) != value.size) ||
+            ((value.size != 0U) && (std::memcmp(&data[offset], value.address(0U), value.size) != 0))) {
+            return false;
+        }
+        offset += value.size;
+    }
+    require(offset == end);
+    // Borrow a whole contiguous extent under the domain lock. Neither free
+    // list head nor the free count changes. Fail over to copy-on-write if
+    // the reserve is fragmented. Large keys also use ordinary replacement.
+    if (bytes > smallRowLimit) {
+        return false;
+    }
+    Id shadow{readId(smallHead)};
+    if ((shadow == 0U) || (span(shadow) < pages)) {
+        shadow = readId(freeHead);
+    }
+    if (shadow == 0U) {
+        return false;
+    }
+    const Id reserved{span(shadow)};
+    if (reserved < pages) {
+        return false;
+    }
+    const Id availablePages{readId(freeCount)};
+    require((availablePages <= pages_) && (reserved <= availablePages) &&
+            (state(shadow) == State::Free) &&
+            (((shadow + reserved) <= page) || ((page + pages) <= shadow)));
+    const Id savedNext{nextPage(shadow)};
+    const auto shadowStart{payload(shadow)};
+    const auto* const source{body.address(0U)};
+    // Before Published, recovery retains the live/retiring original. At
+    // Published it instead keeps a complete old image while we overwrite.
+    // The second Staging transition commits the original with the new body.
+    // A P2 process can recover either image with the usual marker rules.
+    phase(Phase::Staging);
+    static_cast<void>(std::memcpy(&data[shadowStart], &data[start], bytes));
+    setSpan(shadow, pages);
+    writeId(address(shadow) + nextOffset, 0U);
+    mark(shadow, State::Adding);
+    mark(page, State::Retiring);
+#if defined(DSS_NATIVE_FAULT_TEST)
+    interruptAt("undo-prepared");
+#endif
+    phase(Phase::Published);
+#if defined(DSS_NATIVE_FAULT_TEST)
+    if (body.size > 1U) {
+        static_cast<void>(std::memcpy(&data[end], source, body.size / 2U));
+        interruptAt("undo-partial");
+    }
+#endif
+    static_cast<void>(std::memcpy(&data[end], source, body.size));
+#if defined(DSS_NATIVE_FAULT_TEST)
+    interruptAt("undo-written");
+#endif
+    phase(Phase::Staging);
+#if defined(DSS_NATIVE_FAULT_TEST)
+    interruptAt("undo-committed");
+#endif
+    mark(page, State::Live);
+    mark(shadow, State::Free);
+#if defined(DSS_NATIVE_FAULT_TEST)
+    interruptAt("undo-reclaim");
+#endif
+    setSpan(shadow, reserved);
+    writeId(address(shadow) + nextOffset, savedNext);
+    phase(Phase::Clean);
+    return true;
+}
+
 bool Table::upsert(const std::string& topic, const Bytes& key, const Conditions& conditions,
                    const std::size_t count, const Bytes& payload)
 {
@@ -819,36 +914,87 @@ bool Table::upsert(const std::string& topic, const Bytes& key, const Conditions&
     if (topic.empty() || (count > conditions.size()) || payload.empty()) {
         return false;
     }
+    Inputs input{};
+    input.at(keyField) = view(key);
+    for (std::size_t i{0U}; i < count; ++i) {
+        input.at(keyField + 1U + i) = view(conditions.at(i));
+    }
+    input.at(bodyField) = view(payload);
+    return upsertInputs(topic, input, count, nullptr);
+}
+
+bool Table::upsertWords(const std::string& topic, const Bytes& frame, const std::size_t keys,
+                        const std::array<std::size_t, 4U>& positions, const std::size_t count,
+                        const Schema* const committed)
+{
+    // Only the generated/static or validated dynamic codec supplies offsets.
+    // All views are borrowed from the immutable CDR until stage() copies them.
+    recover();
+    constexpr std::size_t header{4U};
+    constexpr std::size_t width{sizeof(std::uint32_t)};
+    if (topic.empty() || (count > positions.size()) || (frame.size() < header) || (keys == 0U)) {
+        return false;
+    }
+    const auto words{(frame.size() - header) / width};
+    if (keys > words) {
+        return false;
+    }
+    Inputs input{};
+    input.at(keyField) = Input{&frame.at(header), nullptr, keys * width};
+    for (std::size_t i{0U}; i < count; ++i) {
+        const auto word{positions.at(i)};
+        if (word >= words) {
+            return false;
+        }
+        input.at(keyField + 1U + i) = Input{&frame.at(header + (word * width)), nullptr, width};
+    }
+    input.at(bodyField) = view(frame);
+    return upsertInputs(topic, input, count, committed);
+}
+
+bool Table::upsertInputs(const std::string& topic, Inputs& input, const std::size_t count,
+                         const Schema* const committed)
+{
+    const auto& key{input.at(keyField)};
+    const auto& body{input.at(bodyField)};
     // Schema and topic enumeration use the same empty field in distinct
     // columns. Reuse the directory and primary bucket numbers on publication.
     const auto name{view(topic)};
     const Id topicHash{hashPart(hashSeed, name)};
     const Id topicBucket{hashPart(topicHash, empty()) % buckets_};
-    const Id descriptor{find({name, empty(), directory, topicBucket})};
-    if (descriptor != 0U) {
-        const Row registration{readRow(descriptor)};
-        if ((registration.schemaHash != 0U) &&
-            ((registration.conditionCount != count) || ((registration.schemaKeys > 0U) && key.empty()))) {
+    // A nonzero registration cannot be replaced or removed. Only the
+    // domain-locked store passes its committed schema for this exact topic.
+    Row found{};
+    if ((committed != nullptr) && (committed->hash != 0U)) {
+        if ((committed->conditions != count) || ((committed->keys > 0U) && (key.size == 0U))) {
             return false;
+        }
+    } else {
+        const Id descriptor{find({name, empty(), directory, topicBucket}, found)};
+        if ((descriptor != 0U) && (found.schemaHash != 0U) &&
+            ((found.conditionCount != count) || ((found.schemaKeys > 0U) && (key.size == 0U)))) {
+            return false;
+        }
+    }
+    const Id primaryBucket{hashPart(topicHash, key) % buckets_};
+    const Id old{find({name, key, primary, primaryBucket}, found)};
+    if ((old != 0U) && packed_ && (body.size <= 2048U)) {
+        if (updateBody(old, found, input, count, body)) {
+            return true;
         }
     }
     Row row{};
-    Inputs input{};
     row.conditionCount = static_cast<Id>(count);
     input.at(topicField) = name;
-    input.at(keyField) = view(key);
     row.buckets.at(all) = topicBucket;
-    row.buckets.at(primary) = hashPart(topicHash, input.at(keyField)) % buckets_;
+    row.buckets.at(primary) = primaryBucket;
     for (std::size_t i{0U}; i < count; ++i) {
-        const auto condition{view(conditions.at(i))};
+        const auto condition{input.at(keyField + 1U + i)};
         if (condition.size > mapping_.size()) {
             return false;
         }
-        input.at(keyField + 1U + i) = condition;
         row.buckets.at(1U + i) = hashPart(topicHash, condition) % buckets_;
     }
-    input.at(bodyField) = view(payload);
-    const Id old{find({name, input.at(keyField), primary, row.buckets.at(primary)})};
     return replace(old, row, input);
 }
 

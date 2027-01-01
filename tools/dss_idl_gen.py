@@ -2024,6 +2024,52 @@ class CppCodeGenerator:
         cpp_t = self._member_cpp_type(td.typedef_target, include_optional=False)
         return [f"using {safe_ident(td.short_name)} = {cpp_t};"]
 
+    def _indexed_frame(self, td: TypeDesc, prefix: int) -> List[str]:
+        # Emit only when the entire non-optional scalar prefix has known
+        # offsets. The tail must be a simple unbounded octet sequence.
+        if (td.base_type or prefix != len(td.members) - 1
+                or any(m.kind not in ("INT32", "UINT32") for m in td.members[:-1])):
+            return []
+        last = td.members[-1]
+        if (last.kind != "BYTE" or last.sequence_max_length != -1
+                or last.is_array() or last.is_optional):
+            return []
+        payload = "this->" + safe_ident(last.name)
+        size = 4 * (prefix + 2)
+        # One allocation for the CDR including index bytes. The fixed
+        # offsets are wire positions, never offsets into the C++ object.
+        lines = [
+            "    std::vector<uint8_t> dss_indexed_frame() const {",
+            f"        const auto count = ::DSS::StaticCdr::checked_length({payload}.size());",
+            "        std::vector<uint8_t> frame;",
+            f"        frame.reserve({size}U + {payload}.size());",
+            "        ::DSS::StaticCdr::write_header(frame);",
+            f"        frame.resize({size}U);",
+        ]
+        for i, m in enumerate(td.members[:-1]):
+            lines.append(f"        static_cast<void>(std::memcpy(&frame[{4*i+4}U], &this->{safe_ident(m.name)}, 4U));")
+        lines.extend([
+            f"        static_cast<void>(std::memcpy(&frame[{size-4}U], &count, 4U));",
+            f"        frame.insert(frame.end(), {payload}.begin(), {payload}.end());",
+            "        return frame;",
+            "    }",
+            "    bool dss_read_indexed(const uint8_t* data, size_t size) {",
+            "        size_t offset{0U};",
+            "        if (!::DSS::StaticCdr::verify_and_skip_header(data, size, offset)) { return false; }",
+            f"        if (size < {size}U) {{ return false; }}",
+            "        uint32_t count{0U};",
+            f"        static_cast<void>(std::memcpy(&count, &data[{size-4}U], 4U));",
+            f"        if (count > (size - {size}U)) {{ return false; }}",
+        ])
+        for i, m in enumerate(td.members[:-1]):
+            lines.append(f"        static_cast<void>(std::memcpy(&this->{safe_ident(m.name)}, &data[{4*i+4}U], 4U));")
+        lines.extend([
+            f"        {payload}.assign(&data[{size}U], &data[{size}U + static_cast<size_t>(count)]);",
+            "        return true;",
+            "    }",
+        ])
+        return lines
+
     def _emit_struct(self, td: TypeDesc) -> List[str]:
         sname = safe_ident(td.short_name)
         inherit = f" : public {self._cpp_type_ref(td.base_type)}" if (td.base_type and td.base_type in self.reg.types) else ""
@@ -2056,6 +2102,30 @@ class CppCodeGenerator:
             lines.append(f"    static constexpr uint32_t MEMBER_ID_{safe_ident(member.name)} = {member.member_id}u;")
         lines.append(f"    static constexpr size_t KEY_COUNT = {len(key_members)}u;")
         lines.append(f"    static constexpr size_t COND_COUNT = {len(cond_members)}u;")
+
+        # Only contiguous leading key words and aligned condition words can
+        # use the frame itself as the source of index bytes. Never infer C++
+        # member offsets. The owner token prevents inherited false matches.
+        prefix = 0
+        for m in td.members:
+            resolved = self.reg.resolve_typedef(m)
+            if (m.is_optional or resolved.is_array() or resolved.is_sequence()
+                    or resolved.kind not in ("INT32", "UINT32", "ENUM")):
+                break
+            prefix += 1
+        keys = [i for i, m in enumerate(td.members) if m.is_key]
+        conds = [i for i, m in enumerate(td.members) if m.is_cond]
+        extensions = {"DssIndexOwner", "dss_condition_words", "dss_indexed_frame", "dss_read_indexed"}
+        occupied = {sname, *(safe_ident(m.name) for m in td.members)}
+        if (not extensions.intersection(occupied)
+                and keys and keys == list(range(len(keys))) and len(keys) <= prefix
+                and all(i < prefix for i in conds)):
+            positions = ", ".join(f"{i}U" for i in conds)
+            lines.append(f"    using DssIndexOwner = {sname};")
+            lines.append("    static constexpr std::array<size_t, 4> dss_condition_words() noexcept {")
+            lines.append(f"        return {{{positions}}};")
+            lines.append("    }")
+            lines.extend(self._indexed_frame(td, prefix))
 
         for slot, cm in enumerate(cond_members):
             lines.append(f"    static constexpr size_t COND_SLOT_{safe_ident(cm.name)} = {slot}u;")

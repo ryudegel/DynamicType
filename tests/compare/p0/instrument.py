@@ -25,10 +25,13 @@ def timed(text, **expressions):
 def client_header(text):
     text = part(text, ">> find_by_cond(", "return find_by_cond_slot(",
                 lambda s: timed(s, Encode="build_cond_key_for_type(fq_type_name, cond_field_name, target_value, slot)"))
+    fast = "detail::decode_record(" in text
+    primary = ("detail::decode_record(out_obj, raw_cdr.data(), raw_cdr.size())" if fast
+               else "out_obj.from_cdr_buffer(raw_cdr.data(), raw_cdr.size())")
     text = part(text, "bool find_by_key_static(", "bool erase_by_key_static(",
                 lambda s: timed(s, Encode="key_probe.extract_composite_key_bytes()",
-                                Decode="out_obj.from_cdr_buffer(raw_cdr.data(), raw_cdr.size())"))
-    decode = ("item.from_cdr_buffer(bytes.data(), bytes.size())" if "visit_condition_rows(" in text
+                                Decode=primary))
+    decode = ("detail::decode_record(item, bytes.data(), bytes.size())" if fast
               else "item.from_cdr_buffer(data, len)")
     return part(text, "size_t find_by_cond_static(", "size_t for_each_by_cond_static(",
                 lambda s: timed(s, Decode=decode,
