@@ -122,3 +122,18 @@ cmake --build build/native --config Release --parallel 2
 python3 tools/run_comparison.py build/boost build/native results --previous build/previous
 python3 tools/compare_sizes.py results/boost-raw.csv results/native-raw.csv results/comparison.csv results/comparison.md --previous results/previous-raw.csv
 ```
+
+## 데이터 크기와 복합키 필드 수의 교차 시험
+
+위 비교용 Release 빌드 중 기존 Boost와 현재 독립형을 사용합니다. 같은 OS 러너에서 5회에 걸쳐 매번 키 필드 수의 실행 순서를 한 칸씩 옮기고, 각 필드 수에서 먼저 측정하는 버전을 번갈아 바꿉니다. 매 실행은 새 128 MiB 세그먼트를 사용합니다. 고객용 라이브러리와 공유메모리 형식에는 변경이 없습니다.
+
+- `tests/compare/Keys.idl`은 32비트 정수 8개 중 앞의 1·2·3·4·8개에 `@key`를 붙입니다. 두 조건 필드와 측정값, 바이트 시퀀스는 동일합니다. 키는 각각 4·8·12·16·32 B이며 전체 CDR 크기에는 캡슐화와 키가 포함됩니다. 기존 Sensor 시험과 최소 크기가 다릅니다.
+- 32건을 고정하고 52 B와 64 B부터 1 MiB까지 2배 간격으로 총 16개 크기를 측정합니다. 별도로 256 B를 고정하고 100·1,000·10,000·100,000건을 측정합니다. 각 경우에 다섯 키 구성과 정적·동적 API를 모두 사용합니다.
+- 키는 중복되지 않도록 17비트 정수의 비트를 필드별로 분산합니다. 측정 전 한 필드만 다른 키의 조회 실패와 삭제 실패, 이웃 키 보존, 비키 필드 갱신, 같은 토픽에서 정적·동적 타입 간 접근을 검사합니다. 예열과 측정은 기존 Sensor 시험과 같은 코드를 씁니다.
+- 숫자는 회차별 호출당 평균 시간의 중앙값입니다. 키 검색은 존재하는 전체 키로 한 건을 복원합니다. 조건 검색과 조건 삭제는 한 번에 4건입니다. 부분 키 조회, 문자열 키, 다중 프로세스 경합 성능은 이 시험에 포함되지 않습니다.
+- 원시 CSV는 버전별로 1,000행이고 집계 CSV는 OS별 400행입니다. `key_fields`가 키 필드 수이며 시간 단위는 ns입니다. Boost의 조건 삭제 값은 공란입니다.
+
+```sh
+python3 tools/run_keys.py build/boost build/native results
+python3 tools/compare_keys.py results/boost-keys-raw.csv results/native-keys-raw.csv results/keys.csv results/keys.md
+```

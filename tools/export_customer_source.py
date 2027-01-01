@@ -46,6 +46,7 @@ tests/codegen_limits.py
 tests/ipc_native_test.cpp
 tests/store_test.cpp
 tests/size_benchmark.cpp
+tests/typed_benchmark.hpp
 tests/table_model_test.cpp
 tests/table_recovery_test.cpp
 docs/INDEPENDENT_BUILD.md

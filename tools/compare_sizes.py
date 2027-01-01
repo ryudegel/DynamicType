@@ -10,8 +10,16 @@ from size_summary import APIS, COUNTS, KEY, METRICS, ROUNDS, SIZES
 
 def summarize(path: Path, backend: str) -> dict:
     scenarios = [("size", size, 32) for size in SIZES] + [("count", 256, n) for n in COUNTS]
-    samples = {(kind, api, size, n): {} for kind, size, n in scenarios for api in APIS}
-    header = KEY + ["round", "cycles"] + METRICS + ["used_bytes"]
+    cases = [(kind, api, size, n) for kind, size, n in scenarios for api in APIS]
+    return summarize_cases(path, backend, KEY, cases)
+
+
+def summarize_cases(path: Path, backend: str, fields: list, cases: list) -> dict:
+    """Each case starts with sweep and API, followed by numeric dimensions."""
+    samples = {case: {} for case in cases}
+    header = fields + ["round", "cycles"] + METRICS + ["used_bytes"]
+    index = len(fields)
+    last = -2 if backend == "boost" else -1
     with path.open(encoding="utf-8-sig", newline="") as src:
         reader = csv.reader(src, strict=True)
         if next(reader, None) != header:
@@ -20,8 +28,8 @@ def summarize(path: Path, backend: str) -> dict:
             where = f"{path} line {reader.line_num}"
             if len(row) != len(header):
                 raise ValueError(f"Wrong field count in {where}")
-            key = (row[0], row[1], int(row[2]), int(row[3]))
-            run, cycles, used = int(row[4]), int(row[5]), int(row[-1])
+            key = (row[0], row[1], *map(int, row[2:index]))
+            run, cycles, used = int(row[index]), int(row[index + 1]), int(row[-1])
             if key not in samples or not 1 <= run <= ROUNDS or cycles <= 0 or used <= 0:
                 raise ValueError(f"Invalid scenario, round, cycles or usage in {where}")
             if run in samples[key]:
@@ -29,7 +37,7 @@ def summarize(path: Path, backend: str) -> dict:
             # The original store has no direct erase-by-condition operation.
             if backend == "boost" and row[-2] != "":
                 raise ValueError(f"Expected an empty Boost cond_erase_ns in {where}")
-            times = tuple(map(float, row[6:-2] if backend == "boost" else row[6:-1]))
+            times = tuple(map(float, row[index + 2:last]))
             if not all(isfinite(t) and t > 0 for t in times):
                 raise ValueError(f"Invalid timing in {where}")
             samples[key][run] = (cycles, times, used)
@@ -46,6 +54,18 @@ def summarize(path: Path, backend: str) -> dict:
             values.append(None)
         result[key] = (cycles[0], *values, median(used))
     return result
+
+
+def write_comparison(path: Path, fields: list, reports: dict) -> None:
+    for key in reports["native"]:
+        if len({results[key][0] for results in reports.values()}) != 1:
+            raise ValueError(f"Cycles differ for {key}")
+    with path.open("w", encoding="utf-8", newline="") as out:
+        writer = csv.writer(out, lineterminator="\n")
+        writer.writerow(["backend"] + fields + ["rounds", "cycles"] + METRICS + ["used_bytes"])
+        for backend, results in reports.items():
+            for key, values in results.items():
+                writer.writerow([backend, *key, ROUNDS, *values])
 
 
 def markdown(reference: dict, native: dict, backend: str) -> str:
@@ -88,17 +108,9 @@ def main() -> None:
     baselines = ("boost", "previous") if args.previous else ("boost",)
     try:
         reports = {name: summarize(getattr(args, name), name) for name in (*baselines, "native")}
+        write_comparison(args.comparison, KEY, reports)
     except (ValueError, csv.Error) as error:
         parser.error(str(error))
-    for key in reports["native"]:
-        if len({results[key][0] for results in reports.values()}) != 1:
-            parser.error(f"Cycles differ for {key}")
-    with args.comparison.open("w", encoding="utf-8", newline="") as out:
-        writer = csv.writer(out, lineterminator="\n")
-        writer.writerow(["backend"] + KEY + ["rounds", "cycles"] + METRICS + ["used_bytes"])
-        for backend, results in reports.items():
-            for key, values in results.items():
-                writer.writerow([backend, *key, ROUNDS, *values])
     text = "\n".join(markdown(reports[name], reports["native"], name) for name in baselines)
     args.markdown.write_text(text, encoding="utf-8")
     for line in args.comparison.read_text(encoding="utf-8").splitlines():

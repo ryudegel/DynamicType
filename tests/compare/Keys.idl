@@ -1,0 +1,82 @@
+// Keep all eleven longs and both conditions in the same positions.
+@annotation cond {};
+
+@final
+struct Keys1 {
+    @key long k1;
+    long k2;
+    long k3;
+    long k4;
+    long k5;
+    long k6;
+    long k7;
+    long k8;
+    @cond long zone;
+    @cond long state;
+    long reading;
+    sequence<octet> payload;
+};
+
+@final
+struct Keys2 {
+    @key long k1;
+    @key long k2;
+    long k3;
+    long k4;
+    long k5;
+    long k6;
+    long k7;
+    long k8;
+    @cond long zone;
+    @cond long state;
+    long reading;
+    sequence<octet> payload;
+};
+
+@final
+struct Keys3 {
+    @key long k1;
+    @key long k2;
+    @key long k3;
+    long k4;
+    long k5;
+    long k6;
+    long k7;
+    long k8;
+    @cond long zone;
+    @cond long state;
+    long reading;
+    sequence<octet> payload;
+};
+
+@final
+struct Keys4 {
+    @key long k1;
+    @key long k2;
+    @key long k3;
+    @key long k4;
+    long k5;
+    long k6;
+    long k7;
+    long k8;
+    @cond long zone;
+    @cond long state;
+    long reading;
+    sequence<octet> payload;
+};
+
+@final
+struct Keys8 {
+    @key long k1;
+    @key long k2;
+    @key long k3;
+    @key long k4;
+    @key long k5;
+    @key long k6;
+    @key long k7;
+    @key long k8;
+    @cond long zone;
+    @cond long state;
+    long reading;
+    sequence<octet> payload;
+};

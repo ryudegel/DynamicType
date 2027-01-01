@@ -145,6 +145,16 @@ jobs:
           for backend in boost native previous; do
             awk -v name="$backend" '{sub(/\r$/,""); print "DSS_PAIR_RAW," name "," $0}' "results/$backend-raw.csv"
           done
+      - name: Compare one to eight key fields at equal CDR sizes
+        shell: bash
+        run: |
+          set -euo pipefail
+          python tools/run_keys.py build/boost build/native results
+          python tools/compare_keys.py results/boost-keys-raw.csv results/native-keys-raw.csv results/keys.csv results/keys.md
+          cat results/keys.md >> "$GITHUB_STEP_SUMMARY"
+          for backend in boost native; do
+            awk -v name="$backend" '{sub(/\r$/,""); print "DSS_KEYS_RAW," name "," $0}' "results/$backend-keys-raw.csv"
+          done
       - name: Save all three results and replay status
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -157,3 +167,7 @@ jobs:
             results/comparison.csv
             results/comparison.md
             results/replay.txt
+            results/boost-keys-raw.csv
+            results/native-keys-raw.csv
+            results/keys.csv
+            results/keys.md
