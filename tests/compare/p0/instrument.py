@@ -77,6 +77,9 @@ def native_store(text):
         return replace(s, "const CShmRobustLockGuard guard", "const p0::Guard guard")
 
     text = part(text, "Instances collect(", "DssDomainShmStore::DssDomainShmStore(",
+                lambda s: timed(s, Decode="value->from_snapshot(head->data(), head->size(), bytes, profile)",
+                                Create="std::make_shared<CDynamicInstance>(*prototype)"))
+    text = part(text, "Instances collect(", "DssDomainShmStore::DssDomainShmStore(",
                 lambda s: timed(guard(s), SchemaCheck="compatible(topic, registry, type)",
                                 Create="CDynamicInstance::create(*registry, type)",
                                 Decode="value->from_cdr_buffer(bytes, profile)",

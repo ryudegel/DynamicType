@@ -202,21 +202,44 @@ struct DssDomainShmStore::Impl final {
     {
         ReadLease lease{cache};
         auto& snapshot{lease.rows()};
+        // Small result sets benefit from retaining the snapshot buffers.
+        // Transferring them to fresh instances forces new allocations on
+        // the next query. Reserve that trade-off for large payloads.
+        Table::Split split{0U, lease.headers(), 64U * 1024U};
         std::size_t count{0U};
         {
             const CShmRobustLockGuard guard{mutex};
             if (!compatible(topic, registry, type)) {
                 return {};
             }
-            count = table.select(topic, column, target, &snapshot, nullptr);
+            // Only an indexed word condition can return a directly owned tail.
+            if ((column < Table::all) && (target.size() == sizeof(std::uint32_t))) {
+                split.length = CDynamicInstance::fixed_octet_prefix(registry->get_type(type));
+            }
+            count = table.select(topic, column, target, &snapshot, nullptr, nullptr,
+                                 (split.length != 0U) ? &split : nullptr);
         }
         Instances values{};
         values.reserve(count);
+        // A nonzero octet prefix guarantees plain scalar fields followed
+        // by a byte sequence. Its default instance has no shared children.
+        // Keep one pristine instance for the last row and copy it before
+        // decoding earlier rows. Never copy a decoded or rejected payload.
+        std::shared_ptr<CDynamicInstance> prototype{};
         for (std::size_t i{0U}; i < count; ++i) {
-            const auto& bytes{snapshot.at(i)};
-            auto value = CDynamicInstance::create(*registry, type);
-            if (value != nullptr) {
-                if (value->from_cdr_buffer(bytes, profile)) {
+            auto& bytes{snapshot.at(i)};
+            if (!prototype) {
+                prototype = CDynamicInstance::create(*registry, type);
+            }
+            if (prototype != nullptr) {
+                auto value = ((split.length != 0U) && ((i + 1U) < count))
+                    ? std::make_shared<CDynamicInstance>(*prototype) : std::move(prototype);
+                const auto* const head{((split.length != 0U) && (i < split.headers.size()))
+                                           ? &split.headers.at(i) : nullptr};
+                const bool valid{(head != nullptr) && !head->empty()
+                                     ? value->from_snapshot(head->data(), head->size(), bytes, profile)
+                                     : value->from_cdr_buffer(bytes, profile)};
+                if (valid) {
                     values.push_back(std::move(value));
                 }
             }

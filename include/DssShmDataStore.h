@@ -349,11 +349,18 @@ public:
         const std::vector<uint8_t>& cond_key_bytes,
         std::vector<StaticT>& out_list)
     {
-        out_list.clear();
-        if (detail::StaticProfile<StaticT>::value != profile()) { return 0U; }
+        if (detail::StaticProfile<StaticT>::value != profile()) {
+            out_list.clear();
+            return 0U;
+        }
         size_t prefix{0U};
         if constexpr (detail::SplitFrame<StaticT>::value) {
             prefix = StaticT::dss_prefix_size;
+            if (!out_list.empty()) {
+                return reuse_static_rows(topic_name, cond_slot, cond_key_bytes, out_list);
+            }
+        } else {
+            out_list.clear();
         }
         visit_static_rows(topic_name, cond_slot, cond_key_bytes, prefix,
             [&out_list](RawRows& rows, const RawRows& headers, size_t count) {
@@ -428,6 +435,33 @@ private:
                           const std::function<bool(const std::vector<uint8_t>&)>& decode);
     void visit_static_rows(const std::string& topic, std::size_t slot, const std::vector<uint8_t>& key,
                            std::size_t prefix, const std::function<void(RawRows&, const RawRows&, std::size_t)>& visit);
+
+    // Only generated split frames overwrite all fields on success. Reuse
+    // contiguous payload buffers and return replaced tails to the bounded cache.
+    template<typename T>
+    size_t reuse_static_rows(const std::string& topic, size_t slot,
+                             const std::vector<uint8_t>& key, std::vector<T>& out) {
+        std::vector<T> staged{};
+        staged.swap(out); // Leave the destination empty on a miss or exception.
+        size_t written{0U};
+        visit_static_rows(topic, slot, key, T::dss_prefix_size,
+            [&staged, &written](RawRows& data, const RawRows& headers, size_t count) {
+                staged.resize(count);
+                for (size_t i{0U}; i < count; ++i) {
+                    auto& target{staged.at(written)};
+                    auto& bytes{data.at(i)};
+                    const bool valid{(i < headers.size()) && (!headers.at(i).empty())
+                        ? target.dss_take_indexed(headers.at(i), bytes)
+                        : target.dss_read_indexed(bytes.data(), bytes.size())};
+                    if (valid) {
+                        ++written;
+                    }
+                }
+            });
+        staged.resize(written);
+        staged.swap(out);
+        return written;
+    }
 
     using RowVisitor = std::function<void(const std::vector<std::vector<uint8_t>>&, std::size_t)>;
     std::size_t visit_condition_rows(const std::string& topic, std::size_t slot,

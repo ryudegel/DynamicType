@@ -14,6 +14,8 @@ C++17 프로젝트에 맞춰 MISRA C++:2023을 목표로 정했습니다. 이 �
 
 엄격한 경고 적용 대상은 NativeMapping, NativeTable, DssShmDataStore, CShmRobustMutex, CShmEventBus, DssUdpIpcAndAgent, dss_c_api, CDynamicInstance, CTypeRegistry의 cpp 파일입니다. MSVC에는 `/W4 /WX`를 적용합니다. GCC에서는 `-Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Wshadow -Wcast-qual -Wold-style-cast -Werror`를 사용했습니다. `tools/analyze_native.sh`에 clang-tidy 검사명과 헤더 필터가 들어 있습니다. Linux에서 활성화된 코드에 대한 선정 검사에서 보고된 진단은 0건입니다. 이 검사기는 MISRA 전체 규칙을 판정하지 않습니다.
 
+P5의 `NativeTable.cpp`는 프로세스 내부에 기록한 페이지 번호의 범위를 확인한 뒤 CPU에 미리 읽기를 요청합니다. MSVC x64의 `_mm_prefetch`가 요구하는 `const char*` 변환은 `prefetchRead`에 한정하고 `const void*`를 거칩니다. GCC와 Clang은 `__builtin_prefetch`를 사용합니다. 지원하지 않는 컴파일러에서는 요청을 생략합니다. 컴파일러 확장과 포인터 변환은 정식 편차 검토 대상입니다.
+
 ## 규칙을 기준으로 수정한 부분
 
 번호 링크는 공개된 규칙 설명입니다. 표는 확인한 소스와 조치의 범위를 나타냅니다. 같은 규칙이 프로젝트 전체에서 해결됐다는 판정은 보류합니다.

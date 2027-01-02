@@ -112,6 +112,51 @@ def report(results: dict, output: Path, backends: tuple = BACKENDS) -> bool:
     return passed
 
 
+def compare_outputs(roots: dict, output: Path) -> None:
+    # Exercise the same static API with a fresh and a retained output vector.
+    # Keep these results separate from the original per-operation counts.
+    sizes = (52, 256, 1024, 2048, 4096, 8192, 16384, 32768, 65536)
+    cases = [(mode, size) for mode in ("fresh", "reuse") for size in sizes]
+    samples = {(name, *case): [] for name in roots for case in cases}
+    with TemporaryDirectory(dir=output) as tmp:
+        trial = Path(tmp) / "output.csv"
+        print("DSS_OUTPUT_RAW,backend,mode,cdr_bytes,round,calls,cond_find_ns")
+        for r in range(1, ROUNDS + 1):
+            for name in (tuple(roots) if r % 2 else tuple(reversed(roots))):
+                exe = roots[name] / "bin" / ("small_crud" + EXE)
+                subprocess.run([exe, IDL, trial, str(r), "--outputs"], check=True, timeout=120)
+                with trial.open(encoding="utf-8-sig", newline="") as stream:
+                    header, *rows = csv.reader(stream, strict=True)
+                trial.unlink()
+                if header != ["mode", "cdr_bytes", "round", "calls", "cond_find_ns"]:
+                    raise ValueError("Unexpected output trial header")
+                remaining = set(cases)
+                for mode, width, index, calls, ns in rows:
+                    case = mode, int(width)
+                    if case not in remaining or int(index) != r:
+                        raise ValueError(f"Invalid static output trial {case}")
+                    expected = min(512, 16 * 1024 * 1024 // (32 * int(width))) * 8
+                    if int(calls) != expected or not isfinite(float(ns)) or float(ns) <= 0:
+                        raise ValueError(f"Invalid workload or time for {case}")
+                    remaining.remove(case)
+                    samples[(name, *case)].append(float(ns))
+                    print(f"DSS_OUTPUT_RAW,{name},{mode},{width},{index},{calls},{ns}")
+                if remaining:
+                    raise ValueError(f"Missing output cases for {name}")
+    with (output / "small-crud.md").open("a", encoding="utf-8") as report_file:
+        print("\n## 정적 조건 검색과 결과 벡터 수명\n", file=report_file)
+        print("32건, 키 4개, 호출당 4건입니다. 매번 새 벡터를 넘기거나 직전 결과를 그대로 넘겼습니다. "
+              "각 경우의 5회 중앙값을 µs/호출로 표시합니다. 위 CRUD 집계에는 포함하지 않습니다.\n",
+              file=report_file)
+        print("| 결과 벡터 | CDR (B) | Boost | 현재 | Boost 대비 시간 변화 |", file=report_file)
+        print("|---|---:|---:|---:|---:|", file=report_file)
+        for mode, size in cases:
+            a, b = (median(samples[name, mode, size]) for name in ("boost", "native"))
+            label = "재사용" if mode == "reuse" else "매번 생성"
+            print(f"| {label} | {size:,} | {a / 1000:.4f} | {b / 1000:.4f} | {b / a - 1:+.1%} |",
+                  file=report_file)
+
+
 if __name__ == "__main__":
     parser = ArgumentParser(description=__doc__)
     for arg in (*BACKENDS, "output"):
@@ -123,7 +168,9 @@ if __name__ == "__main__":
     output = args.output.resolve()
     backends = ("boost", "p2", "p3", "native") if args.p3 else BACKENDS
     results = compare({b: getattr(args, b).resolve() for b in backends}, output)
-    if not report(results, output, backends):
+    passed = report(results, output, backends)
+    compare_outputs({"boost": args.boost.resolve(), "native": args.native.resolve()}, output)
+    if not passed:
         if args.require_boost:
             raise SystemExit("Boost timing target missed (see small-crud.md)")
         print("Boost timing target missed (see small-crud.md)")

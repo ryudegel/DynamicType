@@ -18,7 +18,7 @@ FIELDS = ["op", "key_fields", "cdr_bytes", "rows"]
 HOT = {"read_solo": "단독 읽기", "write_solo": "단독 쓰기",
        "read_pair": "동시 읽기", "write_pair": "동시 쓰기"}
 MIB = 1024 * 1024
-SIZES = (52, 256, 4096, 16384, 32767, 32768, 32769, 65536, 131072, MIB)
+SIZES = (52, 256, 4095, 4096, 4097, 8192, 16384, 32767, 32768, 32769, 65536, 131072, MIB)
 CASES = [("key", k, n, 32) for k in WIDTHS for n in (SIZES if k == 4 else (65536,))]
 KEYS = CASES.copy()
 CASES += [(op, 4, n, 1) for n in (65536, MIB) for op in HOT]
@@ -139,7 +139,7 @@ def lock_markdown(results: dict) -> str:
         "별도 계측한 32건·4필드 키 검색에서 잠금 획득 직후부터 해제 직전까지 측정했습니다. "
         "단위는 µs/호출입니다. 잠금 내부 단계와 겹치므로 구간 합계에서 제외합니다.",
         "",
-        "| CDR | Boost | P1 | P2 | P1 대비 시간 변화 |",
+        "| CDR | Boost | P1 | 현재 | P1 대비 시간 변화 |",
         "| --- | ---: | ---: | ---: | ---: |",
     ]
     for size, name in [(65536, "64 KiB"), (MIB, "1 MiB")]:
@@ -158,7 +158,7 @@ def markdown(results: dict) -> str:
         "동시 시험은 한 프로세스에서 별도 저장소 핸들 두 개를 열고 각 묶음 시작 시 읽기와 쓰기 스레드를 "
         "동기화했습니다. 각 열의 시간에는 스레드 스케줄링이 포함되며 실제 작업이 겹치는 비율은 달라질 수 있습니다.",
         "",
-        "| CDR (B) | 건수 | 키 필드 | 연산 | Boost | P1 | P2 | P1 대비 시간 변화 |",
+        "| CDR (B) | 건수 | 키 필드 | 연산 | Boost | P1 | 현재 | P1 대비 시간 변화 |",
         "| ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: |",
     ]
     for op, width, size, rows in CASES:

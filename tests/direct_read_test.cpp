@@ -1,4 +1,4 @@
-// Public-API checks for direct and fragmented dynamic key reads.
+// Public-API checks for direct and fragmented dynamic key and condition reads.
 #include "CShmRobustMutex.h"
 #include "DssShmDataStore.h"
 #include "Sensor.hpp"
@@ -97,6 +97,47 @@ void check_contiguous(const DSS::CTypeRegistry& registry, Profile profile) {
     require(out->to_cdr_buffer(profile) == second, "result borrowed deleted or unmapped memory");
 }
 
+void check_conditions(const DSS::CTypeRegistry& registry, Profile profile) {
+    Domain domain{profile};
+    Store store{domain.id, capacity, registry, profile};
+    require(store.register_topic_type(topic, "Sensor"), "condition schema");
+    const auto read = [&] { return store.find_by_cond(topic, "Sensor", "zone", 3); };
+    constexpr std::size_t splitThreshold{64U * 1024U};
+    Sensor row{1, 2, 3, 4, 5, Bytes(splitThreshold - 28U, 91U)};
+    const auto initial = row.to_cdr_buffer();
+    require(put(store, row, initial), "insert condition row");
+    const auto keep = read();
+    require(keep.size() == 1U && keep.front()->to_cdr_buffer(profile) == initial, "condition threshold");
+
+    auto bad = initial;
+    bad.at(24U) ^= 1U;
+    require(put(store, row, bad) && read().empty(), "condition count mismatch");
+    bad = initial;
+    bad.at(1U) = 0U;
+    require(put(store, row, bad) && read().empty(), "condition bad encapsulation");
+    row.payload.pop_back();
+    const auto small = row.to_cdr_buffer();
+    require(put(store, row, small), "insert below condition threshold");
+    const auto next = read();
+    require(next.size() == 1U && next.front()->to_cdr_buffer(profile) == small, "stale split header");
+
+    row.sensor_id = 45;
+    row.payload.assign(splitThreshold, 63U);
+    const auto large = row.to_cdr_buffer();
+    require(put(store, row, large), "insert second condition row");
+    const auto mixed = read();
+    require(mixed.size() == 2U, "mixed condition count");
+    const auto a = mixed.at(0U)->to_cdr_buffer(profile);
+    const auto b = mixed.at(1U)->to_cdr_buffer(profile);
+    require(((a == small) && (b == large)) || ((a == large) && (b == small)), "mixed condition values");
+    require(store.get_all(topic, "Sensor").size() == 2U, "get_all after condition");
+    require(put(store, row, bad), "replace one match with malformed frame");
+    const auto remaining = read();
+    require(remaining.size() == 1U && remaining.front()->to_cdr_buffer(profile) == small,
+            "malformed match hid valid result");
+    require(keep.front()->to_cdr_buffer(profile) == initial, "retained result changed");
+}
+
 void check_layouts(Profile profile) {
     DSS::CTypeRegistry registry;
     require(registry.load_idl_string(
@@ -168,6 +209,9 @@ void check_fragmented(const DSS::CTypeRegistry& registry, Profile profile) {
             "prepare fragmented read");
     require(store.find_by_key(topic, *out, *out) && out->to_cdr_buffer(profile) == bytes,
             "fragmented read");
+    const auto hits = store.find_by_cond(topic, "Sensor", "zone", target.zone);
+    require(hits.size() == 1U && hits.front()->to_cdr_buffer(profile) == bytes,
+            "fragmented condition read");
 }
 } // namespace
 
@@ -178,6 +222,7 @@ int main(int argc, char** argv) try {
         check_contiguous(registry, profile);
         check_fragmented(registry, profile);
         check_layouts(profile);
+        check_conditions(registry, profile);
     }
     std::cout << "PASS direct and fragmented reads, rollback, replacement and ownership\n";
     return 0;

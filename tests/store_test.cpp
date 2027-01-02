@@ -283,6 +283,13 @@ void check_static_snapshots(Store& store) {
         require(store.find_by_cond_static(topic, slot, zone, rows) == 1U &&
                 rows.front().to_cdr_buffer() == expected, "stale split header after size change");
     }
+    // Populate both sides of the split snapshot, then check that a repeated
+    // call trades owned buffers back instead of allocating another payload.
+    const auto* const first = rows.front().payload.data();
+    require(store.find_by_cond_static(topic, slot, zone, rows) == 1U &&
+            rows.front().payload.data() != first, "split payload reused too early");
+    require(store.find_by_cond_static(topic, slot, zone, rows) == 1U &&
+            rows.front().payload.data() == first, "split payload not recycled");
     // Cross the bounded header cache and mix full frames and owned tails.
     for (std::int32_t i{0}; i < 260; ++i) {
         Sensor value = large;

@@ -155,8 +155,8 @@ int main(int argc, char** argv) try {
     out << "op,key_fields,cdr_bytes,rows,round,cycles,calls,ns\n";
 #endif
     out << std::fixed << std::setprecision(4);
-    constexpr std::array<std::size_t, 9U> sizes{
-        key_rows::baseSize, 256U, 4096U, 16384U, 32767U, 32768U, 32769U, 131072U, mib};
+    constexpr std::array<std::size_t, 12U> sizes{
+        key_rows::baseSize, 256U, 4095U, 4096U, 4097U, 8192U, 16384U, 32767U, 32768U, 32769U, 131072U, mib};
     for (std::size_t i{0U}; i < sizes.size(); ++i) {
         sweep<Keys4>(registry, out, round, sizes[(i + round - 1U) % sizes.size()]);
     }

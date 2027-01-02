@@ -41,6 +41,7 @@ public:
     struct Split final {
         std::size_t length;
         Results& headers;
+        std::size_t minimum{1024U};
         void separate(std::size_t index, const std::uint8_t*& source, std::size_t& size) const;
     };
 
@@ -116,6 +117,13 @@ private:
     };
     enum class State : std::uint8_t { Free, Tail, Live, Adding, Retiring };
     enum class Phase : std::uint8_t { Uninitialized, Clean, Staging, Published };
+
+    // Optional, process-local prefetch hints for long condition chains.
+    // Only page IDs observed under the domain lock, never mapped pointers.
+    using Trail = std::array<Id, 16U>;
+    std::vector<Trail> trails_{};
+    void prefetch(const Trail& trail) const;
+    void enableTrails();
 
     Mapping mapping_{};
     bool ready_{false};

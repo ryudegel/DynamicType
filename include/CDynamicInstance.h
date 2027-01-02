@@ -585,6 +585,7 @@ private:
     bool index_words(std::array<std::size_t, 4U>& conditions) const noexcept;
     void extract_key_into(std::vector<std::uint8_t>& out) const;
     // Only the store can offer an owned octet sequence for transfer.
+    static std::size_t fixed_octet_prefix(const TypeDescriptor* descriptor);
     std::size_t octet_prefix_size();
     bool from_snapshot(const std::uint8_t* prefix, std::size_t size,
                        std::vector<std::uint8_t>& bytes, CdrProfile profile);

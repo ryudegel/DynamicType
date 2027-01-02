@@ -273,11 +273,73 @@ void check_word_conditions() {
     }
 }
 
+void check_condition_chain() {
+    // Four interleaved groups collide in one of 16 buckets. Each row uses
+    // one page, starting at page 1, which is a non-match at the chain tail.
+    const Segment segment{segment_name()};
+    constexpr std::size_t bytes{16448U};
+    Table table;
+    table.open(segment.name, bytes);
+    const auto pages = table.available() / 248U;
+    for (std::uint8_t id = 0U; id < 16U; ++id) {
+        const auto group = static_cast<std::uint8_t>((id % 4U) * 16U);
+        const Conditions fields{Bytes{0U, 0U, 0U, group}, {}, {}, {}};
+        require(table.upsert("T", {id}, fields, 1U, {id}), "seed condition chain");
+    }
+    Results found;
+    const auto select = [&] { return table.select("T", 1U, {0U, 0U, 0U, 16U}, &found, nullptr); };
+    require(select() == 4U, "interleaved match count");
+    std::sort(found.begin(), found.end());
+    require(found == Results{{1U}, {5U}, {9U}, {13U}}, "interleaved match content");
+
+    // Damage a non-matching row. Skipping it without validating the mapped
+    // metadata would silently accept corruption after the last valid hit.
+    Mapping mapping;
+    mapping.open(segment.name, bytes);
+    constexpr std::size_t firstPage{64U + 7U * 16U * 4U};
+    const auto firstRow = firstPage + pages * 8U; // Revision 2 packs page headers first.
+    const auto reject = [&](std::size_t offset, std::uint32_t value, const char* reason) {
+        auto* const target = &mapping.data()[offset];
+        std::uint32_t saved{};
+        std::memcpy(&saved, target, sizeof(saved));
+        std::memcpy(target, &value, sizeof(value));
+        bool rejected = false;
+        try {
+            static_cast<void>(select());
+        } catch (const std::runtime_error&) {
+            rejected = true;
+        }
+        std::memcpy(target, &saved, sizeof(saved));
+        require(rejected, reason);
+    };
+    reject(firstPage + 1U, 0U, "zero extent length");
+    reject(firstRow + 12U, 0U, "missing condition slot");
+    reject(firstRow + 12U, 5U, "invalid condition count");
+    reject(firstRow + 16U, 1U, "schema in condition chain");
+    reject(firstRow + 20U, 0U, "empty stored topic");
+    reject(firstRow + 44U, UINT32_MAX, "overflowing payload length");
+    reject(firstRow + 52U, 16U, "incorrect condition bucket");
+    reject(firstRow + 88U, 1U, "cyclic condition link");
+    reject(firstRow + 88U, UINT32_MAX, "out-of-range condition link");
+    require(select() == 4U, "restored condition chain");
+
+    // A second mapping can invalidate a cached interior page while leaving
+    // the bucket head unchanged. Reuse the freed page in a different topic.
+    Table peer;
+    peer.open(segment.name, bytes);
+    require(peer.erase("T", Table::primary, {5U}) == 1U &&
+            peer.upsert("U", {5U}, {}, 0U, {99U}), "replace interior page");
+    require(select() == 3U, "cached page after peer replacement");
+    found.resize(3U);
+    std::sort(found.begin(), found.end());
+    require(found == Results{{1U}, {9U}, {13U}}, "returned an obsolete match");
+}
+
 void check_split_reads() {
     const Segment segment{segment_name()};
     Table table;
     table.open(segment.name, 131072U);
-    for (const auto size : {32767U, 32768U, 32769U}) {
+    for (const auto size : {4095U, 4096U, 4097U, 32767U, 32768U, 32769U}) {
         const auto record = patterned(size, 19U);
         require(table.upsert("T", {2U}, {}, 0U, record), "split insert");
         for (const auto requested : {0U, 52U, 256U, 257U}) {
@@ -286,7 +348,7 @@ void check_split_reads() {
             Bytes data;
             require(table.select("T", Table::primary, {2U}, nullptr, &data, &prefix) == 1U,
                     "split read");
-            const auto expected = (size >= 32768U && requested <= 256U) ? requested : 0U;
+            const auto expected = (size >= 4096U && requested <= 256U) ? requested : 0U;
             require(prefix.length == expected && data.size() == (size - expected) &&
                     std::equal(record.begin(), record.begin() + expected, prefix.bytes.begin()) &&
                     std::equal(record.begin() + expected, record.end(), data.begin()), "split boundary");
@@ -347,6 +409,17 @@ void check_versions() {
             std::equal(data.begin() + 256, data.end(), found.begin()), "legacy split read");
     require(reader.erase("T", Table::primary, {1U}) == 1U && reader.available() == initial &&
             std::memcmp(&mapping.data()[version], &legacy, sizeof(legacy)) == 0, "legacy release");
+    // 136 + 317 + 29 + 3 * 4 = 494. The fourth condition crosses the
+    // second 248-byte payload boundary, following a multi-page topic.
+    const std::string topic(317U, 'T');
+    const Bytes word{0U, 255U, 8U, 7U};
+    const Conditions fields{Bytes(4U, 1U), Bytes(4U, 2U), Bytes(4U, 3U), word};
+    require(reader.upsert(topic, Bytes(29U, 1U), fields, 4U, data), "legacy condition insert");
+    Results rows;
+    // The final bytes 7 and 28 hash to the same bucket in this 63-bucket arena.
+    require(reader.select(topic, 4U, word, &rows, nullptr) == 1U && rows[0] == data &&
+            reader.select(topic, 4U, {0U, 255U, 8U, 28U}, &rows, nullptr) == 0U,
+            "condition straddling legacy pages");
 }
 
 void write_row(Table& table, Rows& rows, const std::string& topic, const Bytes& key,
@@ -466,6 +539,7 @@ int main() {
         check_versions();
         check_update_collisions();
         check_word_conditions();
+        check_condition_chain();
         check_split_reads();
         check_large_chains();
         std::mt19937 random(seed);

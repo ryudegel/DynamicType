@@ -2590,34 +2590,6 @@ struct CDynamicInstance::Impl {
         return true;
     }
 
-    std::size_t fixed_octet_prefix() const {
-        if (!schema || (schema->category != TypeDescriptor::Category::STRUCT) ||
-            schema->members.empty() || (schema->resolved_members.size() != schema->members.size())) {
-            return 0U;
-        }
-        const auto& last = schema->resolved_members.back();
-        if ((last.kind != FieldKind::BYTE) || !last.is_sequence() || last.is_array() ||
-            schema->members.back().is_optional) {
-            return 0U;
-        }
-        constexpr auto base = CdrStream::ENCAPSULATION_HEADER_SIZE;
-        std::size_t offset{base};
-        for (std::size_t i{0U}; i < (schema->members.size() - 1U); ++i) {
-            const auto& member = schema->resolved_members.at(i);
-            if (schema->members.at(i).is_optional || member.is_array() || member.is_sequence() ||
-                (member.kind == FieldKind::STRING) || (member.kind == FieldKind::STRUCT) ||
-                (member.kind == FieldKind::UNION) || (member.kind == FieldKind::UNKNOWN) ||
-                (member.kind == FieldKind::TYPEDEF)) {
-                return 0U;
-            }
-            const auto width = primitive_byte_size(member.kind);
-            CdrStream::align_read(offset, width, base);
-            offset += width;
-        }
-        CdrStream::align_read(offset, sizeof(std::uint32_t), base);
-        return offset + sizeof(std::uint32_t);
-    }
-
     bool decode_words(const uint8_t* data, const std::size_t size, std::vector<uint8_t>* owned_tail) {
         auto offset = CdrStream::ENCAPSULATION_HEADER_SIZE;
         const auto prefix = offset + (fields_.size() * sizeof(uint32_t));
@@ -3786,10 +3758,38 @@ std::vector<uint8_t> CDynamicInstance::to_cdr_buffer(CdrProfile profile) const {
 size_t CDynamicInstance::calculate_cdr_size(CdrProfile profile) const {
     return impl_ ? impl_->calculate_cdr_size(profile) : 0U;
 }
+std::size_t CDynamicInstance::fixed_octet_prefix(const TypeDescriptor* const descriptor) {
+    if (!descriptor || (descriptor->category != TypeDescriptor::Category::STRUCT) ||
+        descriptor->members.empty() || (descriptor->resolved_members.size() != descriptor->members.size())) {
+        return 0U;
+    }
+    const auto& last = descriptor->resolved_members.back();
+    if ((last.kind != FieldKind::BYTE) || !last.is_sequence() || last.is_array() ||
+        descriptor->members.back().is_optional) {
+        return 0U;
+    }
+    constexpr auto base = CdrStream::ENCAPSULATION_HEADER_SIZE;
+    std::size_t offset{base};
+    for (std::size_t i{0U}; i < (descriptor->members.size() - 1U); ++i) {
+        const auto& member = descriptor->resolved_members.at(i);
+        if (descriptor->members.at(i).is_optional || member.is_array() || member.is_sequence() ||
+            (member.kind == FieldKind::STRING) || (member.kind == FieldKind::STRUCT) ||
+            (member.kind == FieldKind::UNION) || (member.kind == FieldKind::UNKNOWN) ||
+            (member.kind == FieldKind::TYPEDEF)) {
+            return 0U;
+        }
+        const auto width = Impl::primitive_byte_size(member.kind);
+        CdrStream::align_read(offset, width, base);
+        offset += width;
+    }
+    CdrStream::align_read(offset, sizeof(std::uint32_t), base);
+    return offset + sizeof(std::uint32_t);
+}
+
 std::size_t CDynamicInstance::octet_prefix_size() {
     if (!impl_) { return 0U; }
     if (!impl_->octet_prefix_) {
-        impl_->octet_prefix_ = impl_->fixed_octet_prefix();
+        impl_->octet_prefix_ = fixed_octet_prefix(impl_->schema);
     }
     return *impl_->octet_prefix_;
 }

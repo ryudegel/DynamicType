@@ -127,11 +127,58 @@ void run(const DSS::CTypeRegistry& registry, std::ostream& out, std::size_t roun
         }
     }
 }
+
+// Run separately so result lifetimes cannot affect the original CRUD sweep.
+// Check every hit in both modes before and after the timed queries.
+void outputTrial(const DSS::CTypeRegistry& registry, std::ostream& out, std::size_t round) {
+    constexpr std::array<std::size_t, 9U> frames{52U, 256U, 1024U, 2048U, 4096U,
+                                                 8192U, 16384U, 32768U, 65536U};
+    const auto groups = shuffled(count / groupSize);
+    for (std::size_t n{0U}; n < frames.size(); ++n) {
+        const auto bytes = frames.at((n + round - 1U) % frames.size());
+        Domain domain;
+        Store db{domain.id, 128U * mib, registry};
+        require(db.register_topic_type(topic, Keys4::dss_type_name()), "output fixture");
+        const Batch<Keys4> data{registry, false, bytes, Stage::reindex};
+        data.write(db, bytes);
+        require(db.count(topic) == count, "output fixture count");
+        const auto runs = (std::min)(std::size_t{512U}, (16U * mib) / (count * bytes));
+        for (const bool reuse : {round % 2U == 0U, round % 2U != 0U}) {
+            std::vector<Keys4> retained;
+            const auto query = [&](bool verify) {
+                for (const auto g : groups) {
+                    std::vector<Keys4> fresh;
+                    auto& rows = reuse ? retained : fresh;
+                    const auto zone = Keys4::make_cond_key_zone(static_cast<std::int32_t>(g));
+                    require(db.find_by_cond_static(topic, Keys4::COND_SLOT_zone, zone, rows) == groupSize &&
+                            rows.size() == groupSize, "output query count");
+                    if (verify) {
+                        for (std::size_t j{0U}; j < groupSize; ++j) {
+                            const auto expected = data.rows.at(g * groupSize + j).to_cdr_buffer();
+                            require(std::any_of(rows.begin(), rows.end(), [&](const auto& item) {
+                                return item.to_cdr_buffer() == expected;
+                            }), "output query contents");
+                        }
+                    }
+                }
+            };
+            query(true);
+            const auto ns = elapsed([&] {
+                for (std::size_t j{0U}; j < runs; ++j) { query(false); }
+            });
+            query(true);
+            const auto calls = runs * groups.size();
+            out << (reuse ? "reuse" : "fresh") << ',' << bytes << ',' << round << ','
+                << calls << ',' << ns / static_cast<double>(calls) << '\n';
+        }
+    }
+}
 } // namespace
 
 int main(int argc, char** argv) try {
     using namespace typed_bench;
-    require(argc == 4, "usage: small_crud Keys.idl output.csv ROUND");
+    const bool outputs = (argc == 5) && (std::string{argv[4]} == "--outputs");
+    require(argc == 4 || outputs, "usage: small_crud Keys.idl output.csv ROUND [--outputs]");
     const std::string arg{argv[3]};
     require(arg.size() == 1U && arg[0] >= '1' && arg[0] <= '5', "expected round 1..5");
     const auto round = static_cast<std::size_t>(arg[0] - '0');
@@ -140,6 +187,12 @@ int main(int argc, char** argv) try {
     std::ofstream out;
     out.exceptions(std::ios::failbit | std::ios::badbit);
     out.open(argv[2]);
+    if (outputs) {
+        out << "mode,cdr_bytes,round,calls,cond_find_ns\n" << std::fixed << std::setprecision(4);
+        outputTrial(registry, out, round);
+        out.close();
+        return 0;
+    }
     out << "api,key_fields,cdr_bytes,rows,round,cycles,insert_ns,update_ns,reindex_ns,"
            "key_find_ns,cond_find_ns,key_erase_ns\n" << std::fixed << std::setprecision(4);
     using Run = void (*)(const DSS::CTypeRegistry&, std::ostream&, std::size_t);

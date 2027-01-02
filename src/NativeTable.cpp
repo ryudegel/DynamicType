@@ -4,8 +4,12 @@
 #include <atomic>
 #include <cstring>
 #include <limits>
+#include <new>
 #include <stdexcept>
 #include <type_traits>
+#if defined(_MSC_VER) && defined(_M_X64)
+#include <xmmintrin.h>
+#endif
 
 #if defined(DSS_NATIVE_FAULT_TEST)
 #include <cstdlib>
@@ -40,6 +44,18 @@ struct Signature final {
     std::uint32_t granularity;
 };
 static_assert(sizeof(Signature) == 32U, "Unexpected segment header layout");
+
+void prefetchRead(const std::uint8_t* const bytes) noexcept
+{
+#if defined(_MSC_VER) && defined(_M_X64)
+    const void* const address{bytes};
+    _mm_prefetch(static_cast<const char*>(address), _MM_HINT_T0);
+#elif defined(__GNUC__) || defined(__clang__)
+    __builtin_prefetch(bytes);
+#else
+    static_cast<void>(bytes);
+#endif
+}
 
 // Test-only builds exercise both sides of the publication point. No hooks
 // or environment variable checks are compiled into the normal library.
@@ -588,7 +604,7 @@ bool Table::equal(Cursor& cursor, const Input input) const
 
 void Table::body(const Id page, const Row& row, Bytes& result, Prefix* const prefixOut) const
 {
-    constexpr std::size_t minimumSplit{32U * 1024U};
+    constexpr std::size_t minimumSplit{4U * 1024U};
     std::size_t size{row.lengths.at(bodyField)};
     const std::size_t total{length(row)};
     if ((prefixOut != nullptr) &&
@@ -598,9 +614,13 @@ void Table::body(const Id page, const Row& row, Bytes& result, Prefix* const pre
     }
     // Most records fit in one extent. Keep ownership local while avoiding
     // a page walk and the clear/reserve/insert sequence for each lookup.
-    if (((prefixOut == nullptr) || (prefixOut->length == 0U)) && (total <= capacity(page))) {
+    if (total <= capacity(page)) {
         const auto* const data{mapping_.data()};
         const auto end{payload(page) + total};
+        if ((prefixOut != nullptr) && (prefixOut->length != 0U)) {
+            static_cast<void>(std::memcpy(prefixOut->bytes.data(), &data[end - size], prefixOut->length));
+            size -= prefixOut->length;
+        }
         result.assign(&data[end - size], &data[end]);
         return;
     }
@@ -998,6 +1018,38 @@ bool Table::upsertInputs(const std::string& topic, Inputs& input, const std::siz
     return replace(old, row, input);
 }
 
+// A different process can modify or rebuild the chain between queries.
+// Hints only warm cache lines in this mapping. The reader must still follow
+// and validate every current link, even when the head page has not changed.
+void Table::prefetch(const Trail& trail) const
+{
+    const auto* const data{mapping_.data()};
+    for (std::size_t i{1U}; i < trail.size(); ++i) {
+        const Id page{trail.at(i)};
+        if ((page == 0U) || (page > pages_)) {
+            break;
+        }
+        const auto start{payload(page)};
+        prefetchRead(&data[address(page)]);
+        prefetchRead(&data[start]);
+        prefetchRead(&data[start + offsetof(Row, links)]);
+        prefetchRead(&data[start + sizeof(Row)]);
+    }
+}
+
+void Table::enableTrails()
+{
+    // Allocate only after seeing a long chain with non-matches. At most
+    // one 64-byte entry per 16 buckets, rounded up and capped at 512 KiB.
+    constexpr std::size_t limit{8192U};
+    const std::size_t slots{(buckets_ + 15U) / 16U};
+    try {
+        trails_.resize(std::min(slots, limit));
+    } catch (const std::bad_alloc&) {
+        // Prefetch is optional. Return the already collected results.
+    }
+}
+
 // Only called on a validated, single-extent row and a four-byte condition.
 // The pointer is consumed before select returns, under the same domain lock.
 const std::uint8_t* Table::wordBody(const Id page, const Row& row, const Query& request,
@@ -1026,13 +1078,13 @@ const std::uint8_t* Table::wordBody(const Id page, const Row& row, const Query& 
 void Table::Split::separate(const std::size_t index, const std::uint8_t*& source,
                             std::size_t& size) const
 {
-    constexpr std::size_t minFrame{1024U};
     constexpr std::size_t maxPrefix{256U};
     constexpr std::size_t maxHeaders{256U};
     if (index >= maxHeaders) {
         return;
     }
-    if ((source != nullptr) && (size >= minFrame) && (length > 0U) && (length <= maxPrefix)) {
+    if ((source != nullptr) && (size >= minimum) && (length < size) &&
+        (length > 0U) && (length <= maxPrefix)) {
         if (index >= headers.size()) {
             headers.resize(index + 1U);
         }
@@ -1054,10 +1106,20 @@ std::size_t Table::select(const std::string& topic, const std::size_t column, co
     const bool wordCondition{(many != nullptr) && (first == nullptr) &&
                              (column > primary) && (column < all) && (value.size() == sizeof(Id))};
     Id page{readId(bucketAddress(column, request.bucket))};
+    Trail* trail{nullptr};
+    if (wordCondition && (page != 0U) && !trails_.empty()) {
+        trail = &trails_.at(request.bucket % trails_.size());
+        if (trail->front() == page) {
+            prefetch(*trail);
+        }
+    }
     Id visited{0U};
     std::size_t count{0U};
     while (page != 0U) {
         require(visited < pages_);
+        if ((trail != nullptr) && (visited < trail->size())) {
+            trail->at(visited) = page;
+        }
         const Row row{readRow(page)};
         const std::uint8_t* source{nullptr};
         bool matched{false};
@@ -1093,6 +1155,13 @@ std::size_t Table::select(const std::string& topic, const std::size_t column, co
         }
         page = row.links.at(column).next;
         ++visited;
+    }
+    if (trail != nullptr) {
+        if (visited < trail->size()) {
+            trail->at(visited) = 0U;
+        }
+    } else if (wordCondition && (visited > 4U) && (visited > count)) {
+        enableTrails();
     }
     return count;
 }
