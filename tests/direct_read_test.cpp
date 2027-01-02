@@ -7,8 +7,11 @@
 #include <cstdint>
 #include <future>
 #include <iostream>
+#include <memory>
 #include <stdexcept>
 #include <string>
+#include <utility>
+#include <variant>
 #include <vector>
 
 namespace {
@@ -102,7 +105,7 @@ void check_conditions(const DSS::CTypeRegistry& registry, Profile profile) {
     Store store{domain.id, capacity, registry, profile};
     require(store.register_topic_type(topic, "Sensor"), "condition schema");
     const auto read = [&] { return store.find_by_cond(topic, "Sensor", "zone", 3); };
-    constexpr std::size_t splitThreshold{64U * 1024U};
+    constexpr std::size_t splitThreshold{16U * 1024U};
     Sensor row{1, 2, 3, 4, 5, Bytes(splitThreshold - 28U, 91U)};
     const auto initial = row.to_cdr_buffer();
     require(put(store, row, initial), "insert condition row");
@@ -136,6 +139,60 @@ void check_conditions(const DSS::CTypeRegistry& registry, Profile profile) {
     require(remaining.size() == 1U && remaining.front()->to_cdr_buffer(profile) == small,
             "malformed match hid valid result");
     require(keep.front()->to_cdr_buffer(profile) == initial, "retained result changed");
+}
+
+const std::uint8_t* payload_data(const Data& value) {
+    const DSS::FieldValue* field{nullptr};
+    require(value.try_get_raw_value("payload", field) && field, "payload field");
+    const auto* bytes = std::get_if<Bytes>(field);
+    require(bytes && !bytes->empty(), "payload bytes");
+    return bytes->data();
+}
+
+void check_condition_ownership(const char* idl, Profile profile) {
+    std::shared_ptr<Data> retained;
+    {
+        DSS::CTypeRegistry registry;
+        require(registry.load_idl_file(idl), "temporary registry");
+        Domain domain{profile};
+        Store writer{domain.id, capacity, registry, profile};
+        Store reader{domain.id, capacity, registry, profile};
+        require(reader.register_topic_type(topic, "Sensor"), "peer condition schema");
+        const auto read = [&] {
+            const auto hits = reader.find_by_cond(topic, "Sensor", "zone", 3);
+            require(hits.size() == 1U && hits.front(), "peer condition hit");
+            return hits.front();
+        };
+
+        Sensor row{1, 2, 3, 4, 5, Bytes(65536U, 91U)};
+        const auto first = row.to_cdr_buffer();
+        require(put(writer, row, first), "peer condition insert");
+        retained = read();
+        row.payload.assign(65536U, 43U);
+        const auto second = row.to_cdr_buffer();
+        require(put(writer, row, second), "peer condition overwrite");
+        auto current = read();
+        require(current->to_cdr_buffer(profile) == second &&
+                retained->to_cdr_buffer(profile) == first, "overwrote live result");
+
+        // Only the final owner may surrender its buffer, even on a different thread.
+        const auto* const buffer = payload_data(*current);
+        auto release = std::async(std::launch::async, [last = std::move(current)]() mutable {
+            last.reset();
+        });
+        release.get();
+        auto again = read();
+        require(payload_data(*again) == buffer && again->to_cdr_buffer(profile) == second,
+                "released condition buffer not reused");
+
+        Data moved{std::move(*again)};
+        again.reset();
+        require(put(writer, row, first) && read()->to_cdr_buffer(profile) == first &&
+                moved.to_cdr_buffer(profile) == second, "reused moved-out result");
+        require(retained->to_cdr_buffer(profile) == first, "changed retained condition result");
+    }
+    // The cache and borrowed registry no longer exist at final release.
+    retained.reset();
 }
 
 void check_layouts(Profile profile) {
@@ -223,6 +280,7 @@ int main(int argc, char** argv) try {
         check_fragmented(registry, profile);
         check_layouts(profile);
         check_conditions(registry, profile);
+        check_condition_ownership(argv[1], profile);
     }
     std::cout << "PASS direct and fragmented reads, rollback, replacement and ownership\n";
     return 0;

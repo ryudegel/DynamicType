@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <future>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -117,6 +118,13 @@ void check_schema(int domain, Store& store, const DSS::CTypeRegistry& registry) 
     require(!store.register_topic_schema_raw("Telemetry", type, hash, 1U, Sensor::COND_COUNT) &&
             !store.register_topic_schema_raw("Telemetry", type, hash, Sensor::KEY_COUNT, 1U),
             "conflicting raw counts");
+    for (const std::int32_t value : {(std::numeric_limits<std::int32_t>::min)(), -1, 0, 1,
+                                     (std::numeric_limits<std::int32_t>::max)()}) {
+        Sensor probe{};
+        probe.zone = value;
+        require(Sensor::make_cond_key_zone(value) == probe.extract_cond_slot_bytes(Sensor::COND_SLOT_zone),
+                "scalar condition key differs from serialized index");
+    }
     const Sensor sample{};
     const auto payload = sample.to_cdr_buffer();
     require(!store.upsert_raw("Telemetry", {}, {}, Sensor::COND_COUNT, payload) &&
@@ -339,6 +347,17 @@ void check_snapshots(Store& store, const DSS::CTypeRegistry& registry) {
             typed.front().to_cdr_buffer() == largeBytes, "static result reused stale entries");
     require(store.find_by_cond_static(topic, slot, Sensor::make_cond_key_zone(3), typed) == 0U &&
             typed.empty(), "static miss retained earlier rows");
+    // Consecutive fresh reads can reserve the next large snapshot. Keep
+    // the first result alive and mutate each later result independently.
+    std::vector<Sensor> held;
+    require(store.find_by_cond_static(topic, slot, inner, held) == 1U, "hold static payload");
+    for (std::size_t i{0U}; i < 3U; ++i) {
+        std::vector<Sensor> fresh;
+        require(store.find_by_cond_static(topic, slot, inner, fresh) == 1U &&
+                fresh.front().to_cdr_buffer() == largeBytes, "fresh large payload");
+        fresh.front().payload.front() = 0U;
+    }
+    require(held.front().to_cdr_buffer() == largeBytes, "aliased static payload");
     std::vector<Bytes> expected{a.to_cdr_buffer(), b.to_cdr_buffer()};
     const auto count = store.for_each_raw_cdr_by_cond_slot(topic, slot, outer,
         [&](const std::uint8_t* data, std::size_t length) {

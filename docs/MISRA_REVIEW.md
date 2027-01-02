@@ -16,6 +16,8 @@ C++17 프로젝트에 맞춰 MISRA C++:2023을 목표로 정했습니다. 이 �
 
 P5의 `NativeTable.cpp`는 프로세스 내부에 기록한 페이지 번호의 범위를 확인한 뒤 CPU에 미리 읽기를 요청합니다. MSVC x64의 `_mm_prefetch`가 요구하는 `const char*` 변환은 `prefetchRead`에 한정하고 `const void*`를 거칩니다. GCC와 Clang은 `__builtin_prefetch`를 사용합니다. 지원하지 않는 컴파일러에서는 요청을 생략합니다. 컴파일러 확장과 포인터 변환은 정식 편차 검토 대상입니다.
 
+[P5 Linux Release 검사](https://github.com/ryudegel/DynamicType/actions/runs/53234120659)의 두 진단에 대해 P6에서 `Table::Split::length`에 기본값을 지정하고, 동적 조건 조회의 원본 포인터는 `std::exchange`로 소유권 이전과 동시에 비웁니다. 검사 항목과 오류 처리 설정은 유지했습니다. 새 대형 갱신은 두 연속 영역의 경계와 겹침을 검사하고 게시 전에 새 본문을 완성합니다. 동적 결과 해제 시에는 약한 참조로 프로세스 내부 버퍼의 유효성을 확인합니다. 빌드에 사용한 GCC의 엄격한 경고 검사와 별도로 Linux Release의 clang-tidy 결과를 확인해야 합니다.
+
 ## 규칙을 기준으로 수정한 부분
 
 번호 링크는 공개된 규칙 설명입니다. 표는 확인한 소스와 조치의 범위를 나타냅니다. 같은 규칙이 프로젝트 전체에서 해결됐다는 판정은 보류합니다.

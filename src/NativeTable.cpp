@@ -26,6 +26,7 @@ constexpr std::size_t freeCount{8U};
 constexpr std::size_t smallHead{12U};
 constexpr std::uint32_t largeRun{64U};
 constexpr std::size_t smallRowLimit{4096U};
+constexpr std::size_t largeBody{16U * 1024U};
 constexpr std::size_t signatureOffset{16U};
 constexpr std::size_t headerSize{64U};
 constexpr std::uint32_t hashSeed{5381U};
@@ -514,6 +515,20 @@ void Table::addIndexes(const Id page, Row& row, const Id oldPage)
                 writeLinks(head, next);
             }
             row.links.at(i) = Link{0U, head};
+            // Extend learned condition trails on insert. A collision in the
+            // local hint table only discards hints, never a live link.
+            if (!trails_.empty() && (i > primary) && (i < all) &&
+                (row.lengths.at(keyField + i) == sizeof(Id))) {
+                auto& trail{trails_.at(row.buckets.at(i) % trails_.size())};
+                if ((head != 0U) && (trail.front() == head)) {
+                    static_cast<void>(std::memmove(&trail.at(1U), trail.data(),
+                                                   (trail.size() - 1U) * sizeof(Id)));
+                } else {
+                    trail.at(1U) = head;
+                    trail.at(2U) = 0U;
+                }
+                trail.front() = page;
+            }
             writeId(location, page);
         }
     }
@@ -839,6 +854,61 @@ bool Table::schema(const std::string& topic, Schema& out)
     return row.schemaHash != 0U;
 }
 
+// Both records occupy one contiguous run. The primary lookup and
+// updateBody have compared the topic, key and every condition byte.
+bool Table::replaceLargeBody(const Id page, const Row& row, const Input body, const Id pages)
+{
+    const Id spare{readId(freeHead)};
+    if ((spare == 0U) || (span(spare) < pages)) {
+        return false;
+    }
+    require((pages >= largeRun) && (body.binary != nullptr) &&
+            (((spare + span(spare)) <= page) || ((page + pages) <= spare)));
+    phase(Phase::Staging);
+    std::size_t remaining{pages};
+    const Id added{allocate(remaining)};
+    require((added == spare) && (remaining == 0U));
+    auto* const data{mapping_.data()};
+    const auto start{payload(page)};
+    const auto where{payload(added)};
+    const auto header{length(row) - body.size};
+    static_cast<void>(std::memcpy(&data[where], &data[start], header));
+
+    // A recycled extent may already contain unchanged blocks. Check every
+    // byte we skip. Use a single copy for long streams or dense changes.
+    auto* const dest{&data[where + header]};
+    constexpr std::size_t block{4096U};
+    constexpr std::size_t compareLimit{128U * 1024U};
+    bool changed{false};
+    for (std::size_t pos{0U}; pos < body.size; pos += block) {
+        const auto chunk{std::min(body.size - pos, block)};
+        if ((body.size <= compareLimit) && (std::memcmp(&dest[pos], &body.binary[pos], chunk) == 0)) {
+            changed = false;
+        } else if (changed || (body.size > compareLimit)) {
+            static_cast<void>(std::memcpy(&dest[pos], &body.binary[pos], body.size - pos));
+            break;
+        } else {
+            static_cast<void>(std::memcpy(&dest[pos], &body.binary[pos], chunk));
+            changed = true;
+        }
+#if defined(DSS_NATIVE_FAULT_TEST)
+        interruptAt("copy");
+#endif
+    }
+    mark(added, State::Adding);
+    mark(page, State::Retiring);
+    writeId(start + offsetof(Row, retiredNext), 0U);
+    for (std::size_t i{primary}; i <= row.conditionCount; ++i) {
+        redirect(page, row, i, added);
+#if defined(DSS_NATIVE_FAULT_TEST)
+        interruptAt("redirect");
+#endif
+    }
+    redirect(page, row, all, added);
+    commit(added, page);
+    return true;
+}
+
 bool Table::updateBody(const Id page, const Row& row, const Inputs& input,
                        const std::size_t count, const Input body)
 {
@@ -864,6 +934,9 @@ bool Table::updateBody(const Id page, const Row& row, const Inputs& input,
         offset += value.size;
     }
     require(offset == end);
+    if (body.size >= largeBody) {
+        return replaceLargeBody(page, row, body, pages);
+    }
     // Borrow a whole contiguous extent under the domain lock. Neither free
     // list head nor the free count changes. Fail over to copy-on-write if
     // the reserve is fragmented. Large keys also use ordinary replacement.
@@ -998,7 +1071,7 @@ bool Table::upsertInputs(const std::string& topic, Inputs& input, const std::siz
     }
     const Id primaryBucket{hashPart(topicHash, key) % buckets_};
     const Id old{find({name, key, primary, primaryBucket}, found)};
-    if ((old != 0U) && packed_ && (body.size <= 2048U)) {
+    if ((old != 0U) && packed_ && ((body.size <= 2048U) || (body.size >= largeBody))) {
         if (updateBody(old, found, input, count, body)) {
             return true;
         }

@@ -191,6 +191,49 @@ void check_large_chains() {
             "large and small page reclamation");
 }
 
+void check_large_updates() {
+    const Segment segment{segment_name()};
+    Table writer;
+    Table peer;
+    writer.open(segment.name, 2U * 1024U * 1024U);
+    peer.open(segment.name, 2U * 1024U * 1024U);
+    const auto initial = writer.available();
+    const Conditions fields{Bytes{1U}, Bytes{2U}, Bytes{3U}, Bytes{4U}};
+    const Bytes key{1U};
+    for (const auto size : {16383U, 16384U, 65539U, 131072U, 131073U}) {
+        auto record = patterned(size, 71U);
+        const auto alternate = patterned(size, 92U);
+        require(writer.upsert("T", {0U}, fields, 4U, {0U}) &&
+                writer.upsert("T", key, fields, 4U, record) &&
+                writer.upsert("T", {2U}, fields, 4U, {2U}), "large group");
+        const auto spare = peer.available();
+        const auto update = [&](const Bytes& expected) {
+            Bytes found;
+            require(writer.upsert("T", key, fields, 4U, expected) &&
+                    peer.select("T", Table::primary, key, nullptr, &found) == 1U &&
+                    found == expected && peer.available() == spare, "large update bytes");
+            for (std::size_t i{0U}; i < fields.size(); ++i) {
+                require(peer.select("T", i + 1U, fields.at(i), nullptr, nullptr) == 3U,
+                        "large update index");
+            }
+        };
+        update(alternate);
+        update(record);
+        for (const auto pos : {0U, 4095U, 4096U, 8193U, size - 1U}) {
+            record.at(pos) ^= 0xFFU;
+            update(alternate);
+            update(record);
+        }
+        auto moved = fields;
+        moved.back() = {5U};
+        require(writer.upsert("T", key, moved, 4U, alternate) &&
+                peer.select("T", 4U, fields.back(), nullptr, nullptr) == 2U &&
+                peer.select("T", 4U, moved.back(), nullptr, nullptr) == 1U, "changed index");
+        require(peer.erase("T", 1U, fields.front()) == 3U && writer.available() == initial,
+                "large group reclamation");
+    }
+}
+
 void check_update_collisions() {
     // The 5600 B arena has five buckets per column. These one-byte keys
     // and both values of slot 1 collide in the revision 1/2 hash.
@@ -333,6 +376,23 @@ void check_condition_chain() {
     found.resize(3U);
     std::sort(found.begin(), found.end());
     require(found == Results{{1U}, {9U}, {13U}}, "returned an obsolete match");
+
+    // Insert through the reader after the peer changed the chain. This
+    // fills the hint entry before the peer replaces its head.
+    const Conditions hit{Bytes{0U, 0U, 0U, 16U}, {}, {}, {}};
+    const Conditions miss{Bytes{0U, 0U, 0U, 32U}, {}, {}, {}};
+    require(table.upsert("T", {16U}, hit, 1U, {16U}) &&
+            table.upsert("T", {17U}, miss, 1U, {17U}), "extend learned chain");
+    require(select() == 4U, "local insertion after peer update");
+    found.resize(4U);
+    std::sort(found.begin(), found.end());
+    require(found == Results{{1U}, {9U}, {13U}, {16U}}, "wrong extended chain");
+    require(peer.erase("T", Table::primary, {17U}) == 1U &&
+            table.upsert("T", {18U}, hit, 1U, {18U}), "replace learned head");
+    require(select() == 5U, "stale head after local insertion");
+    found.resize(5U);
+    std::sort(found.begin(), found.end());
+    require(found == Results{{1U}, {9U}, {13U}, {16U}, {18U}}, "wrong rebuilt chain");
 }
 
 void check_split_reads() {
@@ -537,6 +597,7 @@ int main() {
         check_open_guards();
         check_lifetime();
         check_versions();
+        check_large_updates();
         check_update_collisions();
         check_word_conditions();
         check_condition_chain();

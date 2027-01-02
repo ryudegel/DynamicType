@@ -3794,6 +3794,17 @@ std::size_t CDynamicInstance::octet_prefix_size() {
     return *impl_->octet_prefix_;
 }
 
+// Only used on final release. The application can move out of the
+// sample or replace its data. Never consult the borrowed registry here.
+void CDynamicInstance::release_snapshot(std::vector<std::uint8_t>& bytes) noexcept {
+    if (impl_ && !impl_->fields_.empty()) {
+        auto* const tail = std::get_if<std::vector<std::uint8_t>>(&impl_->fields_.back());
+        if (tail != nullptr) {
+            bytes.swap(*tail);
+        }
+    }
+}
+
 bool CDynamicInstance::from_snapshot(const std::uint8_t* prefix, const std::size_t size,
                                      std::vector<std::uint8_t>& bytes, const CdrProfile profile) {
     if (size == 0U) { return from_cdr_buffer(bytes, profile); }

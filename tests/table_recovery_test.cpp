@@ -24,6 +24,8 @@ using DSS::CShmRobustMutex;
 constexpr std::size_t capacity{256U * 1024U};
 const Bytes small(2048U, 63U);
 const Bytes replacement(2048U, 72U);
+const Bytes large(65536U, 51U);
+const Bytes nextLarge(65536U, 10U);
 const Bytes good(65000U, 12U);
 const Bytes changed(70001U, 17U);
 const Conditions oldIndex{Bytes{1U}, Bytes{5U}, {}, {}};
@@ -48,13 +50,16 @@ struct Names final {
 
 [[noreturn]] void child_work(const std::string& segment, const char* phase, bool erase)
 {
-    Table::setTestInterruption(phase);
+    const bool copy{std::string{phase}.compare(0U, 6U, "large-") == 0};
+    Table::setTestInterruption(copy ? &phase[6] : phase);
     CShmRobustMutex mutex{segment + "_mtx"};
     const CShmRobustLockGuard held{mutex};
     Table t;
     t.open(segment, capacity);
     if (std::string{phase}.compare(0U, 5U, "undo-") == 0) {
         static_cast<void>(t.upsert("small", Bytes{0U}, oldIndex, 2U, replacement));
+    } else if (copy) {
+        static_cast<void>(t.upsert("large", Bytes{0U}, oldIndex, 2U, nextLarge));
     } else if (erase) {
         static_cast<void>(t.erase("data", 2U, Bytes{5U}));
     } else {
@@ -132,6 +137,43 @@ void checkBodyUpdate(const char* program, const Names& names, Table& table,
                 table.available() == initial, "body update reclamation");
     }
 }
+
+void checkLargeUpdate(const char* program)
+{
+    for (const auto* const stage : {"large-copy", "large-redirect", "large-before",
+                                    "large-after", "large-release"}) {
+        // Each case needs two contiguous runs, independent of how an
+        // older writer split the free list in the fragmentation tests.
+        const Names names{"dss_crash_" + std::to_string(CShmRobustMutex::current_pid()) + "_" + stage};
+        CShmRobustMutex mutex{names.mutex};
+        Table table{};
+        std::size_t initial{0U};
+        std::size_t remaining{0U};
+        {
+            const CShmRobustLockGuard lock{mutex};
+            table.open(names.segment, capacity);
+            initial = table.available();
+            require(table.upsert("large", {0U}, oldIndex, 2U, large), "large insert");
+            require(table.upsert("large", {1U}, oldIndex, 2U, small), "index neighbour");
+            remaining = table.available();
+        }
+        interrupt(program, names, stage, false);
+        const CShmRobustLockGuard lock{mutex};
+        require(lock.recovered(), "large update owner death");
+        const bool committed = (std::string{stage} == "large-after") ||
+                               (std::string{stage} == "large-release");
+        Bytes data;
+        require(table.select("large", Table::primary, {0U}, nullptr, &data) == 1U &&
+                data == (committed ? nextLarge : large), "torn large payload");
+        require(table.select("large", Table::primary, {1U}, nullptr, &data) == 1U &&
+                data == small, "damaged neighbour");
+        require(table.select("large", 1U, oldIndex[0], nullptr, nullptr) == 2U &&
+                table.select("large", 2U, oldIndex[1], nullptr, nullptr) == 2U &&
+                table.available() == remaining, "large indexes or pages");
+        require(table.erase("large", 1U, oldIndex.front()) == 2U &&
+                table.available() == initial, "large update reclamation");
+    }
+}
 } // namespace
 
 int main(int argc, char* argv[]) try {
@@ -188,7 +230,8 @@ int main(int argc, char* argv[]) try {
         require(table.select("data", Table::all, {}, nullptr, nullptr) == 0U, "committed erase");
     }
     checkBodyUpdate(argv[0], names, table, mutex, initial);
-    std::cout << "PASS  17 interrupted transactions/recoveries, no torn reads or page loss\n";
+    checkLargeUpdate(argv[0]);
+    std::cout << "PASS  22 interrupted transactions/recoveries, no torn reads or page loss\n";
 } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';
     return 1;

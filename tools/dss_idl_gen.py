@@ -2165,10 +2165,16 @@ class CppCodeGenerator:
         for cm in cond_members:
             cm_type = self._member_cpp_type(cm, include_optional=False)
             lines.append(f"    static std::vector<uint8_t> make_cond_key_{safe_ident(cm.name)}(const {cm_type}& val) {{")
-            lines.append("        std::vector<uint8_t> buf;")
-            lines.append("        buf.reserve(32);")
-            lines.append("        const size_t base_offset = 0; static_cast<void>(base_offset);")
-            lines.extend(self._emit_field_cdr(cm, "val", "write", "        ", handle_optional=False))
+            # A standalone 32-bit index starts at offset zero; write_prim
+            # would append exactly these same four bytes without alignment.
+            if cm.kind in ("INT32", "UINT32") and cm_type in ("int32_t", "uint32_t"):
+                lines.append("        std::vector<uint8_t> buf(sizeof(val));")
+                lines.append("        static_cast<void>(std::memcpy(buf.data(), &val, sizeof(val)));")
+            else:
+                lines.append("        std::vector<uint8_t> buf;")
+                lines.append("        buf.reserve(32);")
+                lines.append("        const size_t base_offset = 0; static_cast<void>(base_offset);")
+                lines.extend(self._emit_field_cdr(cm, "val", "write", "        ", handle_optional=False))
             lines.append("        return buf;")
             lines.append("    }")
 

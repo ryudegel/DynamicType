@@ -5,6 +5,8 @@
 
 #include <atomic>
 #include <limits>
+#include <new>
+#include <optional>
 #include <stdexcept>
 #include <unordered_map>
 #include <utility>
@@ -44,13 +46,14 @@ bool describe(const CTypeRegistry& registry, const TypeDescriptor& type, Schema&
 // One process-local scratch area per store. Its capacity is bounded after
 // each read. No shared-memory pointer escapes the domain lock.
 struct ReadBuffers final {
+    static constexpr std::size_t maxRows{256U};
     Bytes key{};
     Bytes first{};
+    Table::Prefix prefix{};
     Results rows{};
     Results headers{};
     void trim(const bool usedRows) noexcept
     {
-        constexpr std::size_t maxRows{256U};
         constexpr std::size_t maxBytes{4U * 1024U * 1024U};
         if (key.capacity() > 2048U) {
             Bytes{}.swap(key);
@@ -79,6 +82,7 @@ struct ReadBuffers final {
 struct ReadCache final {
     std::atomic_flag busy = ATOMIC_FLAG_INIT;
     ReadBuffers buffers{};
+    std::size_t previousTail{0U};
 };
 
 // A concurrent reader or re-entrant callback gets private scratch immediately.
@@ -86,7 +90,8 @@ struct ReadCache final {
 class ReadLease final {
 public:
     explicit ReadLease(const std::shared_ptr<ReadCache>& cache) noexcept
-        : cache_{cache->busy.test_and_set(std::memory_order_acquire) ? nullptr : cache}
+        : cache_{cache->busy.test_and_set(std::memory_order_acquire) ? nullptr : cache},
+          buffers_{(cache_ == nullptr) ? local_.emplace() : cache_->buffers}
     {
     }
     ReadLease(const ReadLease&) = delete;
@@ -102,28 +107,56 @@ public:
 
     Bytes& key() noexcept
     {
-        return (cache_ == nullptr) ? local_.key : cache_->buffers.key;
+        return buffers_.key;
     }
 
     Bytes& first() noexcept
     {
-        return (cache_ == nullptr) ? local_.first : cache_->buffers.first;
+        return buffers_.first;
+    }
+
+    Table::Prefix& prefix() noexcept
+    {
+        return buffers_.prefix;
     }
 
     Results& headers() noexcept
     {
-        return (cache_ == nullptr) ? local_.headers : cache_->buffers.headers;
+        return buffers_.headers;
     }
 
     Results& rows() noexcept
     {
         usedRows_ = true;
-        return (cache_ == nullptr) ? local_.rows : cache_->buffers.rows;
+        return buffers_.rows;
+    }
+
+    // A fresh static result takes ownership of its large payloads. On
+    // repeated sizes, replenish just the first empty slot outside the lock,
+    // before the caller frees the batch. Never retain a second copy.
+    void prepareNext(const std::size_t size) noexcept
+    {
+        if ((cache_ == nullptr) || (size < (16U * 1024U)) || (size > (1024U * 1024U))) {
+            return;
+        }
+        auto& data{buffers_.rows};
+        if (data.empty() || (data.capacity() > ReadBuffers::maxRows) || (data.front().capacity() != 0U)) {
+            return;
+        }
+        const auto previous{std::exchange(cache_->previousTail, size)};
+        if (previous == size) {
+            try {
+                data.front().reserve(size);
+            } catch (const std::bad_alloc&) {
+                // This read already succeeded. The next one can allocate on demand.
+            }
+        }
     }
 private:
     bool usedRows_{false};
     const std::shared_ptr<ReadCache> cache_;
-    ReadBuffers local_{};
+    std::optional<ReadBuffers> local_{};
+    ReadBuffers& buffers_;
 };
 } // namespace
 
@@ -197,15 +230,43 @@ struct DssDomainShmStore::Impl final {
                types->freeze_type(descriptor->fq_name);
     }
 
+    // The returned object may outlive its store or be used on another
+    // thread. Wait for the last owner before returning a large byte buffer.
+    // A busy or expired cache simply loses the opportunity for reuse.
+    struct SnapshotResult final {
+        CDynamicInstance item;
+        const std::weak_ptr<ReadCache> cache;
+        const std::size_t index;
+
+        SnapshotResult(CDynamicInstance&& source, const std::shared_ptr<ReadCache>& pool,
+                       const std::size_t position) noexcept
+            : item{std::move(source)}, cache{pool}, index{position} {}
+        SnapshotResult(const SnapshotResult&) = delete;
+        SnapshotResult& operator=(const SnapshotResult&) = delete;
+
+        ~SnapshotResult() noexcept
+        {
+            const auto pool{cache.lock()};
+            if (pool != nullptr) {
+                ReadLease lease{pool};
+                auto& rows{lease.rows()};
+                if ((index < rows.size()) && (rows[index].capacity() == 0U)) {
+                    item.release_snapshot(rows[index]);
+                }
+            }
+        }
+    };
+
     Instances collect(const std::string& topic, const std::string& type,
                       const std::size_t column, const Bytes& target)
     {
         ReadLease lease{cache};
         auto& snapshot{lease.rows()};
-        // Small result sets benefit from retaining the snapshot buffers.
-        // Transferring them to fresh instances forces new allocations on
-        // the next query. Reserve that trade-off for large payloads.
-        Table::Split split{0U, lease.headers(), 64U * 1024U};
+        // For small payloads copying costs less than tracking final release.
+        // Limit recycling to a few rows per query because every return must
+        // recheck the shared scratch budget.
+        constexpr std::size_t recycleLimit{16U};
+        Table::Split split{0U, lease.headers(), 16U * 1024U};
         std::size_t count{0U};
         {
             const CShmRobustLockGuard guard{mutex};
@@ -233,13 +294,17 @@ struct DssDomainShmStore::Impl final {
             }
             if (prototype != nullptr) {
                 auto value = ((split.length != 0U) && ((i + 1U) < count))
-                    ? std::make_shared<CDynamicInstance>(*prototype) : std::move(prototype);
+                    ? std::make_shared<CDynamicInstance>(*prototype) : std::exchange(prototype, nullptr);
                 const auto* const head{((split.length != 0U) && (i < split.headers.size()))
                                            ? &split.headers.at(i) : nullptr};
                 const bool valid{(head != nullptr) && !head->empty()
                                      ? value->from_snapshot(head->data(), head->size(), bytes, profile)
                                      : value->from_cdr_buffer(bytes, profile)};
                 if (valid) {
+                    if ((head != nullptr) && !head->empty() && (i < recycleLimit)) {
+                        auto owner = std::make_shared<SnapshotResult>(std::move(*value), cache, i);
+                        value = std::shared_ptr<CDynamicInstance>{owner, &owner->item};
+                    }
                     values.push_back(std::move(value));
                 }
             }
@@ -459,7 +524,7 @@ bool DssDomainShmStore::find_by_key(const std::string& topic, const CDynamicInst
 {
     ReadLease lease{impl_->cache};
     auto& bytes{lease.first()};
-    Table::Prefix header{};
+    auto& header{lease.prefix()};
     header.length = out.octet_prefix_size();
     {
         const CShmRobustLockGuard guard{impl_->mutex};
@@ -540,7 +605,9 @@ void DssDomainShmStore::visit_static_rows(const std::string& topic, const std::s
         count = impl_->table.select(topic, slot + 1U, key, &rows, nullptr, nullptr, &split);
     }
     if (count > 0U) {
+        const auto firstSize{rows.front().size()};
         visit(rows, split.headers, count);
+        lease.prepareNext(firstSize);
     }
 }
 

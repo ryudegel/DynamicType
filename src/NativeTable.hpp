@@ -39,7 +39,7 @@ public:
 
     // A header is present only when the matching result holds an owned tail.
     struct Split final {
-        std::size_t length;
+        std::size_t length{0U};
         Results& headers;
         std::size_t minimum{1024U};
         void separate(std::size_t index, const std::uint8_t*& source, std::size_t& size) const;
@@ -173,6 +173,7 @@ private:
     Id find(const Query& request, Row& found) const;
     Id stage(const Row& row, const Inputs& input);
     bool upsertInputs(const std::string& topic, Inputs& input, std::size_t count, const Schema* committed);
+    bool replaceLargeBody(Id page, const Row& row, Input body, Id pages);
     bool updateBody(Id page, const Row& row, const Inputs& input, std::size_t count, Input body);
     bool replace(Id oldPage, Row& row, const Inputs& input);
     void retire(Id page, const Row& row, Id previous);
