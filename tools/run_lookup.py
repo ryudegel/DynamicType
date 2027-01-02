@@ -43,7 +43,7 @@ def read_trial(path: Path, backend: str, traced: bool, trial: int) -> dict:
                 raise ValueError(f"Unexpected or duplicate scenario, trial or workload in {where}")
             remaining.remove(case)
             present = {"schema_ns": api == "dynamic",
-                       "copy_ns": backend == "native" or (api == "static" and op == "key"),
+                       "copy_ns": backend != "boost" or (api == "static" and op == "key"),
                        "create_ns": api == "dynamic" and op == "cond",
                        "append_ns": op == "cond"}
             values = []
@@ -70,17 +70,18 @@ def read_trial(path: Path, backend: str, traced: bool, trial: int) -> dict:
 
 
 def measure(roots: dict, output: Path) -> dict:
-    if len(set(roots.values())) != 2:
+    if len(set(roots.values())) != len(roots):
         raise ValueError("Separate build trees are required")
     if len({(root / "Keys.hpp").read_bytes() for root in roots.values()}) != 1:
         raise ValueError("Different generated Keys headers")
     samples = {(backend, *case): [] for backend in roots for case in CASES}
-    jobs = [(backend, traced) for traced in (False, True) for backend in roots]
+    names = tuple(roots)
     with TemporaryDirectory(dir=output) as temp:
         for r in range(ROUNDS):
-            # Reverse paired rounds and swap traced and clean pairs. Each
-            # executable occupies each position once in the first four rounds.
-            order = jobs if (r // 2) % 2 == 0 else jobs[2:] + jobs[:2]
+            # Reverse paired rounds, swap clean/traced groups and rotate triples.
+            shift = r // 2 if len(names) > 2 else 0
+            modes = (False, True) if (r // 2) % 2 == 0 else (True, False)
+            order = [(name, traced) for traced in modes for name in names[shift:] + names[:shift]]
             parts = {}
             for backend, traced in order if r % 2 == 0 else reversed(order):
                 name = "lookup_trace" if traced else "lookup"
@@ -113,7 +114,7 @@ def save(samples: dict, output: Path) -> dict:
     return medians
 
 
-def markdown(results: dict) -> str:
+def markdown(results: dict, with_p3: bool = False) -> str:
     lines = [
         "## P0 공유메모리 검색 구간별 비교",
         "",
@@ -136,6 +137,23 @@ def markdown(results: dict) -> str:
         "잠금 유지 시간은 잠금 내부 구간과 겹칩니다. 구간별 중앙값의 합은 전체 중앙값과 다를 수 있습니다.",
         "‘—’는 해당 구간이 없음을 뜻합니다. 전체 구간과 정적 타입 결과는 lookup.csv에 있습니다.",
     ])
+    if with_p3:
+        lines.extend([
+            "",
+            "### 정적 조건 검색 · CDR 256 B · 4건 반환",
+            "",
+            "비계측 전체 시간과 별도로 계측한 인덱스 및 복사 시간을 µs/호출로 표시합니다.",
+            "",
+            "| 저장 건수 | 키 필드 수 | Boost | P3 | 현재 | 인덱스 P3 / 현재 | 복사 P3 / 현재 |",
+            "| ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ])
+        for count in (10000, 100000):
+            for k in WIDTHS:
+                rows = [results[b, "static", "cond", k, 256, count] for b in ("boost", "p3", "native")]
+                wall = " | ".join(f"{row['wall_ns'] / 1000:.4f}" for row in rows)
+                phases = [" / ".join(f"{row[col] / 1000:.4f}" for row in rows[1:])
+                          for col in ("index_ns", "copy_ns")]
+                lines.append(f"| {count:,} | {k} | {wall} | {' | '.join(phases)} |")
     return "\n".join(lines) + "\n"
 
 
@@ -143,8 +161,10 @@ if __name__ == "__main__":
     parser = ArgumentParser(description=__doc__)
     for arg in ("boost", "native", "output"):
         parser.add_argument(arg, type=Path)
+    parser.add_argument("--p3", type=Path, help="Optional P3 native build")
     args = parser.parse_args()
     args.output.mkdir(exist_ok=True, parents=True)
-    data = measure({"boost": args.boost.resolve(), "native": args.native.resolve()}, args.output.resolve())
+    roots = {b: getattr(args, b).resolve() for b in ("boost", "p3", "native") if getattr(args, b)}
+    data = measure(roots, args.output.resolve())
     report = save(data, args.output)
-    (args.output / "lookup.md").write_text(markdown(report), encoding="utf-8")
+    (args.output / "lookup.md").write_text(markdown(report, bool(args.p3)), encoding="utf-8")

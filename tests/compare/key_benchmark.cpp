@@ -52,7 +52,8 @@ void checkIdentity(Store& db, const DSS::CTypeRegistry& registry) {
 }
 
 template<class Row>
-void run(const DSS::CTypeRegistry& registry, std::ostream& output, bool smoke, int round) {
+void run(const DSS::CTypeRegistry& registry, std::ostream& output, bool smoke, int round,
+         const Order& sizes) {
     Domain domain;
     Store store{domain.id, (smoke ? 8U : 128U) * mib, registry};
     require(store.register_topic_type(topic, Row::dss_type_name()), "register key fixture");
@@ -60,6 +61,14 @@ void run(const DSS::CTypeRegistry& registry, std::ostream& output, bool smoke, i
     const auto measure = [&](const char* sweep, std::size_t bytes, std::size_t count) {
         benchmark(makeRow<Row>, store, registry, output, sweep, bytes, count, smoke, round, true);
     };
+    // Keep the same mapping, verification cycle and static-then-dynamic order
+    // as the full sweep. Repeated sizes are separate samples in this process.
+    if (!sizes.empty()) {
+        for (const auto size : sizes) {
+            measure("order", size, 32U);
+        }
+        return;
+    }
     measure("size", baseSize, 32U);
     for (std::size_t size = 64U; size <= mib; size *= 2U) {
         if (!smoke || size == 256U || size == 65536U) {
@@ -74,12 +83,18 @@ void run(const DSS::CTypeRegistry& registry, std::ostream& output, bool smoke, i
 
 int main(int argc, char** argv) {
     try {
-        require(argc == 5, "usage: keys Keys.idl <results.csv|--smoke> <round> <fields>");
+        require(argc >= 5, "usage: keys Keys.idl <results.csv|--smoke> <round> <fields> [52|53|64 ...]");
         const bool smoke = std::string{argv[2]} == "--smoke";
         const std::string arg{argv[3]};
         require(arg.size() == 1U && arg[0] >= '1' && arg[0] <= '5', "expected round 1..5");
         const int round = arg[0] - '0';
         const std::string width{argv[4]};
+        Order sizes;
+        for (int i = 5; i < argc; ++i) {
+            const std::string size{argv[i]};
+            require(size == "52" || size == "53" || size == "64", "unexpected diagnostic size");
+            sizes.push_back(std::stoul(size));
+        }
         DSS::CTypeRegistry registry;
         require(registry.load_idl_file(argv[1]), "load key IDL");
         std::ofstream output;
@@ -90,11 +105,11 @@ int main(int argc, char** argv) {
                       "cond_find_ns,key_erase_ns,cond_erase_ns,used_bytes\n"
                    << std::fixed << std::setprecision(3);
         }
-        if (width == "1") { run<Keys1>(registry, output, smoke, round); }
-        else if (width == "2") { run<Keys2>(registry, output, smoke, round); }
-        else if (width == "3") { run<Keys3>(registry, output, smoke, round); }
-        else if (width == "4") { run<Keys4>(registry, output, smoke, round); }
-        else if (width == "8") { run<Keys8>(registry, output, smoke, round); }
+        if (width == "1") { run<Keys1>(registry, output, smoke, round, sizes); }
+        else if (width == "2") { run<Keys2>(registry, output, smoke, round, sizes); }
+        else if (width == "3") { run<Keys3>(registry, output, smoke, round, sizes); }
+        else if (width == "4") { run<Keys4>(registry, output, smoke, round, sizes); }
+        else if (width == "8") { run<Keys8>(registry, output, smoke, round, sizes); }
         else { throw std::runtime_error("unexpected key count"); }
         if (!smoke) { output.close(); }
         return 0;

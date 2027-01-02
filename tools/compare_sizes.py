@@ -99,19 +99,40 @@ def markdown(reference: dict, native: dict, backend: str) -> str:
     return "\n".join(lines) + "\n"
 
 
+def sensor_summary(reports: dict) -> str:
+    lines = [
+        "## Sensor 2 KiB · 정적 타입 32건 삽입 후 조회",
+        "",
+        f"같은 러너에서 {ROUNDS}회 측정한 호출당 평균의 중앙값입니다. 조건 검색은 4건을 반환합니다.",
+        "",
+        "| 구현 | 삽입 (µs) | 키 검색 (µs) | 조건 검색 (µs) |",
+        "| --- | ---: | ---: | ---: |",
+    ]
+    for name, label in (("boost", "Boost"), ("p3", "P3"), ("native", "현재")):
+        times = reports[name]["size", "static", 2048, 32][1:4]
+        values = " | ".join(f"{ns / 1000:.4f}" for ns in times)
+        lines.append(f"| {label} | {values} |")
+    return "\n".join(lines) + "\n\n"
+
+
 def main() -> None:
     parser = ArgumentParser(description=__doc__)
     for name in ("boost", "native", "comparison", "markdown"):
         parser.add_argument(name, type=Path)
     parser.add_argument("--previous", type=Path, help="Optional pre-optimization native samples")
+    parser.add_argument("--p3", type=Path, help="Optional P3 native samples")
     args = parser.parse_args()
     baselines = ("boost", "previous") if args.previous else ("boost",)
     try:
         reports = {name: summarize(getattr(args, name), name) for name in (*baselines, "native")}
+        if args.p3:
+            reports["p3"] = summarize(args.p3, "p3")
         write_comparison(args.comparison, KEY, reports)
     except (ValueError, csv.Error) as error:
         parser.error(str(error))
     text = "\n".join(markdown(reports[name], reports["native"], name) for name in baselines)
+    if args.p3:
+        text = sensor_summary(reports) + text
     args.markdown.write_text(text, encoding="utf-8")
     for line in args.comparison.read_text(encoding="utf-8").splitlines():
         print(f"DSS_COMPARE,{line}")

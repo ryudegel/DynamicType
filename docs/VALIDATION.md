@@ -1,5 +1,16 @@
 # 검증 결과와 재현 절차
 
+## P3 이후 조회 성능 비교
+
+Windows와 Ubuntu 각각에서 같은 작업 안의 수치를 비교합니다. Boost 기준은 `8cb26cde`, P3 기준은 `a8e02d90`입니다. 각 구현을 별도 디렉터리에 빌드하고 동일한 IDL로 생성한 헤더와 동일한 시험 코드를 사용합니다. 실행 순서를 바꿔 5회 측정한 뒤 회차별 평균의 중앙값을 비교합니다. Actions 성공 여부와 Boost 성능 목표 달성 여부는 별도로 확인합니다.
+
+| Actions 작업 | 확인할 자료 | 해석 |
+|---|---|---|
+| P3 small CRUD | `key-order.csv`, `key-order-raw.csv` | 키 필드 수별로 52→64→52, 64→52, 53→52, 52→53 B를 각각 새 프로세스에서 실행합니다. 52 B는 빈 시퀀스, 53 B는 1바이트입니다. 같은 크기를 다른 순번에서 비교하고 첫 순번에서 크기별 차이를 확인합니다. 검증 예열 후 첫 측정도 포함합니다. |
+| P3 small CRUD | `small-crud.csv` | 32건의 삽입, 본문 갱신, 조건값 변경, 갱신 후 조회와 삭제를 정적·동적 타입별로 비교합니다. |
+| P0 lookup | `lookup.csv` | 256 B를 1만·10만 건 저장하고 조건당 4건을 반환합니다. 전체 시간은 비계측 `wall_ns`로 비교합니다. 별도 실행의 `index_ns`와 `copy_ns`로 병목을 확인합니다. 잠금 유지 시간은 두 구간과 겹칩니다. |
+| Boost vs native | `comparison.csv`, `keys.csv` | 삽입 직후 Sensor 2 KiB 조건 검색은 `comparison.csv`의 size, static, 2048, 32 행을 사용합니다. `keys.csv`는 기존 Boost와 현재 버전의 전체 크기 시험입니다. |
+
 ## Windows 및 Linux Actions
 
 [브랜치별 실행 기록](https://github.com/ryudegel/DynamicType/actions/workflows/native-shm-ipc.yml)에서 대상 커밋의 결과를 확인할 수 있습니다. [첫 Windows 성공 실행](https://github.com/ryudegel/DynamicType/actions/runs/53116662683)은 MSVC 19.44 x64 Release의 CTest 6개와 `verify_all_rules`를 통과했습니다. Linux Release 및 Linux Debug의 ASan, UBSan 및 누수 검사도 통과했습니다.

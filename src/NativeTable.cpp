@@ -998,19 +998,76 @@ bool Table::upsertInputs(const std::string& topic, Inputs& input, const std::siz
     return replace(old, row, input);
 }
 
+// Only called on a validated, single-extent row and a four-byte condition.
+// The pointer is consumed before select returns, under the same domain lock.
+const std::uint8_t* Table::wordBody(const Id page, const Row& row, const Query& request,
+                                    const std::size_t total) const
+{
+    require((state(page) == State::Live) && indexed(row, request.column) &&
+            (row.buckets.at(request.column) == request.bucket));
+    const auto field{keyField + request.column};
+    if ((row.lengths.at(topicField) != request.topic.size) ||
+        (row.lengths.at(field) != sizeof(Id))) {
+        return nullptr;
+    }
+    auto offset{sizeof(Row) + request.topic.size};
+    for (std::size_t i{keyField}; i < field; ++i) {
+        offset += row.lengths.at(i);
+    }
+    // Reject colliding values before comparing the full topic.
+    const auto* const data{&mapping_.data()[payload(page)]};
+    if ((std::memcmp(&data[offset], request.value.binary, sizeof(Id)) != 0) ||
+        (std::memcmp(&data[sizeof(Row)], request.topic.text, request.topic.size) != 0)) {
+        return nullptr;
+    }
+    return &data[total - row.lengths.at(bodyField)];
+}
+
+void Table::Split::separate(const std::size_t index, const std::uint8_t*& source,
+                            std::size_t& size) const
+{
+    constexpr std::size_t minFrame{1024U};
+    constexpr std::size_t maxPrefix{256U};
+    constexpr std::size_t maxHeaders{256U};
+    if (index >= maxHeaders) {
+        return;
+    }
+    if ((source != nullptr) && (size >= minFrame) && (length > 0U) && (length <= maxPrefix)) {
+        if (index >= headers.size()) {
+            headers.resize(index + 1U);
+        }
+        headers.at(index).assign(source, &source[length]);
+        source = &source[length];
+        size -= length;
+    } else if (index < headers.size()) {
+        // Never pair a short or fragmented frame with an earlier header.
+        headers.at(index).clear();
+    }
+}
+
 std::size_t Table::select(const std::string& topic, const std::size_t column, const Bytes& value,
-                          Results* const many, Bytes* const first, Prefix* const prefixOut)
+                          Results* const many, Bytes* const first, Prefix* const prefixOut, Split* const split)
 {
     recover();
     require(column <= all);
     const Query request{query(topic, column, view(value))};
+    const bool wordCondition{(many != nullptr) && (first == nullptr) &&
+                             (column > primary) && (column < all) && (value.size() == sizeof(Id))};
     Id page{readId(bucketAddress(column, request.bucket))};
     Id visited{0U};
     std::size_t count{0U};
     while (page != 0U) {
         require(visited < pages_);
         const Row row{readRow(page)};
-        if (matches(page, row, request)) {
+        const std::uint8_t* source{nullptr};
+        bool matched{false};
+        if (wordCondition && (length(row) <= capacity(page))) {
+            source = wordBody(page, row, request, length(row));
+            matched = (source != nullptr);
+        } else {
+            matched = matches(page, row, request);
+        }
+        if (matched) {
             ++count;
             if (first != nullptr) {
                 body(page, row, *first, prefixOut);
@@ -1020,7 +1077,18 @@ std::size_t Table::select(const std::string& topic, const std::size_t column, co
                 if (count > many->size()) {
                     static_cast<void>(many->emplace_back());
                 }
-                body(page, row, many->at(count - 1U));
+                auto& out{many->at(count - 1U)};
+                std::size_t size{row.lengths.at(bodyField)};
+                if (split != nullptr) {
+                    split->separate(count - 1U, source, size);
+                }
+                if (source == nullptr) {
+                    body(page, row, out);
+                } else if ((size != 0U) && (size == out.size())) {
+                    static_cast<void>(std::memcpy(out.data(), source, size));
+                } else {
+                    out.assign(source, &source[size]);
+                }
             }
         }
         page = row.links.at(column).next;

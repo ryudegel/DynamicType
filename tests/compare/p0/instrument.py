@@ -26,6 +26,14 @@ def client_header(text):
     text = part(text, ">> find_by_cond(", "return find_by_cond_slot(",
                 lambda s: timed(s, Encode="build_cond_key_for_type(fq_type_name, cond_field_name, target_value, slot)"))
     fast = "detail::decode_record(" in text
+    if fast:
+        text = part(text, "bool find_by_key_static(", "bool erase_by_key_static(",
+                    lambda s: timed(s, Encode="key_probe.dss_key_into(key)",
+                                    Decode="out_obj.dss_read_indexed(bytes.data(), bytes.size())"))
+        text = part(text, "size_t find_by_cond_static(", "size_t for_each_by_cond_static(",
+                    lambda s: timed(s, Decode="item.dss_take_indexed(headers.at(i), bytes)"))
+        text = part(text, "size_t find_by_cond_static(", "size_t for_each_by_cond_static(",
+                    lambda s: timed(s, Decode="item.dss_read_indexed(bytes.data(), bytes.size())"))
     primary = ("detail::decode_record(out_obj, raw_cdr.data(), raw_cdr.size())" if fast
                else "out_obj.from_cdr_buffer(raw_cdr.data(), raw_cdr.size())")
     text = part(text, "bool find_by_key_static(", "bool erase_by_key_static(",
@@ -85,7 +93,9 @@ def native_store(text):
                      Decode="out.from_snapshot(header.bytes.data(), header.length, bytes, impl_->profile)")
 
     text = part(text, "bool DssDomainShmStore::find_by_key(", "std::shared_ptr<CDynamicInstance> DssDomainShmStore::find_by_key(", key)
-    return part(text, "DssDomainShmStore::for_each_raw_cdr_by_cond_slot(",
+    text = part(text, "void DssDomainShmStore::visit_static_rows(",
+                "std::size_t DssDomainShmStore::visit_condition_rows(", guard)
+    return part(text, "std::size_t DssDomainShmStore::visit_condition_rows(",
                 "DssDomainShmStore::find_first_raw_cdr_by_cond_slot(", guard)
 
 

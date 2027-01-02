@@ -37,6 +37,13 @@ public:
         std::array<std::uint8_t, 256U> bytes{};
     };
 
+    // A header is present only when the matching result holds an owned tail.
+    struct Split final {
+        std::size_t length;
+        Results& headers;
+        void separate(std::size_t index, const std::uint8_t*& source, std::size_t& size) const;
+    };
+
     Table() noexcept = default;
     Table(const Table&) = delete;
     Table(Table&&) = delete;
@@ -58,7 +65,7 @@ public:
     // The first returned-count entries of many are valid. Existing entries
     // are reusable buffers, so the vector can remain larger after a shorter read.
     std::size_t select(const std::string& topic, std::size_t column, const Bytes& value,
-                       Results* many, Bytes* first, Prefix* prefixOut = nullptr);
+                       Results* many, Bytes* first, Prefix* prefixOut = nullptr, Split* split = nullptr);
     std::size_t erase(const std::string& topic, std::size_t column, const Bytes& value);
     std::size_t available();
 
@@ -152,6 +159,8 @@ private:
     std::size_t readable(Cursor& cursor) const;
     bool equal(Cursor& cursor, Input input) const;
     void body(Id page, const Row& row, Bytes& out, Prefix* prefixOut = nullptr) const;
+    const std::uint8_t* wordBody(Id page, const Row& row, const Query& request,
+                                 std::size_t total) const;
     bool matches(Id page, const Row& row, const Query& request) const;
     Id find(const Query& request, Row& found) const;
     Id stage(const Row& row, const Inputs& input);

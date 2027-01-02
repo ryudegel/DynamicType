@@ -2039,13 +2039,22 @@ class CppCodeGenerator:
         # One allocation for the CDR including index bytes. The fixed
         # offsets are wire positions, never offsets into the C++ object.
         lines = [
+            f"    static constexpr size_t dss_prefix_size = {size}U;",
+            "    void dss_key_into(std::vector<uint8_t>& bytes) const {",
+            "        bytes.resize(KEY_COUNT * 4U);",
+        ]
+        for i, m in enumerate(td.members[:-1]):
+            if m.is_key:
+                lines.append(f"        static_cast<void>(std::memcpy(&bytes[{4*i}U], &this->{safe_ident(m.name)}, 4U));")
+        lines.extend([
+            "    }",
             "    std::vector<uint8_t> dss_indexed_frame() const {",
             f"        const auto count = ::DSS::StaticCdr::checked_length({payload}.size());",
             "        std::vector<uint8_t> frame;",
             f"        frame.reserve({size}U + {payload}.size());",
             "        ::DSS::StaticCdr::write_header(frame);",
             f"        frame.resize({size}U);",
-        ]
+        ])
         for i, m in enumerate(td.members[:-1]):
             lines.append(f"        static_cast<void>(std::memcpy(&frame[{4*i+4}U], &this->{safe_ident(m.name)}, 4U));")
         lines.extend([
@@ -2053,21 +2062,36 @@ class CppCodeGenerator:
             f"        frame.insert(frame.end(), {payload}.begin(), {payload}.end());",
             "        return frame;",
             "    }",
-            "    bool dss_read_indexed(const uint8_t* data, size_t size) {",
-            "        size_t offset{0U};",
-            "        if (!::DSS::StaticCdr::verify_and_skip_header(data, size, offset)) { return false; }",
-            f"        if (size < {size}U) {{ return false; }}",
-            "        uint32_t count{0U};",
-            f"        static_cast<void>(std::memcpy(&count, &data[{size-4}U], 4U));",
-            f"        if (count > (size - {size}U)) {{ return false; }}",
         ])
-        for i, m in enumerate(td.members[:-1]):
-            lines.append(f"        static_cast<void>(std::memcpy(&this->{safe_ident(m.name)}, &data[{4*i+4}U], 4U));")
-        lines.extend([
-            f"        {payload}.assign(&data[{size}U], &data[{size}U + static_cast<size_t>(count)]);",
-            "        return true;",
-            "    }",
-        ])
+        # Keep the contiguous decoder available to older store headers. The
+        # split form validates the same fixed fields before taking ownership.
+        for split in (False, True):
+            if split:
+                lines.extend([
+                    "    bool dss_take_indexed(const std::vector<uint8_t>& header, std::vector<uint8_t>& tail) {",
+                    "        const auto* const data = header.data();",
+                    "        const auto size = header.size();",
+                ])
+            else:
+                lines.append("    bool dss_read_indexed(const uint8_t* data, size_t size) {")
+            check = "!=" if split else "<"
+            available = "tail.size()" if split else f"(size - {size}U)"
+            lines.extend([
+                "        size_t offset{0U};",
+                "        if (!::DSS::StaticCdr::verify_and_skip_header(data, size, offset)) { return false; }",
+                f"        if (size {check} {size}U) {{ return false; }}",
+                "        uint32_t count{0U};",
+                f"        static_cast<void>(std::memcpy(&count, &data[{size-4}U], 4U));",
+                f"        if (count > {available}) {{ return false; }}",
+            ])
+            for i, m in enumerate(td.members[:-1]):
+                lines.append(f"        static_cast<void>(std::memcpy(&this->{safe_ident(m.name)}, &data[{4*i+4}U], 4U));")
+            if split:
+                lines.append("        tail.resize(count);")
+                lines.append(f"        {payload}.swap(tail);")
+            else:
+                lines.append(f"        {payload}.assign(&data[{size}U], &data[{size}U + static_cast<size_t>(count)]);")
+            lines.extend(["        return true;", "    }"])
         return lines
 
     def _emit_struct(self, td: TypeDesc) -> List[str]:
@@ -2115,7 +2139,8 @@ class CppCodeGenerator:
             prefix += 1
         keys = [i for i, m in enumerate(td.members) if m.is_key]
         conds = [i for i, m in enumerate(td.members) if m.is_cond]
-        extensions = {"DssIndexOwner", "dss_condition_words", "dss_indexed_frame", "dss_read_indexed"}
+        extensions = {"DssIndexOwner", "dss_condition_words", "dss_indexed_frame", "dss_read_indexed",
+                      "dss_prefix_size", "dss_key_into", "dss_take_indexed"}
         occupied = {sname, *(safe_ident(m.name) for m in td.members)}
         if (not extensions.intersection(occupied)
                 and keys and keys == list(range(len(keys))) and len(keys) <= prefix

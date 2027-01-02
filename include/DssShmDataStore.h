@@ -48,6 +48,16 @@ struct IndexedFrame<T, std::void_t<decltype(std::declval<const T&>().dss_indexed
                                    decltype(std::declval<T&>().dss_read_indexed(nullptr, 0U))>>
     : WordIndexes<T> {};
 
+template<typename T, typename = void>
+struct SplitFrame : std::false_type {};
+
+template<typename T>
+struct SplitFrame<T, std::void_t<decltype(T::dss_prefix_size),
+        decltype(std::declval<const T&>().dss_key_into(std::declval<std::vector<uint8_t>&>())),
+        decltype(std::declval<T&>().dss_take_indexed(std::declval<const std::vector<uint8_t>&>(),
+                                                   std::declval<std::vector<uint8_t>&>()))>>
+    : IndexedFrame<T> {};
+
 template<typename T>
 std::vector<uint8_t> encode_record(const T& value) {
     if constexpr (IndexedFrame<T>::value) {
@@ -312,6 +322,13 @@ public:
     template <typename StaticT>
     bool find_by_key_static(const std::string& topic_name, const StaticT& key_probe, StaticT& out_obj) {
         if (detail::StaticProfile<StaticT>::value != profile()) { return false; }
+        if constexpr (detail::SplitFrame<StaticT>::value) {
+            return read_indexed_key(topic_name,
+                [&key_probe](std::vector<uint8_t>& key) { key_probe.dss_key_into(key); },
+                [&out_obj](const std::vector<uint8_t>& bytes) {
+                    return out_obj.dss_read_indexed(bytes.data(), bytes.size());
+                });
+        }
         std::vector<uint8_t> raw_cdr;
         if (!get_raw_cdr_by_key(topic_name, key_probe.extract_composite_key_bytes(), raw_cdr)) {
             return false;
@@ -334,17 +351,29 @@ public:
     {
         out_list.clear();
         if (detail::StaticProfile<StaticT>::value != profile()) { return 0U; }
-        static_cast<void>(visit_condition_rows(topic_name, cond_slot, cond_key_bytes,
-            [&out_list](const std::vector<std::vector<uint8_t>>& rows, size_t count) {
+        size_t prefix{0U};
+        if constexpr (detail::SplitFrame<StaticT>::value) {
+            prefix = StaticT::dss_prefix_size;
+        }
+        visit_static_rows(topic_name, cond_slot, cond_key_bytes, prefix,
+            [&out_list](RawRows& rows, const RawRows& headers, size_t count) {
                 out_list.reserve(count);
                 for (size_t i{0U}; i < count; ++i) {
-                    const auto& bytes{rows.at(i)};
+                    auto& bytes{rows.at(i)};
                     StaticT item{};
-                    if (detail::decode_record(item, bytes.data(), bytes.size())) {
+                    bool valid{false};
+                    if constexpr (detail::SplitFrame<StaticT>::value) {
+                        valid = (i < headers.size()) && (!headers.at(i).empty())
+                            ? item.dss_take_indexed(headers.at(i), bytes)
+                            : item.dss_read_indexed(bytes.data(), bytes.size());
+                    } else {
+                        valid = detail::decode_record(item, bytes.data(), bytes.size());
+                    }
+                    if (valid) {
                         out_list.push_back(std::move(item));
                     }
                 }
-            }));
+            });
         return out_list.size();
     }
 
@@ -392,6 +421,13 @@ private:
     bool upsert_words(const std::string& topic, const std::vector<uint8_t>& frame,
                       std::size_t keys, const std::array<std::size_t, MAX_COND_FIELDS>& conditions,
                       std::size_t count);
+
+    using RawRows = std::vector<std::vector<uint8_t>>;
+    bool read_indexed_key(const std::string& topic,
+                          const std::function<void(std::vector<uint8_t>&)>& encode,
+                          const std::function<bool(const std::vector<uint8_t>&)>& decode);
+    void visit_static_rows(const std::string& topic, std::size_t slot, const std::vector<uint8_t>& key,
+                           std::size_t prefix, const std::function<void(RawRows&, const RawRows&, std::size_t)>& visit);
 
     using RowVisitor = std::function<void(const std::vector<std::vector<uint8_t>>&, std::size_t)>;
     std::size_t visit_condition_rows(const std::string& topic, std::size_t slot,

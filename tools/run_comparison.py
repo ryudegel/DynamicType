@@ -60,8 +60,7 @@ def paired(dirs: dict, output: Path) -> None:
         part = Path(temp) / "round.csv"
         names = list(dirs)
         for trial in range(1, ROUNDS + 1):
-            # Reverse each pair of trials. With three builds also rotate
-            # pairs, so each build runs first, second and third at least once.
+            # Reverse each pair of trials. Rotate between pairs for 3+ builds.
             offset = ((trial - 1) // 2) % len(names) if len(names) > 2 else 0
             order = names[offset:] + names[:offset]
             # Each invocation starts with a fresh domain, registration and warmup.
@@ -87,10 +86,13 @@ if __name__ == "__main__":
     parser.add_argument("native", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--previous", type=Path, help="Optional pre-optimization native build")
+    parser.add_argument("--p3", type=Path, help="Optional P3 native build")
     args = parser.parse_args()
     roots = {"boost": args.boost.resolve(), "native": args.native.resolve()}
     if args.previous:
         roots["previous"] = args.previous.resolve()
+    if args.p3:
+        roots["p3"] = args.p3.resolve()
     if len(set(roots.values())) != len(roots):
         parser.error("Separate build trees are required")
     args.output.mkdir(exist_ok=True, parents=True)

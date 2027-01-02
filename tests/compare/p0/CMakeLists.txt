@@ -9,7 +9,11 @@ set(source "${root}")
 set(instrument "${CMAKE_CURRENT_SOURCE_DIR}/instrument.py")
 if(DSS_P1_SOURCE)
     set(source "${DSS_P1_SOURCE}")
-    # Use the injection sites that belong to the pinned pre-P2 store.
+elseif(DSS_P3_SOURCE)
+    set(source "${DSS_P3_SOURCE}")
+endif()
+if(DSS_P1_SOURCE OR DSS_P3_SOURCE)
+    # Use the injection sites that belong to the pinned store.
     set(instrument "${source}/tests/compare/p0/instrument.py")
 endif()
 set(backend native)

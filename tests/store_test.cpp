@@ -34,6 +34,8 @@ static_assert(Sensor::KEY_COUNT == 2U && Sensor::COND_COUNT == 2U);
 struct DerivedSensor : Sensor {};
 static_assert(DSS::detail::WordIndexes<Sensor>::value);
 static_assert(!DSS::detail::WordIndexes<DerivedSensor>::value);
+static_assert(DSS::detail::SplitFrame<Sensor>::value);
+static_assert(!DSS::detail::SplitFrame<DerivedSensor>::value);
 
 void require(bool result, const char* message) {
     if (!result) {
@@ -66,6 +68,27 @@ void check_index_bytes(Store& store) {
     const auto shortFrame = empty.to_cdr_buffer();
     require(copy.dss_read_indexed(shortFrame.data(), shortFrame.size()) &&
             copy.to_cdr_buffer() == shortFrame, "empty indexed sequence");
+    Bytes encoded(77U, 0xabU);
+    original.dss_key_into(encoded);
+    require(encoded == original.extract_composite_key_bytes(), "reused key differs from normal key");
+    Bytes header(frame.begin(), frame.begin() + Sensor::dss_prefix_size);
+    Bytes tail(frame.begin() + Sensor::dss_prefix_size, frame.end());
+    const auto* const owned = tail.data();
+    const auto reject = [&](const Bytes& prefix) {
+        require(!copy.dss_take_indexed(prefix, tail) && copy.to_cdr_buffer() == shortFrame &&
+                tail == original.payload && tail.data() == owned, "invalid split changed destination or tail");
+    };
+    auto bad = header;
+    bad.pop_back();
+    reject(bad);
+    bad = header;
+    bad[1] = 0U;
+    reject(bad);
+    bad = header;
+    bad.back() = 1U;
+    reject(bad);
+    require(copy.dss_take_indexed(header, tail) && copy.payload.data() == owned &&
+            copy.to_cdr_buffer() == frame, "split read failed to transfer the snapshot");
     DSS::CTypeRegistry types;
     require(types.load_idl_string(
         "@annotation cond {}; struct Probe { @key long a; long value; @key long b; @cond long zone; };"),
@@ -243,7 +266,51 @@ void check_hash_refresh() {
             registry.compute_type_hash("Envelope") != resolved, "cached a stale dependency");
 }
 
+void check_static_snapshots(Store& store) {
+    const std::string topic{"SplitRows"};
+    const auto slot = Sensor::COND_SLOT_zone;
+    const auto zone = Sensor::make_cond_key_zone(7);
+    const Sensor large{-1, 0, 7, 3, 9, Bytes(2020U, 0xaaU)};
+    Sensor probe{large};
+    std::vector<Sensor> rows;
+    for (const auto size : {2048U, 28U, 1023U, 1024U, 65539U, 53U, 2048U}) {
+        probe.payload.assign(size - Sensor::dss_prefix_size, 0x12U);
+        const auto expected = probe.to_cdr_buffer();
+        require(store.upsert_static(topic, probe) == expected, "indexed snapshot seed");
+        probe.payload.clear();
+        require(store.find_by_key_static(topic, probe, probe) && probe.to_cdr_buffer() == expected,
+                "aliased indexed probe");
+        require(store.find_by_cond_static(topic, slot, zone, rows) == 1U &&
+                rows.front().to_cdr_buffer() == expected, "stale split header after size change");
+    }
+    // Cross the bounded header cache and mix full frames and owned tails.
+    for (std::int32_t i{0}; i < 260; ++i) {
+        Sensor value = large;
+        value.sensor_id = i;
+        if ((i % 3) == 1) { value.payload.clear(); }
+        require(store.upsert_static(topic, value) == value.to_cdr_buffer(), "many static rows");
+    }
+    auto malformed = large.to_cdr_buffer();
+    malformed[24U] = 255U;
+    Conditions index{zone, Sensor::make_cond_key_state(large.state), {}, {}};
+    require(store.upsert_raw(topic, large.extract_composite_key_bytes(), index, 2U, malformed),
+            "malformed row");
+    const auto before = probe.to_cdr_buffer();
+    require(!store.find_by_key_static(topic, probe, probe) && probe.to_cdr_buffer() == before,
+            "malformed key read changed probe");
+    require(store.find_by_cond_static(topic, slot, zone, rows) == 259U &&
+            store.erase_by_cond_slot(topic, slot, zone) == 260U, "malformed condition row");
+    std::sort(rows.begin(), rows.end(), [](const Sensor& a, const Sensor& b) { return a.sensor_id < b.sensor_id; });
+    for (std::size_t i{0U}; i < rows.size(); ++i) {
+        Sensor expected = large;
+        expected.sensor_id = static_cast<std::int32_t>(i + 1U);
+        if ((expected.sensor_id % 3) == 1) { expected.payload.clear(); }
+        require(rows[i].to_cdr_buffer() == expected.to_cdr_buffer(), "snapshot ownership after erase");
+    }
+}
+
 void check_snapshots(Store& store, const DSS::CTypeRegistry& registry) {
+    check_static_snapshots(store);
     const std::string topic{"Snapshots"};
     const auto slot = Sensor::COND_SLOT_zone;
     const auto outer = Sensor::make_cond_key_zone(1);

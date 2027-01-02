@@ -136,6 +136,13 @@ jobs:
           ref: 37dca4c65420514661451af39af20e66c5962413
           path: p2
           persist-credentials: false
+      - name: Check out the P3 baseline for same-runner comparisons
+        if: matrix.suite == 'Boost vs native' || matrix.suite == 'P0 lookup' || matrix.suite == 'P3 small CRUD'
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: a8e02d9066da0927f260c8b210ffd3b6cdcc2290
+          path: p3
+          persist-credentials: false
       - name: Verify and unpack Boost headers for the baseline only
         shell: bash
         run: |
@@ -145,7 +152,7 @@ jobs:
             "https://archives.boost.io/release/1.87.0/source/$archive" -o "$archive"
           echo "f55c340aa49763b1925ccf02b2e83f35fdcf634c9d5164a2acb87540173c741d  $archive" | sha256sum --check
           tar -xzf "$archive" boost_1_87_0/boost
-      - name: Build three isolated libraries with identical benchmark clients
+      - name: Build four isolated libraries with identical benchmark clients
         if: matrix.suite == 'Boost vs native'
         shell: bash
         run: |
@@ -154,20 +161,22 @@ jobs:
           if [[ "$RUNNER_OS" == Windows ]]; then opts+=(-G "Visual Studio 17 2022" -A x64); fi
           cmake -S tests/compare -B build/boost "${opts[@]}" -DDSS_REFERENCE_SOURCE=reference -DDSS_REFERENCE_HEADERS=boost_1_87_0
           cmake -S tests/compare -B build/previous "${opts[@]}" -DDSS_PREVIOUS_SOURCE=previous
+          cmake -S tests/compare -B build/p3 "${opts[@]}" -DDSS_P3_SOURCE=p3
           cmake -S tests/compare -B build/native "${opts[@]}"
           cmake --build build/boost --config Release --parallel 2
           cmake --build build/previous --config Release --parallel 2
+          cmake --build build/p3 --config Release --target typed replay --parallel 2
           cmake --build build/native --config Release --parallel 2
       - name: Verify binary replay and alternate five rounds of typed operations
         if: matrix.suite == 'Boost vs native'
         shell: bash
         run: |
           set -euo pipefail
-          python tools/run_comparison.py build/boost build/native results --previous build/previous
-          python tools/compare_sizes.py results/boost-raw.csv results/native-raw.csv results/comparison.csv results/comparison.md --previous results/previous-raw.csv
+          python tools/run_comparison.py build/boost build/native results --previous build/previous --p3 build/p3
+          python tools/compare_sizes.py results/boost-raw.csv results/native-raw.csv results/comparison.csv results/comparison.md --previous results/previous-raw.csv --p3 results/p3-raw.csv
           cat results/comparison.md >> "$GITHUB_STEP_SUMMARY"
           cat results/replay.txt >> "$GITHUB_STEP_SUMMARY"
-          for backend in boost native previous; do
+          for backend in boost native previous p3; do
             awk -v name="$backend" '{sub(/\r$/,""); print "DSS_PAIR_RAW," name "," $0}' "results/$backend-raw.csv"
           done
       - name: Compare one to eight key fields at equal CDR sizes
@@ -181,7 +190,7 @@ jobs:
           for backend in boost native; do
             awk -v name="$backend" '{sub(/\r$/,""); print "DSS_KEYS_RAW," name "," $0}' "results/$backend-keys-raw.csv"
           done
-      - name: Save all three results and replay status
+      - name: Save all four results and replay status
         if: matrix.suite == 'Boost vs native'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -191,6 +200,7 @@ jobs:
             results/boost-raw.csv
             results/native-raw.csv
             results/previous-raw.csv
+            results/p3-raw.csv
             results/comparison.csv
             results/comparison.md
             results/replay.txt
@@ -208,7 +218,8 @@ jobs:
           if [[ "$RUNNER_OS" == Windows ]]; then opts+=(-G "Visual Studio 17 2022" -A x64); fi
           cmake -S tests/compare -B build/boost "${opts[@]}" -DDSS_REFERENCE_SOURCE=reference -DDSS_REFERENCE_HEADERS=boost_1_87_0
           cmake -S tests/compare -B build/native "${opts[@]}"
-          for backend in boost native; do
+          cmake -S tests/compare -B build/p3 "${opts[@]}" -DDSS_P3_SOURCE=p3
+          for backend in boost p3 native; do
             cmake --build "build/$backend" --config Release --target lookup lookup_trace --parallel 2
           done
       - name: Compare key and condition lookup phases on the same runner
@@ -216,7 +227,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python tools/run_lookup.py build/boost build/native results
+          python tools/run_lookup.py build/boost build/native results --p3 build/p3
           cat results/lookup.md >> "$GITHUB_STEP_SUMMARY"
           awk '{sub(/\r$/,""); print "DSS_LOOKUP," $0}' results/lookup.csv
           awk '{sub(/\r$/,""); print "DSS_LOOKUP_RAW," $0}' results/lookup-raw.csv
@@ -301,7 +312,7 @@ jobs:
             results/key-phases.csv
             results/key-phases-raw.csv
 
-      - name: Build three isolated small-record clients
+      - name: Build isolated small-record and key-order clients
         if: matrix.suite == 'P3 small CRUD'
         shell: bash
         run: |
@@ -310,19 +321,30 @@ jobs:
           if [[ "$RUNNER_OS" == Windows ]]; then opts+=(-G "Visual Studio 17 2022" -A x64); fi
           cmake -S tests/compare -B build/boost "${opts[@]}" -DDSS_REFERENCE_SOURCE=reference -DDSS_REFERENCE_HEADERS=boost_1_87_0
           cmake -S tests/compare -B build/p2 "${opts[@]}" -DDSS_P2_SOURCE=p2
+          cmake -S tests/compare -B build/p3 "${opts[@]}" -DDSS_P3_SOURCE=p3
           cmake -S tests/compare -B build/native "${opts[@]}"
-          for backend in boost p2 native; do
-            cmake --build "build/$backend" --config Release --target small_crud --parallel 2
+          cmake --build build/p2 --config Release --target small_crud --parallel 2
+          for backend in boost p3 native; do
+            cmake --build "build/$backend" --config Release --target small_crud keys --parallel 2
           done
       - name: Compare typed inserts, updates, searches and deletes on the same runner
         if: matrix.suite == 'P3 small CRUD'
         shell: bash
         run: |
           set -euo pipefail
-          python tools/run_small_crud.py build/boost build/p2 build/native results
+          python tools/run_small_crud.py build/boost build/p2 build/native results --p3 build/p3
           cat results/small-crud.md >> "$GITHUB_STEP_SUMMARY"
           awk '{sub(/\r$/,""); print "DSS_SMALL," $0}' results/small-crud.csv
           awk '{sub(/\r$/,""); print "DSS_SMALL_RAW," $0}' results/small-crud-raw.csv
+      - name: Compare first and repeated post-insert reads with empty and nonempty payloads
+        if: matrix.suite == 'P3 small CRUD'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python tools/run_key_order.py build/boost build/p3 build/native results
+          cat results/key-order.md >> "$GITHUB_STEP_SUMMARY"
+          awk '{sub(/\r$/,""); print "DSS_ORDER," $0}' results/key-order.csv
+          awk '{sub(/\r$/,""); print "DSS_ORDER_RAW," $0}' results/key-order-raw.csv
       - name: Save P3 trials and medians
         if: matrix.suite == 'P3 small CRUD'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -333,3 +355,6 @@ jobs:
             results/small-crud.csv
             results/small-crud-raw.csv
             results/small-crud.md
+            results/key-order.csv
+            results/key-order-raw.csv
+            results/key-order.md

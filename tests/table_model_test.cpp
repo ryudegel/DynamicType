@@ -156,7 +156,8 @@ void check_large_chains() {
         require(peer.erase("T", Table::primary, primary_key(i)) == 1U, "open hole");
     }
     const auto fragmented = peer.available();
-    const Conditions group{Bytes{73U}, {}, {}, {}};
+    const Conditions group{Bytes{73U, 0U, 8U, 255U}, {}, {}, {}};
+    Results found;
     for (std::uint32_t trial = 0U; trial < 3U; ++trial) {
         const auto a = patterned(mib + trial, 40U + trial);
         const auto b = patterned(mib + 248U - trial, 50U + trial);
@@ -164,6 +165,9 @@ void check_large_chains() {
                 writer.upsert("T", {22U}, group, 1U, b), "fragmented large insert");
         expect({21U}, a);
         expect({22U}, b);
+        require(peer.select("T", 1U, group[0], &found, nullptr) == 2U &&
+                ((found[0] == a && found[1] == b) || (found[0] == b && found[1] == a)),
+                "fragmented condition snapshots");
         require(peer.erase("T", 1U, group[0]) == 2U && writer.available() == fragmented,
                 "fragmented batch release");
     }
@@ -229,6 +233,44 @@ void check_update_collisions() {
             found == Bytes{9U}, "collision damaged neighbouring keys");
     require(writer.erase(topic, Table::primary, {11U}) == 1U &&
             reader.available() == initial, "replacement page accounting");
+}
+
+void check_word_conditions() {
+    // Exactly 16 buckets. The revision 1/2 multiplier is 33, so changing
+    // a byte by 16 or appending a multiple of 16 preserves the bucket.
+    const Bytes word{0U, 128U, 255U, 1U};
+    const auto a = patterned(256U, 1U);
+    const auto b = patterned(256U, 2U);
+    const auto c = patterned(256U, 3U);
+    for (std::size_t slot = 0U; slot < 4U; ++slot) {
+        const Segment segment{segment_name()};
+        Table table;
+        table.open(segment.name, 16448U);
+        Conditions fields{Bytes{}, Bytes{5U}, Bytes(259U, 7U), Bytes{1U, 2U}};
+        fields[slot] = word;
+        const Bytes key(319U, 8U);
+        require(table.upsert("A", {}, fields, 4U, a) && table.upsert("A", key, fields, 4U, b) &&
+                table.upsert("Q", {}, fields, 4U, c) && table.upsert("AP", {}, fields, 4U, c),
+                "word condition topic collisions");
+        auto other = fields;
+        other[slot].back() = 17U;
+        auto longer = fields;
+        longer[slot].push_back(0U);
+        require(table.upsert("A", {1U}, other, 4U, c) && table.upsert("A", {2U}, longer, 4U, c),
+                "word condition value collisions");
+        Results found;
+        const auto check = [&](const Bytes& expected) {
+            require(table.select("A", slot + 1U, word, &found, nullptr) == 2U &&
+                    ((found[0] == a && found[1] == expected) || (found[0] == expected && found[1] == a)),
+                    "full topic and condition equality");
+        };
+        check(b);
+        require(table.upsert("A", key, fields, 4U, c), "same-size replacement");
+        check(c);
+        require(table.erase("A", Table::primary, key) == 1U &&
+                table.select("A", slot + 1U, word, &found, nullptr) == 1U && found[0] == a,
+                "reused snapshot prefix after erase");
+    }
 }
 
 void check_split_reads() {
@@ -423,6 +465,7 @@ int main() {
         check_lifetime();
         check_versions();
         check_update_collisions();
+        check_word_conditions();
         check_split_reads();
         check_large_chains();
         std::mt19937 random(seed);

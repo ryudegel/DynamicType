@@ -47,6 +47,7 @@ struct ReadBuffers final {
     Bytes key{};
     Bytes first{};
     Results rows{};
+    Results headers{};
     void trim(const bool usedRows) noexcept
     {
         constexpr std::size_t maxRows{256U};
@@ -62,6 +63,7 @@ struct ReadBuffers final {
         }
         if (rows.capacity() > maxRows) {
             Results{}.swap(rows);
+            Results{}.swap(headers);
         }
         std::size_t remaining{maxBytes};
         for (auto& row : rows) {
@@ -106,6 +108,11 @@ public:
     Bytes& first() noexcept
     {
         return (cache_ == nullptr) ? local_.first : cache_->buffers.first;
+    }
+
+    Results& headers() noexcept
+    {
+        return (cache_ == nullptr) ? local_.headers : cache_->buffers.headers;
     }
 
     Results& rows() noexcept
@@ -405,6 +412,19 @@ std::size_t DssDomainShmStore::erase_checked(const std::string& topic, const std
     return impl_->table.erase(topic, slot + 1U, bytes);
 }
 
+bool DssDomainShmStore::read_indexed_key(const std::string& topic,
+                                        const std::function<void(Bytes&)>& encode,
+                                        const std::function<bool(const Bytes&)>& decode)
+{
+    // Extract before taking the domain lock. The probe may alias the output.
+    ReadLease lease{impl_->cache};
+    encode(lease.key());
+    if (!get_raw_cdr_by_key(topic, lease.key(), lease.first())) {
+        return false;
+    }
+    return decode(lease.first());
+}
+
 bool DssDomainShmStore::get_raw_cdr_by_key(const std::string& topic, const Bytes& key, Bytes& out)
 {
     const CShmRobustLockGuard guard{impl_->mutex};
@@ -479,6 +499,26 @@ std::size_t DssDomainShmStore::for_each_raw_cdr_by_cond_slot(
             cb(row.data(), row.size());
         }
     });
+}
+
+void DssDomainShmStore::visit_static_rows(const std::string& topic, const std::size_t slot,
+                                        const Bytes& key, const std::size_t prefix,
+                                        const std::function<void(Results&, const Results&, std::size_t)>& visit)
+{
+    if (slot >= MAX_COND_FIELDS) {
+        return;
+    }
+    ReadLease lease{impl_->cache};
+    auto& rows{lease.rows()};
+    Table::Split split{prefix, lease.headers()};
+    std::size_t count{0U};
+    {
+        const CShmRobustLockGuard guard{impl_->mutex};
+        count = impl_->table.select(topic, slot + 1U, key, &rows, nullptr, nullptr, &split);
+    }
+    if (count > 0U) {
+        visit(rows, split.headers, count);
+    }
 }
 
 std::size_t DssDomainShmStore::visit_condition_rows(const std::string& topic, const std::size_t slot,

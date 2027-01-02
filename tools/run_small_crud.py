@@ -46,19 +46,20 @@ def read_trial(path: Path, trial: int) -> dict:
 
 
 def compare(roots: dict, output: Path) -> dict:
-    if len(set(roots.values())) != len(BACKENDS):
+    names = tuple(roots)
+    if len(set(roots.values())) != len(names):
         raise ValueError("Use separate build trees")
     if len({(root / "Keys.hpp").read_bytes() for root in roots.values()}) != 1:
         raise ValueError("Different generated Keys headers")
-    samples = {(name, *case): [] for name in BACKENDS for case in CASES}
+    samples = {(name, *case): [] for name in names for case in CASES}
     output.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=output) as tmp, \
             (output / "small-crud-raw.csv").open("w", newline="", encoding="utf-8") as raw:
         writer = csv.writer(raw, lineterminator="\n")
         writer.writerow(["backend", *HEADER])
         for r in range(ROUNDS):
-            start = (r // 2) % len(BACKENDS)
-            order = BACKENDS[start:] + BACKENDS[:start]
+            start = (r // 2) % len(names)
+            order = names[start:] + names[:start]
             for name in order if r % 2 == 0 else reversed(order):
                 print(f"Small CRUD {r + 1}/{ROUNDS} {name}", flush=True)
                 target = Path(tmp) / f"{name}-{r + 1}.csv"
@@ -79,7 +80,11 @@ def compare(roots: dict, output: Path) -> dict:
     return medians
 
 
-def report(results: dict, output: Path) -> bool:
+def report(results: dict, output: Path, backends: tuple = BACKENDS) -> bool:
+    refs = backends[:-1]
+    labels = {"boost": "Boost", "p2": "P2", "p3": "P3", "native": "현재"}
+    columns = " | ".join(f"{labels[b]} 이하" for b in refs)
+    order = " / ".join(labels[b] for b in backends)
     lines = [
         "## 2 KiB 이하 · 정적 및 동적 API",
         "",
@@ -88,19 +93,20 @@ def report(results: dict, output: Path) -> bool:
         "조회와 삭제는 갱신 후 수행합니다. 조건 검색 한 번에 4건을 반환합니다.",
         "7가지 크기와 5가지 키 구성에서 기준 이하인 시간의 개수를 표시합니다. 삭제는 합격 기준에서 제외합니다.",
         "",
-        "| 타입 | 연산 | Boost 이하 | P2 이하 | 2 KiB · 키 4개 · Boost / P2 / 현재 (µs) |",
-        "| --- | --- | ---: | ---: | ---: |",
+        f"| 타입 | 연산 | {columns} | 2 KiB · 키 4개 · {order} (µs) |",
+        "| --- | --- |" + " ---: |" * len(backends),
     ]
     passed = True
     for api, label in APIS.items():
         cases = [case for case in CASES if case[0] == api]
         for i, (field, op) in enumerate(TIMES.items()):
-            boost, p2 = (sum(results[("native", *case)][i] <= results[(ref, *case)][i] for case in cases)
-                         for ref in BACKENDS[:2])
-            if field != "key_erase_ns" and boost != len(cases):
+            counts = [sum(results[("native", *case)][i] <= results[(ref, *case)][i] for case in cases)
+                      for ref in refs]
+            if field != "key_erase_ns" and counts[0] != len(cases):
                 passed = False
-            values = " / ".join(f"{results[b, api, 4, 2048, 32][i] / 1000:.3f}" for b in BACKENDS)
-            lines.append(f"| {label} | {op} | {boost}/{len(cases)} | {p2}/{len(cases)} | {values} |")
+            ratios = " | ".join(f"{n}/{len(cases)}" for n in counts)
+            values = " / ".join(f"{results[b, api, 4, 2048, 32][i] / 1000:.3f}" for b in backends)
+            lines.append(f"| {label} | {op} | {ratios} | {values} |")
     lines.extend(["", "**Boost 성능 목표 " + ("충족" if passed else "미충족") + "**"])
     (output / "small-crud.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     return passed
@@ -110,12 +116,14 @@ if __name__ == "__main__":
     parser = ArgumentParser(description=__doc__)
     for arg in (*BACKENDS, "output"):
         parser.add_argument(arg, type=Path)
+    parser.add_argument("--p3", type=Path, help="Optional P3 native build")
     parser.add_argument("--require-boost", action="store_true",
                         help="Fail on any non-delete operation with a higher median time than Boost")
     args = parser.parse_args()
     output = args.output.resolve()
-    results = compare({b: getattr(args, b).resolve() for b in BACKENDS}, output)
-    if not report(results, output):
+    backends = ("boost", "p2", "p3", "native") if args.p3 else BACKENDS
+    results = compare({b: getattr(args, b).resolve() for b in backends}, output)
+    if not report(results, output, backends):
         if args.require_boost:
             raise SystemExit("Boost timing target missed (see small-crud.md)")
         print("Boost timing target missed (see small-crud.md)")
