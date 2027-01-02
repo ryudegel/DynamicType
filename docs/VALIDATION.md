@@ -1,5 +1,34 @@
 # 검증 결과와 재현 절차
 
+## P7 분할 저장된 행의 조건 조회와 갱신
+
+기준은 [P6](https://github.com/ryudegel/DynamicType/commit/ec346ce65ce02011c6c6c7075aa9f27ad63a18c1)입니다. 이전 [P6 Actions](https://github.com/ryudegel/DynamicType/actions/runs/53238464033)에서 확인한 대용량 삽입, 정적 조건 검색, 직렬화된 본문 갱신을 다시 측정했습니다. 아래는 로컬 Linux x64, GCC 14, C++17, `-O3 -DNDEBUG`에서 P6와 P7을 번갈아 실행한 15회 중앙값입니다. 각 행은 키 필드 4개를 사용합니다. 두 빌드의 Keys 및 Sensor 생성 헤더가 일치합니다.
+
+| 작업 | P6 (µs) | P7 (µs) | 시간 변화 | P7이 짧은 횟수 |
+|---|---:|---:|---:|---:|
+| 256 B 10만 건, 정적 조건 검색 | 0.852 | 0.779 | −8.6% | 12/15 |
+| 32 KiB 32건, 정적 조건 검색 | 10.526 | 4.295 | −59.2% | 14/15 |
+| 256 KiB 32건, 정적 조건 검색 | 369.644 | 68.063 | −81.6% | 15/15 |
+| 256 KiB 32건, 동적 조건 검색 | 360.634 | 65.787 | −81.8% | 15/15 |
+| 1 MiB 32건, 정적 조건 검색 | 1,025.871 | 353.980 | −65.5% | 15/15 |
+| 1 MiB 32건, 동적 조건 검색 | 1,170.045 | 338.074 | −71.1% | 15/15 |
+| 512 KiB 32건, 정적 삽입 | 46.583 | 49.396 | +6.0% | 5/15 |
+| 512 KiB 32건, 동적 삽입 | 44.591 | 44.543 | −0.1% | 7/15 |
+| 1 MiB 32건, 정적 삽입 | 115.878 | 121.597 | +4.9% | 7/15 |
+| 1 MiB 32건, 동적 삽입 | 119.714 | 125.753 | +5.0% | 6/15 |
+| 64 KiB 단일 키, 원시 CDR 교대 갱신 | 1.604 | 1.496 | −6.7% | 12/15 |
+| 같은 갱신과 동시에 읽기 스레드 실행, 쓰기 시간 | 5.608 | 5.579 | −0.5% | 9/15 |
+
+`keys`는 한 세그먼트에서 크기를 바꾸며 삽입·키 조회·조건 조회·삭제를 수행합니다. 여러 영역에 걸친 행의 조건 검색도 고정 부분과 가변 데이터를 같은 커서로 읽고 가변 데이터를 결과에 넘길 수 있어 중복 복사가 줄었습니다. 한 번의 조건 검색은 4건을 반환합니다. 위 표의 마지막 두 행은 `key_read`에서 미리 직렬화한 두 본문을 번갈아 쓰는 시간입니다. 이 시험에서 1 MiB 단독 갱신은 2.5% 늘었습니다.
+
+대용량 삽입과 일부 키 조회는 추가 확인이 필요합니다. `keys`에서 64 KiB 정적 삽입은 22.8%, 256 KiB 동적 키 조회는 21.7% 늘었습니다. 크기마다 새 세그먼트를 열고 예열 후 각 API에서 128 MiB를 처리한 별도 15회 시험에서 1 MiB 삽입의 프로세스 CPU 시간은 정적 −1.5%, 동적 +1.4%였습니다. 이때 1 MiB 조건 조회도 정적 +0.7%, 동적 −1.4%였습니다. 크기를 바꾸며 공간을 재사용한 결과를 연속된 영역의 단일 크기 작업에 일반화할 수 없습니다.
+
+`small_crud`의 52 B~2 KiB, 키 1·2·3·4·8개 조합에서 각 조합의 15회 중앙값을 비교했습니다. 35개 변화율의 중앙값은 정적 삽입 −2.5%, 동적 삽입 −3.7%, 정적 조건 조회 −1.4%, 동적 조건 조회 +0.5%입니다.
+
+로컬 Release 및 ASan·UBSan에서 각각 13개 묶음이 통과했습니다. LeakSanitizer는 제외했습니다. P6와 P7이 같은 5만 건을 재생한 출력 54,750,657바이트가 일치했습니다. P0 계측 조합 400개, `verify_all_rules`, P2 부모가 P7 자식의 쓰기를 복구하는 강제 종료 23건, P2·P3·현재 생성기와 헤더 조합 5종을 확인했습니다. 공개 헤더와 공유메모리 레이아웃은 그대로입니다. Linux 공유 라이브러리의 DSS 이름과 C API 심볼은 일치했으며 일부 표준 라이브러리 템플릿 심볼이 달라졌습니다.
+
+비교 스크립트는 기존 Windows·Ubuntu 시료와 모의 실행 파일로 집계와 오류 처리를 검증했습니다. 이 환경에는 CMake, Boost 헤더, Windows 및 clang-tidy가 없어 실제 세 버전 비교와 해당 빌드 검사는 다음 Actions 결과로 확인해야 합니다.
+
 ## P6 갱신과 조회 검증
 
 [P5](https://github.com/ryudegel/DynamicType/commit/d3db18bb90c8edc600279b4dbe37c7462ee71fac)와 P6의 저장소를 Linux x64에서 GCC 14, C++17, `-O3 -DNDEBUG`로 따로 빌드했습니다. 비교용 클라이언트에는 양쪽 모두 P6 생성기를 적용해 `Keys.hpp`가 바이트 단위로 일치하는지 확인했습니다. 같은 호스트에서 순서를 바꿔 가며 측정한 각 버전의 호출당 시간 중앙값입니다. Boost 상대 성능은 Windows와 Ubuntu의 각 Actions 작업에서 같은 실행 안의 두 구현을 비교해야 합니다.
@@ -166,18 +195,25 @@ python3 tools/compare_sizes.py results/boost-raw.csv results/native-raw.csv resu
 
 ## 데이터 크기와 복합키 필드 수의 교차 시험
 
-위 비교용 Release 빌드 중 기존 Boost와 현재 독립형을 사용합니다. 같은 OS 러너에서 5회에 걸쳐 매번 키 필드 수의 실행 순서를 한 칸씩 옮기고, 각 필드 수에서 먼저 측정하는 버전을 번갈아 바꿉니다. 매 실행은 새 128 MiB 세그먼트를 사용합니다. 고객용 라이브러리와 공유메모리 형식에는 변경이 없습니다.
+P7부터 `Boost vs native` 작업에서 Boost와 [P6](https://github.com/ryudegel/DynamicType/commit/ec346ce65ce02011c6c6c7075aa9f27ad63a18c1), 현재 독립형을 같은 OS 러너에서 비교합니다. 세 빌드는 동일한 생성 헤더를 사용해야 합니다. 총 5회 측정하며 매번 키 필드 수의 실행 순서를 한 칸씩 옮깁니다. 각 필드 수에서 두 회차씩 버전 순서를 뒤집고 다음 두 회차에서는 가운데 버전도 바꿉니다. 매 실행은 새 128 MiB 세그먼트를 사용합니다. 고객용 라이브러리와 공유메모리 형식에는 변경이 없습니다.
 
 - `tests/compare/Keys.idl`은 32비트 정수 8개 중 앞의 1·2·3·4·8개에 `@key`를 붙입니다. 두 조건 필드와 측정값, 바이트 시퀀스는 동일합니다. 키는 각각 4·8·12·16·32 B이며 전체 CDR 크기에는 캡슐화와 키가 포함됩니다. 기존 Sensor 시험과 최소 크기가 다릅니다.
 - 32건을 고정하고 52 B와 64 B부터 1 MiB까지 2배 간격으로 총 16개 크기를 측정합니다. 별도로 256 B를 고정하고 100·1,000·10,000·100,000건을 측정합니다. 각 경우에 다섯 키 구성과 정적·동적 API를 모두 사용합니다.
 - 키는 중복되지 않도록 17비트 정수의 비트를 필드별로 분산합니다. 측정 전 한 필드만 다른 키의 조회 실패와 삭제 실패, 이웃 키 보존, 비키 필드 갱신, 같은 토픽에서 정적·동적 타입 간 접근을 검사합니다. 예열과 측정은 기존 Sensor 시험과 같은 코드를 씁니다.
 - 숫자는 회차별 호출당 평균 시간의 중앙값입니다. 키 검색은 존재하는 전체 키로 한 건을 복원합니다. 조건 검색과 조건 삭제는 한 번에 4건입니다. 부분 키 조회, 문자열 키, 다중 프로세스 경합 성능은 이 시험에 포함되지 않습니다.
-- 원시 CSV는 버전별로 1,000행이고 집계 CSV는 OS별 400행입니다. `key_fields`가 키 필드 수이며 시간 단위는 ns입니다. Boost의 조건 삭제 값은 공란입니다.
+- 원시 CSV는 버전별로 1,000행이고 집계 CSV는 세 버전 합계 OS별 600행입니다. `key_fields`가 키 필드 수이며 시간 단위는 ns입니다. Boost의 조건 삭제 값은 공란입니다.
 
 ```sh
-python3 tools/run_keys.py build/boost build/native results
-python3 tools/compare_keys.py results/boost-keys-raw.csv results/native-keys-raw.csv results/keys.csv results/keys.md
+cmake -S tests/compare -B build/p6 -DCMAKE_BUILD_TYPE=Release -DDSS_P6_SOURCE=../DynamicType-p6
+cmake --build build/p6 --config Release --target keys key_read --parallel 2
+python3 tools/run_keys.py build/boost build/native results --p6 build/p6
+python3 tools/compare_keys.py results/boost-keys-raw.csv results/native-keys-raw.csv results/keys.csv results/keys.md --p6 results/p6-keys-raw.csv
+python3 tools/run_key_read.py build/boost build/p6 build/native results --p6-baseline
 ```
+
+P6 소스를 `../DynamicType-p6`에 준비하고 위의 Boost와 현재 독립형 빌드를 먼저 완료합니다. 두 스크립트에서 `--p6`와 인자를 모두 생략하면 기존 두 버전 비교도 가능합니다. `keys.csv`의 `insert_ns`와 `cond_find_ns`에서 삽입과 같은 주기의 조건 검색을 각각 확인합니다.
+
+마지막 명령은 같은 세 버전에서 계측을 끄고 동적 키 조회와 직렬화된 두 값의 교대 갱신을 측정합니다. 결과는 `p6-key-read-raw.csv` 375행과 `p6-key-read.csv` 75행입니다. 로그에는 `DSS_P6_READ_RAW`와 `DSS_P6_READ`로 남깁니다. 64 KiB와 1 MiB의 `write_solo`와 `write_pair`는 각각 단독 갱신과 읽기 스레드가 있는 갱신입니다. 별도 `P2 key read` 작업의 P1 비교 및 구간 계측과 구분합니다.
 
 ## P0 검색 구간별 성능시험
 

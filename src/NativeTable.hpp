@@ -42,7 +42,7 @@ public:
         std::size_t length{0U};
         Results& headers;
         std::size_t minimum{1024U};
-        void separate(std::size_t index, const std::uint8_t*& source, std::size_t& size) const;
+        Bytes* prepare(std::size_t index, std::size_t size) const;
     };
 
     Table() noexcept = default;
@@ -59,7 +59,7 @@ public:
     bool schema(const std::string& topic, Schema& out);
     bool registerSchema(const std::string& topic, const Schema& value);
     bool upsert(const std::string& topic, const Bytes& key, const Conditions& conditions,
-                std::size_t count, const Bytes& payload);
+                std::size_t count, const Bytes& payload, const Schema* committed = nullptr);
     bool upsertWords(const std::string& topic, const Bytes& frame, std::size_t keys,
                      const std::array<std::size_t, 4U>& positions, std::size_t count,
                      const Schema* committed);
@@ -120,7 +120,7 @@ private:
 
     // Optional, process-local prefetch hints for long condition chains.
     // Only page IDs observed under the domain lock, never mapped pointers.
-    using Trail = std::array<Id, 16U>;
+    using Trail = std::array<Id, 12U>;
     std::vector<Trail> trails_{};
     void prefetch(const Trail& trail) const;
     void enableTrails();

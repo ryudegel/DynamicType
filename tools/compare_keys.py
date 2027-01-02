@@ -14,13 +14,15 @@ CASES = [(kind, api, width, size, n) for kind, size, n in SCENARIOS
          for api in APIS for width in WIDTHS]
 
 
-def markdown(boost: dict, native: dict) -> str:
+def markdown(boost: dict, native: dict, p6: dict | None = None) -> str:
+    reports = (boost, p6, native) if p6 is not None else (boost, native)
+    order = "기존 Boost → P6 → 현재 독립형" if p6 is not None else "기존 Boost → 현재 독립형"
     lines = [
         "## 데이터 크기와 복합키 필드 수에 따른 성능",
         "",
         "같은 크기의 CDR에서 32비트 정수 필드 8개 중 1·2·3·4·8개를 `@key`로 지정했습니다.",
         f"예열 후 {ROUNDS}회 측정한 회차별 평균의 중앙값입니다. 단위는 **µs/호출**입니다.",
-        "각 칸은 **기존 Boost → 현재 독립형** 순서입니다. 조건 삭제는 독립형만 지원합니다.",
+        f"각 칸은 **{order}** 순서입니다. 조건 삭제는 독립형만 지원합니다.",
         "키 검색·삭제는 한 번에 1건, 조건 검색·삭제는 4건을 처리합니다.",
         "",
         "### CDR 256 B · 10만 건",
@@ -31,9 +33,9 @@ def markdown(boost: dict, native: dict) -> str:
                       "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"])
         for case in cases:
             _, api, width, size, n = case
-            pairs = [f"{a / 1000:.3f} → {b / 1000:.3f}" if a is not None else f"{b / 1000:.3f}"
-                     for a, b in zip(boost[case][1:6], native[case][1:6])]
-            lines.append(f"| {APIS[api]} | {size:,} | {n:,} | {width} | {' | '.join(pairs)} |")
+            cells = [" → ".join(f"{value / 1000:.3f}" for value in times if value is not None)
+                     for times in zip(*(report[case][1:6] for report in reports))]
+            lines.append(f"| {APIS[api]} | {size:,} | {n:,} | {width} | {' | '.join(cells)} |")
 
     table([case for case in CASES if case[-1] == 100000])
     for kind, title in (("size", "크기별 전체 결과 · 32건"), ("count", "건수별 전체 결과 · CDR 256 B")):
@@ -47,10 +49,12 @@ def main() -> None:
     parser = ArgumentParser(description=__doc__)
     for name in ("boost", "native", "comparison", "markdown"):
         parser.add_argument(name, type=Path)
+    parser.add_argument("--p6", type=Path, help="Optional P6 raw key samples")
     args = parser.parse_args()
+    names = ("boost", "p6", "native") if args.p6 else ("boost", "native")
     try:
         reports = {name: summarize_cases(getattr(args, name), name, FIELDS, CASES)
-                   for name in ("boost", "native")}
+                   for name in names}
         write_comparison(args.comparison, FIELDS, reports)
     except (ValueError, csv.Error) as error:
         parser.error(str(error))

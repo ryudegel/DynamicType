@@ -1,4 +1,4 @@
-"""Pair the original Boost and current native build for every key width."""
+"""Compare Boost, optional P6 and current native builds for every key width."""
 import csv
 from argparse import ArgumentParser
 from pathlib import Path
@@ -12,8 +12,16 @@ from size_summary import ROUNDS
 IDL = Path(__file__).resolve().parents[1] / "tests" / "compare" / "Keys.idl"
 
 
+def backend_order(names: tuple, round_index: int, width_index: int = 0) -> tuple:
+    # Reverse each matched pair of trials. For three builds, rotate the
+    # middle position too, keeping the original two-build schedule intact.
+    start = (round_index // 2 + width_index) % len(names) if len(names) > 2 else 0
+    order = names[start:] + names[:start]
+    return order if (round_index + width_index) % 2 == 0 else order[::-1]
+
+
 def paired(roots: dict, output: Path) -> None:
-    if len(set(roots.values())) != 2:
+    if len(set(roots.values())) != len(roots):
         raise ValueError("Separate build trees are required")
     if len({(root / "Keys.hpp").read_bytes() for root in roots.values()}) != 1:
         raise ValueError("Different generated Keys headers")
@@ -21,12 +29,11 @@ def paired(roots: dict, output: Path) -> None:
     headers = {}
     with TemporaryDirectory(dir=output) as temp:
         part = Path(temp) / "samples.csv"
-        names = list(roots)
+        names = tuple(roots)
         for r in range(ROUNDS):
-            # Each width occupies each position once. Alternate the backend
-            # that runs first for a particular width across rounds.
+            # Each width occupies each position once.
             for width in WIDTHS[r:] + WIDTHS[:r]:
-                for name in names if (r + WIDTHS.index(width)) % 2 == 0 else reversed(names):
+                for name in backend_order(names, r, WIDTHS.index(width)):
                     print(f"Round {r + 1}/{ROUNDS}  keys={width}  {name}", flush=True)
                     subprocess.run([roots[name] / "bin" / ("keys" + EXE), IDL, part,
                                     str(r + 1), str(width)], check=True, stdout=subprocess.DEVNULL)
@@ -51,5 +58,7 @@ if __name__ == "__main__":
     parser = ArgumentParser(description=__doc__)
     for arg in ("boost", "native", "output"):
         parser.add_argument(arg, type=Path)
+    parser.add_argument("--p6", type=Path, help="Optional P6 native build")
     args = parser.parse_args()
-    paired({"boost": args.boost.resolve(), "native": args.native.resolve()}, args.output.resolve())
+    names = ("boost", "p6", "native") if args.p6 else ("boost", "native")
+    paired({name: getattr(args, name).resolve() for name in names}, args.output.resolve())

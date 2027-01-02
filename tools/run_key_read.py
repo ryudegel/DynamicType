@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 
 from compare_keys import WIDTHS
 from run_comparison import EXE
-from run_keys import IDL
+from run_keys import IDL, backend_order
 from run_lookup import PHASES
 from size_summary import ROUNDS
 
@@ -90,17 +90,16 @@ def read_trial(path: Path, trial: int, trace_backend: str = "") -> dict:
 
 
 def measure(roots: dict, output: Path, trace: bool = False) -> dict:
+    names = tuple(roots)
     if len(set(roots.values())) != len(BACKENDS):
         raise ValueError("Separate build trees are required")
     if len({(root / "Keys.hpp").read_bytes() for root in roots.values()}) != 1:
         raise ValueError("Different generated Keys headers")
     client = "key_read_trace" if trace else "key_read"
-    samples = {(name, *case): [] for name in BACKENDS for case in (KEYS if trace else CASES)}
+    samples = {(name, *case): [] for name in names for case in (KEYS if trace else CASES)}
     with TemporaryDirectory(dir=output) as tmp:
         for r in range(ROUNDS):
-            start = (r // 2) % len(BACKENDS)
-            order = BACKENDS[start:] + BACKENDS[:start]
-            for name in order if r % 2 == 0 else reversed(order):
+            for name in backend_order(names, r):
                 print(f"Round {r + 1}/{ROUNDS}  {name} {client}", flush=True)
                 part = Path(tmp) / f"{name}-{r + 1}.csv"
                 exe = roots[name] / "bin" / (client + EXE)
@@ -110,9 +109,10 @@ def measure(roots: dict, output: Path, trace: bool = False) -> dict:
     return samples
 
 
-def save(samples: dict, output: Path, trace: bool = False) -> dict:
+def save(samples: dict, output: Path, trace: bool = False, stem: str = "key-read") -> dict:
     medians = {}
-    stem = "key-phases" if trace else "key-read"
+    if trace:
+        stem = "key-phases"
     with (output / f"{stem}-raw.csv").open("w", encoding="utf-8", newline="") as raw, \
             (output / f"{stem}.csv").open("w", encoding="utf-8", newline="") as summary:
         detail = csv.writer(raw, lineterminator="\n")
@@ -148,9 +148,11 @@ def lock_markdown(results: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
-def markdown(results: dict) -> str:
+def markdown(results: dict, baseline: str = "p1") -> str:
+    label = baseline.upper()
+    version = "P7" if baseline == "p6" else "P2"
     lines = [
-        "## P2 동적 키 검색과 동시 갱신",
+        f"## {version} 동적 키 검색과 동시 갱신",
         "",
         f"회차별 호출당 평균의 {ROUNDS}회 중앙값입니다. 단위는 µs/호출입니다. 음수는 시간 감소를 뜻합니다.",
         "32건은 순서를 섞어 기존 동적 객체에 읽었습니다. 1건은 한 키를 반복해서 읽거나 미리 직렬화한 "
@@ -158,26 +160,32 @@ def markdown(results: dict) -> str:
         "동시 시험은 한 프로세스에서 별도 저장소 핸들 두 개를 열고 각 묶음 시작 시 읽기와 쓰기 스레드를 "
         "동기화했습니다. 각 열의 시간에는 스레드 스케줄링이 포함되며 실제 작업이 겹치는 비율은 달라질 수 있습니다.",
         "",
-        "| CDR (B) | 건수 | 키 필드 | 연산 | Boost | P1 | 현재 | P1 대비 시간 변화 |",
+        f"| CDR (B) | 건수 | 키 필드 | 연산 | Boost | {label} | 현재 | {label} 대비 시간 변화 |",
         "| ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: |",
     ]
     for op, width, size, rows in CASES:
-        boost, p1, p2 = (results[b, op, width, size, rows] / 1000 for b in BACKENDS)
+        boost, previous, current = (results[b, op, width, size, rows] / 1000
+                                    for b in ("boost", baseline, "native"))
         lines.append(f"| {size:,} | {rows} | {width} | {HOT.get(op, '키 검색')} | {boost:.3f} | "
-                     f"{p1:.3f} | {p2:.3f} | {p2 / p1 - 1:+.1%} |")
+                     f"{previous:.3f} | {current:.3f} | {current / previous - 1:+.1%} |")
     return "\n".join(lines) + "\n"
 
 
 if __name__ == "__main__":
     parser = ArgumentParser(description=__doc__)
-    for arg in (*BACKENDS, "output"):
+    for arg in ("boost", "baseline", "native", "output"):
         parser.add_argument(arg, type=Path)
-    parser.add_argument("--trace", action="store_true", help="Also run key_read_trace on each backend")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--trace", action="store_true", help="Also run key_read_trace on each backend")
+    mode.add_argument("--p6-baseline", action="store_true",
+                      help="Use P6 instead of P1 for the second build and write separate P6 results")
     args = parser.parse_args()
     args.output.mkdir(exist_ok=True, parents=True)
-    roots = {b: getattr(args, b).resolve() for b in BACKENDS}
+    baseline = "p6" if args.p6_baseline else "p1"
+    roots = {"boost": args.boost.resolve(), baseline: args.baseline.resolve(), "native": args.native.resolve()}
     output = args.output.resolve()
-    report = markdown(save(measure(roots, output), output))
+    stem = "p6-key-read" if args.p6_baseline else "key-read"
+    report = markdown(save(measure(roots, output), output, stem=stem), baseline)
     if args.trace:
         report += lock_markdown(save(measure(roots, output, True), output, True))
-    (output / "key-read.md").write_text(report, encoding="utf-8")
+    (output / f"{stem}.md").write_text(report, encoding="utf-8")

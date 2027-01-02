@@ -251,7 +251,14 @@ void check_schema_cache(int domain, Store& store, const DSS::CTypeRegistry& regi
 
     require(store.ensure_topic("Late") && store.upsert_static("Late", row) == bytes &&
             store.find_by_key("Late", *key, *output), "read unregistered topic");
-    require(peer.register_topic_type("Late", "Sensor") &&
+    const auto rawKey = row.extract_composite_key_bytes();
+    const Conditions rawIndex{row.extract_cond_slot_bytes(0U), row.extract_cond_slot_bytes(1U), {}, {}};
+    require(store.upsert_raw("Late", rawKey, rawIndex, 2U, bytes) &&
+            peer.register_topic_type("Late", "Sensor") &&
+            !store.upsert_raw("Late", rawKey, rawIndex, 1U, bytes) &&
+            !peer.upsert_raw("Late", {}, rawIndex, 2U, bytes) &&
+            !peer.upsert_raw("Late", rawKey, rawIndex, 1U, bytes) &&
+            peer.upsert_raw("Late", rawKey, rawIndex, 2U, bytes) &&
             !store.find_by_key("Late", *key, *output) && !store.erase_by_key("Late", *key) &&
             !store.register_topic_type("Late", "Sensor") && store.upsert("Late", *key).empty() &&
             peer.erase_by_key("Late", *foreign), "miss cached across late registration");

@@ -1001,7 +1001,7 @@ bool Table::updateBody(const Id page, const Row& row, const Inputs& input,
 }
 
 bool Table::upsert(const std::string& topic, const Bytes& key, const Conditions& conditions,
-                   const std::size_t count, const Bytes& payload)
+                   const std::size_t count, const Bytes& payload, const Schema* const committed)
 {
     recover();
     if (topic.empty() || (count > conditions.size()) || payload.empty()) {
@@ -1013,7 +1013,7 @@ bool Table::upsert(const std::string& topic, const Bytes& key, const Conditions&
         input.at(keyField + 1U + i) = view(conditions.at(i));
     }
     input.at(bodyField) = view(payload);
-    return upsertInputs(topic, input, count, nullptr);
+    return upsertInputs(topic, input, count, committed);
 }
 
 bool Table::upsertWords(const std::string& topic, const Bytes& frame, const std::size_t keys,
@@ -1112,10 +1112,12 @@ void Table::prefetch(const Trail& trail) const
 
 void Table::enableTrails()
 {
-    // Allocate only after seeing a long chain with non-matches. At most
-    // one 64-byte entry per 16 buckets, rounded up and capped at 512 KiB.
-    constexpr std::size_t limit{8192U};
-    const std::size_t slots{(buckets_ + 15U) / 16U};
+    // Learn only after observing a long chain with non-matches. Shorter
+    // trails spread the prefetch budget over more distinct buckets. Links
+    // beyond these hints are still read and checked under the same lock.
+    constexpr std::size_t limit{10U * 1024U};
+    constexpr std::size_t width{Trail{}.size()};
+    const std::size_t slots{(buckets_ + width - 1U) / width};
     try {
         trails_.resize(std::min(slots, limit));
     } catch (const std::bad_alloc&) {
@@ -1148,26 +1150,24 @@ const std::uint8_t* Table::wordBody(const Id page, const Row& row, const Query& 
     return &data[total - row.lengths.at(bodyField)];
 }
 
-void Table::Split::separate(const std::size_t index, const std::uint8_t*& source,
-                            std::size_t& size) const
+Bytes* Table::Split::prepare(const std::size_t index, const std::size_t size) const
 {
     constexpr std::size_t maxPrefix{256U};
     constexpr std::size_t maxHeaders{256U};
     if (index >= maxHeaders) {
-        return;
+        return nullptr;
     }
-    if ((source != nullptr) && (size >= minimum) && (length < size) &&
-        (length > 0U) && (length <= maxPrefix)) {
+    if ((size >= minimum) && (length < size) && (length > 0U) && (length <= maxPrefix)) {
         if (index >= headers.size()) {
             headers.resize(index + 1U);
         }
-        headers.at(index).assign(source, &source[length]);
-        source = &source[length];
-        size -= length;
-    } else if (index < headers.size()) {
-        // Never pair a short or fragmented frame with an earlier header.
+        return &headers.at(index);
+    }
+    if (index < headers.size()) {
+        // Never pair a whole frame with an earlier header.
         headers.at(index).clear();
     }
+    return nullptr;
 }
 
 std::size_t Table::select(const std::string& topic, const std::size_t column, const Bytes& value,
@@ -1214,15 +1214,32 @@ std::size_t Table::select(const std::string& topic, const std::size_t column, co
                 }
                 auto& out{many->at(count - 1U)};
                 std::size_t size{row.lengths.at(bodyField)};
-                if (split != nullptr) {
-                    split->separate(count - 1U, source, size);
+                // Short frames need attention only if a previous split left a header here.
+                Bytes* header{nullptr};
+                if ((split != nullptr) && ((size >= split->minimum) || (count <= split->headers.size()))) {
+                    header = split->prepare(count - 1U, wordCondition ? size : 0U);
                 }
-                if (source == nullptr) {
+                if ((header != nullptr) && (split != nullptr)) {
+                    if (source == nullptr) {
+                        // Read both parts through the same cursor, even if the header spans extents.
+                        Prefix head{};
+                        head.length = split->length;
+                        body(page, row, out, &head);
+                        header->assign(head.bytes.data(), head.bytes.data() + head.length);
+                    } else {
+                        header->assign(source, &source[split->length]);
+                        source = &source[split->length];
+                        size -= split->length;
+                    }
+                }
+                if (source != nullptr) {
+                    if ((size != 0U) && (size == out.size())) {
+                        static_cast<void>(std::memcpy(out.data(), source, size));
+                    } else {
+                        out.assign(source, &source[size]);
+                    }
+                } else if (header == nullptr) {
                     body(page, row, out);
-                } else if ((size != 0U) && (size == out.size())) {
-                    static_cast<void>(std::memcpy(out.data(), source, size));
-                } else {
-                    out.assign(source, &source[size]);
                 }
             }
         }

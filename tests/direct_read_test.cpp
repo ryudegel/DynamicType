@@ -269,6 +269,18 @@ void check_fragmented(const DSS::CTypeRegistry& registry, Profile profile) {
     const auto hits = store.find_by_cond(topic, "Sensor", "zone", target.zone);
     require(hits.size() == 1U && hits.front()->to_cdr_buffer(profile) == bytes,
             "fragmented condition read");
+    if (profile == Profile::DssLegacy) {
+        const auto zone = Sensor::make_cond_key_zone(target.zone);
+        std::vector<Sensor> rows;
+        const auto read = [&] {
+            return store.find_by_cond_static(topic, Sensor::COND_SLOT_zone, zone, rows) == 1U &&
+                   rows.front().to_cdr_buffer() == bytes;
+        };
+        require(read(), "fragmented static condition");
+        const auto* const first = rows.front().payload.data();
+        require(read() && rows.front().payload.data() != first, "fragmented payload reused too early");
+        require(read() && rows.front().payload.data() == first, "fragmented payload not recycled");
+    }
 }
 } // namespace
 

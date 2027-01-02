@@ -395,6 +395,46 @@ void check_condition_chain() {
     require(found == Results{{1U}, {9U}, {13U}, {16U}, {18U}}, "wrong rebuilt chain");
 }
 
+void check_shared_hint_slot() {
+    // Two 13-page chains in distinct buckets alias the same hint slot.
+    // Each tail is a match beyond the 12 cached pages. The non-matches
+    // in the middle of each chain enable the lazy prefetch cache.
+    const Segment segment{segment_name()};
+    constexpr std::size_t bytes{16448U};
+    Table table;
+    Table peer;
+    table.open(segment.name, bytes);
+    peer.open(segment.name, bytes);
+    const std::array<Bytes, 2U> words{Bytes{0U, 0U, 0U, 0U}, Bytes{0U, 0U, 0U, 2U}};
+    std::array<Results, 2U> expected{};
+    for (std::uint8_t id = 0U; id < 26U; ++id) {
+        const auto group = id % 2U;
+        Conditions fields{words[group], {}, {}, {}};
+        if (id == 4U || id == 5U) {
+            fields[0].back() += 16U;
+        } else {
+            expected[group].push_back({id});
+        }
+        require(table.upsert("T", {id}, fields, 1U, {id}), "seed shared hint slot");
+    }
+    Results found;
+    const auto check = [&](std::size_t group) {
+        const auto count = table.select("T", 1U, words[group], &found, nullptr);
+        found.resize(count);
+        std::sort(found.begin(), found.end());
+        require(found == expected[group], "shared hint slot returned stale or truncated results");
+    };
+    for (const auto group : {0U, 0U, 0U, 1U, 1U, 0U}) {
+        check(group);
+    }
+    const Conditions moved{words[1], {}, {}, {}};
+    require(peer.upsert("T", {0U}, moved, 1U, {0U}), "move uncached tail");
+    expected[0].erase(expected[0].begin());
+    expected[1].insert(expected[1].begin(), Bytes{0U});
+    check(0U);
+    check(1U);
+}
+
 void check_split_reads() {
     const Segment segment{segment_name()};
     Table table;
@@ -480,6 +520,22 @@ void check_versions() {
     require(reader.select(topic, 4U, word, &rows, nullptr) == 1U && rows[0] == data &&
             reader.select(topic, 4U, {0U, 255U, 8U, 28U}, &rows, nullptr) == 0U,
             "condition straddling legacy pages");
+    // The header and tail both span pages. A fallback must discard the previous header.
+    Results headers;
+    Table::Split split{256U, headers};
+    for (const auto requested : {256U, 257U, 52U, 0U, 256U}) {
+        split.length = requested;
+        const auto expected = (requested <= 256U) ? requested : 0U;
+        require(reader.select(topic, 4U, word, &rows, nullptr, nullptr, &split) == 1U &&
+                headers.size() == 1U && headers.front().size() == expected &&
+                std::equal(data.begin(), data.begin() + expected, headers.front().begin()) &&
+                rows.front().size() == (data.size() - expected) &&
+                std::equal(data.begin() + expected, data.end(), rows.front().begin()),
+                "split condition crossing legacy pages");
+    }
+    split.minimum = data.size() + 1U;
+    require(reader.select(topic, 4U, word, &rows, nullptr, nullptr, &split) == 1U &&
+            headers.front().empty() && rows.front() == data, "fragmented condition below threshold");
 }
 
 void write_row(Table& table, Rows& rows, const std::string& topic, const Bytes& key,
@@ -601,6 +657,7 @@ int main() {
         check_update_collisions();
         check_word_conditions();
         check_condition_chain();
+        check_shared_hint_slot();
         check_split_reads();
         check_large_chains();
         std::mt19937 random(seed);

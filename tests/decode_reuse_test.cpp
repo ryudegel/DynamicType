@@ -68,6 +68,22 @@ void check_sequence(const DSS::CTypeRegistry& registry, Profile profile) {
             holder->to_cdr_buffer(profile) == full, "aliased first decode");
 }
 
+void check_output_reuse(const DSS::CTypeRegistry& registry) {
+    Bytes out{0x81U};
+    DSS::CdrStream::write_header(out);
+    require(out == Bytes{0x81U, 0U, 1U, 0U, 0U}, "header must append to existing bytes");
+
+    const auto item = Data::create(registry, "Sensor");
+    require(item != nullptr, "create output sample");
+    for (const auto size : {524291U, 0U, 1048576U, 3U}) {
+        Sensor sample{-1, 2, -3, 4, -5, Bytes(size, 0x3cU)};
+        if (!sample.payload.empty()) { sample.payload.back() = 0xffU; }
+        const auto expected = sample.to_cdr_buffer();
+        require(item->from_cdr_buffer(expected) && item->to_cdr_buffer(out) == expected.size() &&
+                out == expected, "reused output must replace the count and all payload bytes");
+    }
+}
+
 void check_word_layout(Profile profile) {
     DSS::CTypeRegistry registry;
     require(registry.load_idl_string(
@@ -215,6 +231,7 @@ int main(int argc, char** argv) try {
         check_word_layout(profile);
         check_nested(profile);
     }
+    check_output_reuse(registry);
     check_schema_slots();
     check_results(registry);
     std::cout << "PASS decode rollback, retry, aliasing and retained results\n";

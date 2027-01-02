@@ -185,11 +185,17 @@ struct DssDomainShmStore::Impl final {
                (actual.conditions == stored.conditions) && (actual.type == stored.type);
     }
 
-    bool bind(const std::string& topic, const Schema& value)
+    const Schema* committedSchema(const std::string& topic) const
     {
         const auto known{registered.find(topic)};
-        if (known != registered.end()) {
-            return matches(value, known->second);
+        return (known == registered.end()) ? nullptr : &known->second;
+    }
+
+    bool bind(const std::string& topic, const Schema& value)
+    {
+        const auto* const known{committedSchema(topic)};
+        if (known != nullptr) {
+            return matches(value, *known);
         }
         if (!table.registerSchema(topic, value)) {
             return false;
@@ -407,7 +413,7 @@ bool DssDomainShmStore::upsert_raw(const std::string& topic, const Bytes& key,
                                   const Bytes& cdr)
 {
     const CShmRobustLockGuard guard{impl_->mutex};
-    return impl_->table.upsert(topic, key, conditions, count, cdr);
+    return impl_->table.upsert(topic, key, conditions, count, cdr, impl_->committedSchema(topic));
 }
 
 bool DssDomainShmStore::upsert_words(const std::string& topic, const Bytes& frame,
@@ -416,9 +422,7 @@ bool DssDomainShmStore::upsert_words(const std::string& topic, const Bytes& fram
                                       const std::size_t count)
 {
     const CShmRobustLockGuard guard{impl_->mutex};
-    const auto known{impl_->registered.find(topic)};
-    const Schema* const committed{(known == impl_->registered.end()) ? nullptr : &known->second};
-    return impl_->table.upsertWords(topic, frame, keys, conditions, count, committed);
+    return impl_->table.upsertWords(topic, frame, keys, conditions, count, impl_->committedSchema(topic));
 }
 
 Bytes DssDomainShmStore::upsert(const std::string& topic, const CDynamicInstance& inst)
@@ -456,7 +460,7 @@ Bytes DssDomainShmStore::upsert(const std::string& topic, const CDynamicInstance
     if (!impl_->bind(topic, schema)) {
         return {};
     }
-    if (!impl_->table.upsert(topic, key, conditions, schema.conditions, payload)) {
+    if (!impl_->table.upsert(topic, key, conditions, schema.conditions, payload, &schema)) {
         payload.clear();
     }
     return payload;

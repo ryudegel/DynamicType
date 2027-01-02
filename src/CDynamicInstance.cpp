@@ -10,6 +10,7 @@
 #include "CDynamicInstance.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <cmath>
@@ -72,10 +73,8 @@ std::string read_char_array(const std::vector<uint8_t>& bytes, const size_t star
 } // namespace
 
 void CdrStream::write_header(std::vector<uint8_t>& buf) {
-    buf.push_back(0x00);
-    buf.push_back(0x01); // CDR_LE
-    buf.push_back(0x00);
-    buf.push_back(0x00);
+    constexpr std::array<uint8_t, ENCAPSULATION_HEADER_SIZE> header{0U, 1U, 0U, 0U}; // CDR_LE
+    buf.insert(buf.end(), header.begin(), header.end());
 }
 
 bool CdrStream::verify_and_skip_header(const uint8_t* data, size_t size, size_t& offset) {
@@ -2535,14 +2534,17 @@ struct CDynamicInstance::Impl {
         CdrStream::write_header(out_buf);
         if (words_ != 0U) {
             auto offset = CdrStream::ENCAPSULATION_HEADER_SIZE;
-            out_buf.resize(offset + (words_ * sizeof(uint32_t)));
+            // Include any trailing sequence count in the fixed prefix. Append
+            // the payload separately so resize does not zero-fill it first.
+            out_buf.resize(offset + (fields_.size() * sizeof(uint32_t)));
             for (std::size_t i{0U}; i < words_; ++i) {
                 static_cast<void>(std::memcpy(&out_buf.at(offset), word_address(fields_.at(i)), sizeof(uint32_t)));
                 offset += sizeof(uint32_t);
             }
             if (words_ != fields_.size()) {
                 const auto& bytes = std::get<std::vector<uint8_t>>(fields_.back());
-                append_cdr_scalar(out_buf, cdr_count(bytes.size()));
+                const auto length = cdr_count(bytes.size());
+                static_cast<void>(std::memcpy(&out_buf.at(offset), &length, sizeof(length)));
                 out_buf.insert(out_buf.end(), bytes.begin(), bytes.end());
             }
             return out_buf.size();
