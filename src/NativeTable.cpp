@@ -488,9 +488,7 @@ void Table::addIndexes(const Id page, Row& row, const Id oldPage)
         mark(oldPage, State::Retiring);
         writeId(payload(oldPage) + offsetof(Row, retiredNext), 0U);
     }
-    for (std::size_t i{0U}; i < columns; ++i) {
-        const bool added{indexed(row, i)};
-        const bool removed{(oldPage != 0U) && indexed(old, i)};
+    const auto link = [&](const std::size_t i, const bool added, const bool removed) {
         // A bucket chain has no ordering contract. Keep the position for
         // equal buckets, even on a hash collision: matches checks full bytes.
         const bool same{removed && added && (old.buckets.at(i) == row.buckets.at(i))};
@@ -527,6 +525,18 @@ void Table::addIndexes(const Id page, Row& row, const Id oldPage)
             }
             writeId(location, page);
         }
+    };
+    if (row.isSchema != 0U) {
+        link(directory, true, oldPage != 0U);
+    } else {
+        // Untyped rows may gain or lose indexes on replacement. Visit both
+        // active ranges, but never touch a nonexistent condition column.
+        link(primary, true, oldPage != 0U);
+        const auto last{(std::max)(row.conditionCount, old.conditionCount)};
+        for (std::size_t i{1U}; i <= last; ++i) {
+            link(i, i <= row.conditionCount, i <= old.conditionCount);
+        }
+        link(all, true, oldPage != 0U);
     }
 }
 
@@ -742,11 +752,11 @@ void Table::retire(const Id page, const Row& row, const Id previous)
 {
     mark(page, State::Retiring);
     writeId(payload(page) + offsetof(Row, retiredNext), previous);
-    for (std::size_t i{0U}; i < columns; ++i) {
-        if (indexed(row, i)) {
-            redirect(page, row, i, 0U);
-        }
+    // Erase only reaches data rows. Directory entries are never erased.
+    for (std::size_t i{primary}; i <= row.conditionCount; ++i) {
+        redirect(page, row, i, 0U);
     }
+    redirect(page, row, all, 0U);
 }
 
 void Table::commit(const Id added, const Id removed)
@@ -1059,13 +1069,13 @@ bool Table::upsertInputs(const std::string& topic, Inputs& input, const std::siz
     // domain-locked store passes its committed schema for this exact topic.
     Row found{};
     if ((committed != nullptr) && (committed->hash != 0U)) {
-        if ((committed->conditions != count) || ((committed->keys > 0U) && (key.size == 0U))) {
+        if ((committed->conditions != count) || ((committed->keys == 0U) != (key.size == 0U))) {
             return false;
         }
     } else {
         const Id descriptor{find({name, empty(), directory, topicBucket}, found)};
         if ((descriptor != 0U) && (found.schemaHash != 0U) &&
-            ((found.conditionCount != count) || ((found.schemaKeys > 0U) && (key.size == 0U)))) {
+            ((found.conditionCount != count) || ((found.schemaKeys == 0U) != (key.size == 0U)))) {
             return false;
         }
     }

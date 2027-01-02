@@ -209,7 +209,7 @@ struct DssDomainShmStore::Impl final {
     // Unregistered static topics are permitted. Never cache a miss or a
     // placeholder, since another process can register a schema later.
     bool compatible(const std::string& topic, const CTypeRegistry* const types,
-                    const std::string& type)
+                    const std::string& type, const std::size_t column = Table::all)
     {
         if (types == nullptr) {
             return false;
@@ -230,7 +230,8 @@ struct DssDomainShmStore::Impl final {
         // name. Query the caller's registry on every read, including after
         // a dependency reload or reuse of a registry address.
         const auto& stored{known->second};
-        if ((descriptor->fq_name != stored.type) ||
+        if (((column < Table::all) && (column > stored.conditions)) ||
+            (descriptor->fq_name != stored.type) ||
             (descriptor->key_member_indices.size() != stored.keys) ||
             (descriptor->cond_member_indices.size() != stored.conditions) || (stored.hash == 0U)) {
             return false;
@@ -278,7 +279,7 @@ struct DssDomainShmStore::Impl final {
         std::size_t count{0U};
         {
             const CShmRobustLockGuard guard{mutex};
-            if (!compatible(topic, registry, type)) {
+            if (!compatible(topic, registry, type, column)) {
                 return {};
             }
             // Only an indexed word condition can return a directly owned tail.
@@ -455,16 +456,24 @@ Bytes DssDomainShmStore::upsert(const std::string& topic, const CDynamicInstance
         return payload;
     }
     const Bytes key{inst.extract_composite_key_bytes()};
-    Conditions conditions{};
-    for (std::size_t i{0U}; i < schema.conditions; ++i) {
-        conditions.at(i) = inst.extract_cond_slot_bytes(i);
-    }
-    const CShmRobustLockGuard guard{impl_->mutex};
-    if (!impl_->bind(topic, schema)) {
-        return {};
-    }
-    if (!impl_->table.upsert(topic, key, conditions, schema.conditions, payload, &schema)) {
-        payload.clear();
+    const auto write = [this, &topic, &schema, &key, &payload](const Conditions& conditions) {
+        const CShmRobustLockGuard guard{impl_->mutex};
+        if (!impl_->bind(topic, schema)) {
+            payload.clear();
+            return;
+        }
+        if (!impl_->table.upsert(topic, key, conditions, schema.conditions, payload, &schema)) {
+            payload.clear();
+        }
+    };
+    if (schema.conditions == 0U) {
+        write(detail::empty_conditions());
+    } else {
+        Conditions conditions{};
+        for (std::size_t i{0U}; i < schema.conditions; ++i) {
+            conditions.at(i) = inst.extract_cond_slot_bytes(i);
+        }
+        write(conditions);
     }
     return payload;
 }
@@ -720,7 +729,7 @@ bool DssDomainShmStore::find_first_by_cond_slot(const std::string& topic, const 
         if ((slot >= MAX_COND_FIELDS) || (out.schema == nullptr)) {
             return false;
         }
-        if (!impl_->compatible(topic, out.get_registry_ptr(), out.schema->fq_name)) {
+        if (!impl_->compatible(topic, out.get_registry_ptr(), out.schema->fq_name, slot + 1U)) {
             return false;
         }
         if (impl_->table.select(topic, slot + 1U, key, nullptr, &bytes) == 0U) {
@@ -742,7 +751,7 @@ std::size_t DssDomainShmStore::for_each_by_cond_slot(
     std::size_t matched{0U};
     {
         const CShmRobustLockGuard guard{impl_->mutex};
-        if (!impl_->compatible(topic, cursor.get_registry_ptr(), cursor.schema->fq_name)) {
+        if (!impl_->compatible(topic, cursor.get_registry_ptr(), cursor.schema->fq_name, slot + 1U)) {
             return 0U;
         }
         matched = impl_->table.select(topic, slot + 1U, key, &rows, nullptr);

@@ -13,3 +13,23 @@ struct IndexedPacket {
     @cond long zone;
     sequence<octet> payload;
 };
+
+module GroupOne {
+    enum Kind { FIRST = 1, SECOND = 2, OTHER = 3 };
+    @final
+    union SampleChoice switch (Kind) {
+        case FIRST: long integer;
+        case SECOND: Reading reading;
+        default: sequence<octet, 8> bytes;
+    };
+};
+
+module GroupTwo {
+    enum Kind { FIRST = 5, SECOND = 7 };
+    @final
+    struct Envelope {
+        @key ::GroupOne::Kind kind;
+        @optional ::GroupOne::SampleChoice choice;
+        long size;
+    };
+};

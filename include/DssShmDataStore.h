@@ -33,6 +33,21 @@ struct StaticProfile<StaticT, std::void_t<decltype(StaticT::XCDR1_OPTIONAL)>> {
         ? CdrProfile::Xcdr1Final : CdrProfile::DssLegacy};
 };
 
+// Hand-written readers without generated metadata may read untyped raw slots.
+template<typename T, typename = void>
+struct NoConditions : std::false_type {};
+
+template<typename T>
+struct NoConditions<T, std::void_t<decltype(T::COND_COUNT)>>
+    : std::bool_constant<T::COND_COUNT == 0U> {};
+
+// Preserve the raw API without constructing four unused vectors on each write.
+inline const std::array<std::vector<uint8_t>, MAX_COND_FIELDS>& empty_conditions()
+{
+    static const std::array<std::vector<uint8_t>, MAX_COND_FIELDS> empty{};
+    return empty;
+}
+
 template<typename T, typename = void>
 struct WordIndexes : std::false_type {};
 
@@ -263,11 +278,17 @@ public:
         if (reg == nullptr) {
             return 0U;
         }
+        int slot{-1};
+        const auto bytes = build_cond_key_for_type(fq_type_name, cond_field_name, target_value, slot);
+        if ((slot < 0) || bytes.empty()) {
+            return 0U;
+        }
         auto cursor = CDynamicInstance::create(*reg, fq_type_name);
         if (cursor == nullptr) {
             return 0U;
         }
-        return for_each_by_cond(topic_name, fq_type_name, cond_field_name, target_value, *cursor, std::forward<Callback>(cb));
+        return for_each_by_cond_slot(topic_name, static_cast<std::size_t>(slot), bytes, *cursor,
+            [&cb](CDynamicInstance& cur) { cb(cur); });
     }
 
     template <typename ValType>
@@ -318,12 +339,18 @@ public:
         }
         const auto pk_bytes = obj.extract_composite_key_bytes();
         auto cdr_bytes = obj.to_cdr_buffer();
-        std::array<std::vector<uint8_t>, MAX_COND_FIELDS> conds{};
-        for (std::size_t s{0U}; s < num_conds; ++s) {
-            conds.at(s) = obj.extract_cond_slot_bytes(s);
-        }
-        if (!upsert_raw(topic_name, pk_bytes, conds, num_conds, cdr_bytes)) {
-            cdr_bytes.clear();
+        if constexpr (num_conds == 0U) {
+            if (!upsert_raw(topic_name, pk_bytes, detail::empty_conditions(), 0U, cdr_bytes)) {
+                cdr_bytes.clear();
+            }
+        } else {
+            std::array<std::vector<uint8_t>, MAX_COND_FIELDS> conds{};
+            for (std::size_t s{0U}; s < num_conds; ++s) {
+                conds.at(s) = obj.extract_cond_slot_bytes(s);
+            }
+            if (!upsert_raw(topic_name, pk_bytes, conds, num_conds, cdr_bytes)) {
+                cdr_bytes.clear();
+            }
         }
         return cdr_bytes;
     }
@@ -361,40 +388,45 @@ public:
         const std::vector<uint8_t>& cond_key_bytes,
         std::vector<StaticT>& out_list)
     {
-        if (detail::StaticProfile<StaticT>::value != profile()) {
+        if constexpr (detail::NoConditions<StaticT>::value) {
             out_list.clear();
             return 0U;
-        }
-        size_t prefix{0U};
-        if constexpr (detail::SplitFrame<StaticT>::value) {
-            prefix = StaticT::dss_prefix_size;
-            if (!out_list.empty()) {
-                return reuse_static_rows(topic_name, cond_slot, cond_key_bytes, out_list);
-            }
         } else {
-            out_list.clear();
-        }
-        visit_static_rows(topic_name, cond_slot, cond_key_bytes, prefix,
-            [&out_list](RawRows& rows, const RawRows& headers, size_t count) {
-                out_list.reserve(count);
-                for (size_t i{0U}; i < count; ++i) {
-                    auto& bytes{rows.at(i)};
-                    if constexpr (detail::SplitFrame<StaticT>::value) {
-                        if ((i < headers.size()) && !headers.at(i).empty()) {
-                            auto& item{out_list.emplace_back()};
-                            if (!item.dss_take_indexed(headers.at(i), bytes)) {
-                                out_list.pop_back();
+            if (detail::StaticProfile<StaticT>::value != profile()) {
+                out_list.clear();
+                return 0U;
+            }
+            size_t prefix{0U};
+            if constexpr (detail::SplitFrame<StaticT>::value) {
+                prefix = StaticT::dss_prefix_size;
+                if (!out_list.empty()) {
+                    return reuse_static_rows(topic_name, cond_slot, cond_key_bytes, out_list);
+                }
+            } else {
+                out_list.clear();
+            }
+            visit_static_rows(topic_name, cond_slot, cond_key_bytes, prefix,
+                [&out_list](RawRows& rows, const RawRows& headers, size_t count) {
+                    out_list.reserve(count);
+                    for (size_t i{0U}; i < count; ++i) {
+                        auto& bytes{rows.at(i)};
+                        if constexpr (detail::SplitFrame<StaticT>::value) {
+                            if ((i < headers.size()) && !headers.at(i).empty()) {
+                                auto& item{out_list.emplace_back()};
+                                if (!item.dss_take_indexed(headers.at(i), bytes)) {
+                                    out_list.pop_back();
+                                }
+                                continue;
                             }
-                            continue;
+                        }
+                        StaticT item{};
+                        if (detail::decode_record(item, bytes.data(), bytes.size())) {
+                            out_list.push_back(std::move(item));
                         }
                     }
-                    StaticT item{};
-                    if (detail::decode_record(item, bytes.data(), bytes.size())) {
-                        out_list.push_back(std::move(item));
-                    }
-                }
-            });
-        return out_list.size();
+                });
+            return out_list.size();
+        }
     }
 
     template <typename StaticT, typename Callback>
@@ -404,39 +436,43 @@ public:
         const std::vector<uint8_t>& cond_key_bytes,
         Callback&& cb)
     {
-        if (detail::StaticProfile<StaticT>::value != profile()) { return 0U; }
-        size_t matched = 0;
-        StaticT reusable{};
-        // Both visitors finish synchronously, including nested calls. A
-        // reference wrapper avoids allocating storage for the closure.
-        if constexpr (detail::ReusableOctets<StaticT>::value) {
-            const auto visit = [&reusable, &matched, &cb](RawRows& rows, const RawRows& headers, size_t count) {
-                for (size_t i{0U}; i < count; ++i) {
-                    auto& bytes{rows.at(i)};
-                    const bool split{(i < headers.size()) && !headers.at(i).empty()};
-                    if (split ? reusable.dss_take_indexed(headers.at(i), bytes)
-                              : reusable.dss_read_indexed(bytes.data(), bytes.size())) {
-                        ++matched;
-                        cb(reusable);
-                        if (split) {
-                            // Return only the buffer still owned by the cursor.
-                            reusable.dss_octets().swap(bytes);
+        if constexpr (detail::NoConditions<StaticT>::value) {
+            return 0U;
+        } else {
+            if (detail::StaticProfile<StaticT>::value != profile()) { return 0U; }
+            size_t matched = 0;
+            StaticT reusable{};
+            // Both visitors finish synchronously, including nested calls. A
+            // reference wrapper avoids allocating storage for the closure.
+            if constexpr (detail::ReusableOctets<StaticT>::value) {
+                const auto visit = [&reusable, &matched, &cb](RawRows& rows, const RawRows& headers, size_t count) {
+                    for (size_t i{0U}; i < count; ++i) {
+                        auto& bytes{rows.at(i)};
+                        const bool split{(i < headers.size()) && !headers.at(i).empty()};
+                        if (split ? reusable.dss_take_indexed(headers.at(i), bytes)
+                                  : reusable.dss_read_indexed(bytes.data(), bytes.size())) {
+                            ++matched;
+                            cb(reusable);
+                            if (split) {
+                                // Return only the buffer still owned by the cursor.
+                                reusable.dss_octets().swap(bytes);
+                            }
                         }
                     }
-                }
-            };
-            visit_static_rows(topic_name, cond_slot, cond_key_bytes, StaticT::dss_prefix_size, std::cref(visit));
-        } else {
-            const auto visit = [&reusable, &cb, &matched](const uint8_t* data, size_t len) {
-                if (reusable.from_cdr_buffer(data, len)) {
-                    ++matched;
-                    cb(reusable);
-                }
-            };
-            static_cast<void>(for_each_raw_cdr_by_cond_slot(
-                topic_name, cond_slot, cond_key_bytes, std::cref(visit)));
+                };
+                visit_static_rows(topic_name, cond_slot, cond_key_bytes, StaticT::dss_prefix_size, std::cref(visit));
+            } else {
+                const auto visit = [&reusable, &cb, &matched](const uint8_t* data, size_t len) {
+                    if (reusable.from_cdr_buffer(data, len)) {
+                        ++matched;
+                        cb(reusable);
+                    }
+                };
+                static_cast<void>(for_each_raw_cdr_by_cond_slot(
+                    topic_name, cond_slot, cond_key_bytes, std::cref(visit)));
+            }
+            return matched;
         }
-        return matched;
     }
 
     template <typename StaticT>

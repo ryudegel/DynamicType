@@ -2494,7 +2494,8 @@ struct CDynamicInstance::Impl {
 
     void extract_key_into(std::vector<uint8_t>& out) const {
         out.clear();
-        if (!schema || !registry) { return; }
+        // All writes to a keyless topic share a single empty key.
+        if (!schema || !registry || schema->key_member_indices.empty()) { return; }
         if (words_ != 0U) {
             const auto& keys = schema->key_member_indices;
             out.resize(keys.size() * sizeof(uint32_t));

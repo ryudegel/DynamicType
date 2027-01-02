@@ -187,7 +187,6 @@ public:
         staged.custom_cache_path_ = custom_cache_path_;
         staged.file_index_built_ = file_index_built_;
         staged.loaded_files_ = loaded_files_;
-        staged.included_raw_names_ = included_raw_names_;
         staged.file_index_map_ = file_index_map_;
         staged.types_ = types_;
         staged.short_name_to_fqn_ = short_name_to_fqn_;
@@ -219,7 +218,6 @@ public:
         root_dir_.swap(staged.root_dir_);
         file_index_built_ = staged.file_index_built_;
         loaded_files_.swap(staged.loaded_files_);
-        included_raw_names_.swap(staged.included_raw_names_);
         file_index_map_.swap(staged.file_index_map_);
         short_name_to_fqn_.swap(staged.short_name_to_fqn_);
         constants_.swap(staged.constants_);
@@ -928,7 +926,8 @@ public:
         return resolved;
     }
 
-    // [Optimization] O(1) enum_value_map_ lookup
+    // A short label can appear in unrelated modules. Prefer the lexical
+    // scope of the union to the last short alias entered in the registry.
     int32_t resolve_enum_or_int(const std::string& raw_expr, const std::string& scope) const {
         std::string clean = strip_parens_and_quotes(raw_expr);
         if (clean.empty()) { return 0; }
@@ -940,6 +939,12 @@ public:
         }
 
         std::string norm = normalize_fqn(clean);
+        if (clean.rfind("::", 0U) != 0U) {
+            for (auto current = scope; !current.empty(); current = extract_scope(current)) {
+                const auto candidate = enum_value_map_.find(join_scope(current, norm));
+                if (candidate != enum_value_map_.end()) { return candidate->second; }
+            }
+        }
         if (auto it = enum_value_map_.find(norm); it != enum_value_map_.end()) {
             return it->second;
         }
@@ -1168,6 +1173,7 @@ private:
                     return false;
                 }
                 enum_value_map_[enumerator.name] = enumerator.value;
+                enum_value_map_[join_scope(extract_scope(td.fq_name), enumerator.name)] = enumerator.value;
                 enum_value_map_[td.fq_name + "::" + enumerator.name] = enumerator.value;
             }
 
@@ -1200,7 +1206,6 @@ private:
     bool file_index_built_ = false;
 
     std::unordered_set<std::string> loaded_files_;
-    std::unordered_set<std::string> included_raw_names_;
     std::unordered_map<std::string, fs::path> file_index_map_;
 
     std::unordered_map<std::string, TypeDescriptor> types_;
@@ -1264,6 +1269,10 @@ private:
     static uintmax_t compute_schema_fingerprint(const std::vector<SchemaFileMeta>& files) noexcept {
         uint64_t h = 14695981039346656037ULL;
         auto mix = [&](uint64_t v) noexcept { h ^= v; h *= 1099511628211ULL; };
+        // Reparse directories whose cached descriptors predate scoped IDL
+        // members and lexical enum resolution. The binary layout is unchanged.
+        constexpr uint64_t parserRevision{1U};
+        mix(parserRevision);
         mix(static_cast<uint64_t>(files.size()));
         for (const auto& f : files) {
             for (const char c : f.rel_path) {
@@ -1420,41 +1429,35 @@ private:
         // Skip redundant <include> resolution during bulk directory loading
         if (is_bulk_loading_) { return true; }
 
-        std::string raw_key = file_path.filename().string();
-        if (!raw_key.empty() && included_raw_names_.count(raw_key)) {
-            return true;
-        }
-
-        fs::path resolved_p = resolve_path(file_path, caller_dir);
-        if (resolved_p.empty()) { return false; }
-
-        if (!raw_key.empty()) { included_raw_names_.insert(raw_key); }
-        return load_file_fast_no_resolve(resolved_p);
+        // load_file_fast_no_resolve deduplicates resolved paths, including
+        // cyclic includes. Distinct modules may use the same basename.
+        const auto resolved = resolve_path(file_path, caller_dir);
+        return !resolved.empty() && load_file_fast_no_resolve(resolved);
     }
 
     fs::path resolve_path(const fs::path& p, const fs::path& caller_dir = {}) const {
-        // 1) O(1) in-memory file_index_map_ lookup (zero disk syscalls)
-        std::string fname = p.filename().string();
-        if (auto it = file_index_map_.find(fname); it != file_index_map_.end()) {
-            return it->second;
+        // An explicit path and a file relative to the including schema
+        // take precedence over the recursive basename index.
+        std::error_code ec;
+        if (p.is_absolute()) {
+            return fs::is_regular_file(p, ec) ? p.lexically_normal() : fs::path{};
         }
+        if (!caller_dir.empty() && fs::is_regular_file(caller_dir / p, ec)) {
+            return fs::absolute(caller_dir / p, ec).lexically_normal();
+        }
+        if (caller_dir.empty() && fs::is_regular_file(p, ec)) {
+            return fs::absolute(p, ec).lexically_normal();
+        }
+        if (fs::is_regular_file(root_dir_ / p, ec)) {
+            return fs::absolute(root_dir_ / p, ec).lexically_normal();
+        }
+        if (!caller_dir.empty() && fs::is_regular_file(p, ec)) {
+            return fs::absolute(p, ec).lexically_normal();
+        }
+
         std::string flat_name = p.string();
         std::replace(flat_name.begin(), flat_name.end(), '/', '_');
         std::replace(flat_name.begin(), flat_name.end(), '\\', '_');
-        if (auto it = file_index_map_.find(flat_name); it != file_index_map_.end()) {
-            return it->second;
-        }
-
-        // 2) Fallback filesystem check using absolute/lexically_normal
-        std::error_code ec;
-        if (fs::exists(p, ec) && fs::is_regular_file(p, ec)) { return fs::absolute(p, ec).lexically_normal(); }
-        if (!caller_dir.empty() && fs::exists(caller_dir / p, ec) && fs::is_regular_file(caller_dir / p, ec)) {
-            return fs::absolute(caller_dir / p, ec).lexically_normal();
-        }
-        if (fs::exists(root_dir_ / p, ec) && fs::is_regular_file(root_dir_ / p, ec)) {
-            return fs::absolute(root_dir_ / p, ec).lexically_normal();
-        }
-
         fs::path cur = caller_dir.empty() ? root_dir_ : caller_dir;
         for (int i = 0; i < 6 && !cur.empty(); ++i) {
             if (fs::exists(cur / p, ec) && fs::is_regular_file(cur / p, ec)) {
@@ -1465,6 +1468,12 @@ private:
             }
             if (cur == cur.parent_path()) { break; }
             cur = cur.parent_path();
+        }
+        if (auto it = file_index_map_.find(flat_name); it != file_index_map_.end()) {
+            return it->second;
+        }
+        if (auto it = file_index_map_.find(p.filename().string()); it != file_index_map_.end()) {
+            return it->second;
         }
         return {};
     }
@@ -1993,7 +2002,8 @@ private:
         merged.reserve(tokens.size());
         for (size_t k = 0; k < tokens.size(); ++k) {
             if (tokens[k] == "::") {
-                if (!merged.empty() && k + 1 < tokens.size() && is_ident(merged.back()) && is_ident(tokens[k + 1])) {
+                if (!merged.empty() && k + 1 < tokens.size() && is_ident(merged.back()) &&
+                    is_ident(tokens[k + 1]) && !starts_scoped_name(merged)) {
                     merged.back() += "::" + tokens[++k];
                 } else if (k + 1 < tokens.size() && is_ident(tokens[k + 1])) {
                     merged.push_back(tokens[++k]);
@@ -2011,15 +2021,35 @@ private:
         return ::DSS::text::alphanumeric(c) || c == '_';
     }
 
+    static std::string annotation_name(const std::string& token) {
+        auto name = to_lower(normalize_fqn(token));
+        if ((name.rfind("idl::", 0U) == 0U) || (name.rfind("builtin::", 0U) == 0U)) {
+            return extract_short_name(name);
+        }
+        return name;
+    }
+
+    // In "@key ::Common::Id id" the scope separator begins the type,
+    // whereas in "@IDL::key" it belongs to the annotation itself.
+    static bool starts_scoped_name(const std::vector<std::string>& tokens) {
+        const auto& previous{tokens.back()};
+        if ((previous == "typedef") || (previous == "const") ||
+            (previous == "case") || (previous == "optional")) {
+            return true;
+        }
+        if ((tokens.size() < 2U) || (tokens.at(tokens.size() - 2U) != "@")) {
+            return false;
+        }
+        const auto name{annotation_name(previous)};
+        return (name == "key") || (name == "optional") || (name == "cond") || (name == "dss::cond");
+    }
+
     // Called with pos immediately after '@'. Unknown annotations retain
     // their prior balanced-argument handling. Do not guess hashed IDs.
     bool parse_annotation(const std::vector<std::string>& tokens, std::size_t& pos,
                           MemberDescriptor* member) {
         if (pos >= tokens.size()) { return false; }
-        auto name = to_lower(normalize_fqn(tokens[pos++]));
-        if ((name.rfind("idl::", 0U) == 0U) || (name.rfind("builtin::", 0U) == 0U)) {
-            name = extract_short_name(name);
-        }
+        const auto name = annotation_name(tokens[pos++]);
         if (name == "hashid") { return false; }
         std::string_view argument;
         const bool has_args = (pos < tokens.size()) && (tokens[pos] == "(");

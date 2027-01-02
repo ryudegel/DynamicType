@@ -86,8 +86,10 @@ def native_store(text):
     text = part(text, "Instances collect(", "DssDomainShmStore::DssDomainShmStore(",
                 lambda s: timed(s, Decode="value->from_snapshot(head->data(), head->size(), bytes, profile)",
                                 Create="std::make_shared<CDynamicInstance>(*prototype)"))
+    schema = ("compatible(topic, registry, type, column)" if "compatible(topic, registry, type, column)" in text
+              else "compatible(topic, registry, type)")
     text = part(text, "Instances collect(", "DssDomainShmStore::DssDomainShmStore(",
-                lambda s: timed(guard(s), SchemaCheck="compatible(topic, registry, type)",
+                lambda s: timed(guard(s), SchemaCheck=schema,
                                 Create="CDynamicInstance::create(*registry, type)",
                                 Decode="value->from_cdr_buffer(bytes, profile)",
                                 Append="values.push_back(std::move(value))"))

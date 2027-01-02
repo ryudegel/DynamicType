@@ -182,6 +182,41 @@ void test_runtime(Registry& reg) {
     require(reg.get_type("Edited")->get_member_id("next") == 42U, "recompute implicit ID");
 }
 
+void test_scoped_includes() {
+    const Scratch scratch;
+    const auto a = scratch.root / "left";
+    const auto b = scratch.root / "right";
+    require(fs::create_directory(a) && fs::create_directory(b), "include subdirectories");
+    {
+        std::ofstream{a / "types.idl"} << "module Left { enum State { IDLE = 2, READY = 42 }; };";
+        std::ofstream{b / "types.idl"} << "module Right { enum State { IDLE = 5, READY = 7 }; };";
+        std::ofstream{a / "entry.idl"} <<
+            "#include \"types.idl\"\n"
+            "#include \"../right/types.idl\"\n"
+            "module Left { union Choice switch(State) { case IDLE: long a; case READY: long b; }; };";
+    }
+
+    Registry reg{scratch.root};
+    require(reg.load_idl_file(fs::absolute(a / "entry.idl")), "load relative includes");
+    const auto* const choice = reg.get_type("Left::Choice");
+    require(reg.all_types().count("Left::State") && reg.all_types().count("Right::State") &&
+            choice && choice->members.size() == 2U &&
+            choice->members.at(0U).case_discriminators == std::vector<std::int32_t>{2} &&
+            choice->members.at(1U).case_discriminators == std::vector<std::int32_t>{42},
+            "same basename or scoped label was shadowed");
+    require(!reg.load_idl_file(fs::absolute(scratch.root / "missing" / "types.idl")),
+            "missing absolute path replaced by basename");
+
+    const auto file = scratch.root / "cache.bin";
+    Registry loaded;
+    std::size_t count{0U};
+    require(reg.save_binary_cache(file, 3U, 2027U) && loaded.load_binary_cache(file, count, 2027U, 3U) &&
+            loaded.resolve_enum_or_int("READY", "Left::Choice") == 42 &&
+            loaded.resolve_enum_or_int("READY", "Right") == 7 &&
+            loaded.resolve_enum_or_int("Right::READY", "Left") == 7,
+            "cached scoped enumerators");
+}
+
 void test_file_retry() {
     const Scratch scratch;
     const auto path = scratch.root / "source.idl";
@@ -235,6 +270,7 @@ int main() {
     test_sources(registry);
     test_failures(registry);
     test_runtime(registry);
+    test_scoped_includes();
     test_file_retry();
     test_cache(registry);
     std::cout << "PASS member IDs, inheritance, validation, hash, cache and freeze\n";

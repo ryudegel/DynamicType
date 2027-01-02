@@ -107,6 +107,82 @@ void check_index_bytes(Store& store) {
             (read == expected), "non-leading keys must use normal encoding");
 }
 
+// A hand-written static adapter with no condition encoder.
+struct NoCondSensor : Sensor {
+    static constexpr std::size_t COND_COUNT{0U};
+    Bytes extract_cond_slot_bytes(std::size_t) const = delete;
+};
+
+void check_no_conditions(int domain, Store& peer) {
+    const std::string topic{"Latest"};
+    const std::string type{"ReadingWithoutKey"};
+    DSS::CTypeRegistry types;
+    require(types.load_idl_string("struct ReadingWithoutKey { long id; string note; };"),
+            "keyless schema");
+    Store store(domain, capacity, types);
+    auto item = DSS::CDynamicInstance::create(types, type);
+    auto probe = DSS::CDynamicInstance::create(types, type);
+    require(item && probe && item->set_int64("id", 1) &&
+            item->set("note", std::string{"first"}) && item->extract_composite_key_bytes().empty(),
+            "keyless sample");
+    const auto first = item->to_cdr_buffer();
+    require(store.upsert(topic, *item) == first && item->set_int64("id", 2) &&
+            item->set("note", std::string{"replacement"}), "keyless insert");
+    const auto second = item->to_cdr_buffer();
+    require(first != second && store.upsert(topic, *item) == second &&
+            store.find_by_key(topic, *probe, *probe) && probe->to_cdr_buffer() == second &&
+            store.get_all(topic, type).size() == 1U, "keyless upsert must replace the only row");
+    require(!store.upsert_raw(topic, {1U}, {}, 0U, first) &&
+            !peer.upsert_raw(topic, {1U}, {}, 0U, first) &&
+            !peer.upsert_raw(topic, {}, {}, 1U, first), "raw write bypassed keyless metadata");
+
+    const auto created = DSS::CDynamicInstance::get_create_call_count();
+    std::size_t calls{0U};
+    const auto visit = [&calls](DSS::CDynamicInstance&) { ++calls; };
+    const Bytes token{7U};
+    require(store.for_each_by_cond(topic, type, "id", 2, visit) == 0U &&
+            store.find_by_cond(topic, type, "id", 2).empty() &&
+            store.find_by_cond_slot(topic, type, 0U, token).empty() &&
+            !store.find_first_by_cond_slot(topic, 0U, token, *probe) &&
+            store.for_each_by_cond_slot(topic, 0U, token, *probe, visit) == 0U &&
+            store.erase_by_cond(topic, type, "id", 2) == 0U &&
+            calls == 0U && DSS::CDynamicInstance::get_create_call_count() == created,
+            "absent condition triggered a cursor or callback");
+    require(store.count(topic) == 1U && store.erase_by_key(topic, *probe) &&
+            store.count(topic) == 0U, "keyless erase");
+
+    // An untyped topic can carry an explicit raw index independent of its decoder.
+    const std::string raw{"IndexedRaw"};
+    Conditions slots{};
+    slots.at(0U) = token;
+    require(peer.ensure_topic(raw) && peer.upsert_raw(raw, {}, slots, 1U, first) &&
+            store.find_by_cond_slot(raw, type, 0U, token).size() == 1U &&
+            store.find_first_by_cond_slot(raw, 0U, token, *probe) && probe->to_cdr_buffer() == first &&
+            store.for_each_by_cond_slot(raw, 0U, token, *probe, visit) == 1U && calls == 1U,
+            "untyped raw indexes must remain readable");
+    require(peer.upsert_raw(raw, {}, {}, 0U, second) &&
+            store.find_by_cond_slot(raw, type, 0U, token).empty() &&
+            peer.erase_raw_by_key(raw, {}), "removed raw index still visible");
+
+    const std::string keyed{"NoCondSensor"};
+    NoCondSensor sample{};
+    sample.site_id = 1;
+    require(peer.upsert_static(keyed, sample) == sample.to_cdr_buffer(), "keyed static insert");
+    sample.site_id = 2;
+    require(peer.upsert_static(keyed, sample) == sample.to_cdr_buffer(), "second static insert");
+    sample.reading = 12;
+    NoCondSensor result{};
+    std::vector<NoCondSensor> matches{sample};
+    require(peer.upsert_static(keyed, sample) == sample.to_cdr_buffer() && peer.count(keyed) == 2U &&
+            peer.find_by_key_static(keyed, sample, result) && result.reading == sample.reading &&
+            peer.find_by_cond_static(keyed, 0U, token, matches) == 0U && matches.empty() &&
+            peer.for_each_by_cond_static<NoCondSensor>(keyed, 0U, token,
+                [&calls](NoCondSensor&) { ++calls; }) == 0U && calls == 1U, "static no-condition update");
+    require(peer.erase_by_key_static(keyed, sample), "keyed static erase");
+    sample.site_id = 1;
+    require(peer.erase_by_key_static(keyed, sample), "final static erase");
+}
+
 void check_schema(int domain, Store& store, const DSS::CTypeRegistry& registry) {
     std::string type;
     std::uint64_t hash = 0U;
@@ -677,6 +753,7 @@ int main(int argc, char* argv[]) {
             Store store(domain.id, capacity, registry);
             Store probes(domain.id, capacity);
             check_index_bytes(probes);
+            check_no_conditions(domain.id, probes);
             check_schema(domain.id, store, registry);
             check_interop(domain.id, store, registry);
             check_schema_cache(domain.id, store, registry);
@@ -684,7 +761,7 @@ int main(int argc, char* argv[]) {
             check_snapshots(store, registry);
             check_capacity(store);
             check_parallel(argv[0], domain.id, store);
-            std::cout << "PASS  schema, static/dynamic, composite keys, condition indexes, "
+            std::cout << "PASS  schema, static/dynamic, keyless, composite keys, condition indexes, "
                          "capacity rollback, 2 independent writers\n";
         }
     } catch (const std::exception& e) {

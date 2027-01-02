@@ -3,8 +3,9 @@
 dss_idl_gen.py - OMG IDL / DDS XML to C++17 Static Type Code Generator for DSS SHM Store
 
 Generates C++17 static structs, unions, enums, typedefs, and constants.
-Use --xcdr1-optional with FINAL structs for little-endian XCDR1 optional
-member headers. The default keeps the legacy DSS one-byte presence marker.
+Use --xcdr1-optional to select the little-endian XCDR1 profile for FINAL
+structs and unions, including headers for optional struct members.
+The default keeps the legacy DSS one-byte presence marker.
 
 Features:
   - Parses both OMG IDL (.idl) and RTI/UMAA DDS XML (.xml) files or entire directories
@@ -519,11 +520,18 @@ class SchemaRegistry:
         def is_ident(t: str) -> bool:
             return bool(t) and (t[0].isalnum() or t[0] == "_")
 
+        # A leading :: may introduce the type after a complete annotation
+        # (@key ::M::T) or keyword. Keep qualified names like @DSS::cond.
+        annotations = {"key", "idl::key", "builtin::key", "optional", "idl::optional",
+                       "builtin::optional", "cond", "dss::cond"}
         merged: List[str] = []
         k = 0
         while k < len(tokens):
             if tokens[k] == "::":
-                if merged and k + 1 < len(tokens) and is_ident(merged[-1]) and is_ident(tokens[k + 1]):
+                complete = (merged and merged[-1] in ("typedef", "const", "case", "optional")) or (
+                    len(merged) >= 2 and merged[-2] == "@" and merged[-1].lower() in annotations)
+                if (merged and not complete and k + 1 < len(tokens) and is_ident(merged[-1])
+                        and is_ident(tokens[k + 1])):
                     merged[-1] = merged[-1] + "::" + tokens[k + 1]
                     k += 2
                     continue
@@ -820,7 +828,7 @@ class SchemaRegistry:
                                 next_key = True
                             elif aname in ("cond", "dss::cond"):
                                 next_cond = True
-                            elif aname in ("optional", "idl::optional"):
+                            elif aname in ("optional", "idl::optional", "builtin::optional"):
                                 next_opt = True
                             continue
 
@@ -834,7 +842,7 @@ class SchemaRegistry:
                                 trail_key = True
                             elif aname in ("cond", "dss::cond"):
                                 trail_cond = True
-                            elif aname in ("optional", "idl::optional"):
+                            elif aname in ("optional", "idl::optional", "builtin::optional"):
                                 trail_opt = True
                         if p[0] < n and tok[p[0]] == ";":
                             p[0] += 1
@@ -1204,8 +1212,8 @@ class SchemaRegistry:
             except ValueError:
                 return 0
         norm = normalize_fqn(clean)
-        if norm in self.enum_value_map:
-            return self.enum_value_map[norm]
+        # Resolve case labels in their lexical module before considering
+        # short-name aliases recorded while parsing unrelated modules.
         cur = scope
         while cur:
             cand = f"{cur}::{norm}"
@@ -1213,6 +1221,8 @@ class SchemaRegistry:
                 return self.enum_value_map[cand]
             idx = cur.rfind("::")
             cur = cur[:idx] if idx >= 0 else ""
+        if norm in self.enum_value_map:
+            return self.enum_value_map[norm]
         short_e = norm.split("::")[-1]
         if short_e in self.enum_value_map:
             return self.enum_value_map[short_e]
@@ -1560,6 +1570,7 @@ class CppCodeGenerator:
                  xcdr1_optional: bool = False) -> None:
         self.xcdr1_optional = xcdr1_optional
         self.reg = reg
+        self._input_size = "size"
         self.ns_prefix = normalize_fqn(namespace_prefix) if namespace_prefix else ""
 
     def _prefixed_fqn(self, fqn: str) -> str:
@@ -1697,7 +1708,7 @@ class CppCodeGenerator:
             elif op == "write":
                 lines.append(f"{indent}::DSS::StaticCdr::write_bool(buf, {expr}, base_offset);")
             else:
-                lines.append(f"{indent}if (!::DSS::StaticCdr::read_bool(data, size, offset, {expr}, base_offset)) {{ return false; }}")
+                lines.append(f"{indent}if (!::DSS::StaticCdr::read_bool(data, {self._input_size}, offset, {expr}, base_offset)) {{ return false; }}")
         elif res.kind == "STRING":
             if op == "size":
                 lines.append(f"{indent}::DSS::StaticCdr::size_string({expr}, offset, base_offset);")
@@ -1708,7 +1719,7 @@ class CppCodeGenerator:
             else:
                 max_len = res.string_max_length if res.string_max_length > 0 else 0
                 lines.append(
-                    f"{indent}if (!::DSS::StaticCdr::read_string(data, size, offset, {expr}, {max_len}u, base_offset)) {{ return false; }}"
+                    f"{indent}if (!::DSS::StaticCdr::read_string(data, {self._input_size}, offset, {expr}, {max_len}u, base_offset)) {{ return false; }}"
                 )
         elif res.kind == "ENUM":
             enum_cpp = self._cpp_type_ref(res.non_basic_type_name)
@@ -1717,14 +1728,14 @@ class CppCodeGenerator:
             elif op == "write":
                 lines.append(f"{indent}::DSS::StaticCdr::write_enum(buf, {expr}, base_offset);")
             else:
-                lines.append(f"{indent}if (!::DSS::StaticCdr::read_enum(data, size, offset, {expr}, base_offset)) {{ return false; }}")
+                lines.append(f"{indent}if (!::DSS::StaticCdr::read_enum(data, {self._input_size}, offset, {expr}, base_offset)) {{ return false; }}")
         elif res.kind in ("STRUCT", "UNION"):
             if op == "size":
                 lines.append(f"{indent}({expr}).calculate_cdr_body_size(offset, base_offset);")
             elif op == "write":
                 lines.append(f"{indent}({expr}).serialize_cdr_body(buf, base_offset);")
             else:
-                lines.append(f"{indent}if (!({expr}).deserialize_cdr_body(data, size, offset, base_offset)) {{ return false; }}")
+                lines.append(f"{indent}if (!({expr}).deserialize_cdr_body(data, {self._input_size}, offset, base_offset)) {{ return false; }}")
         else:
             prim_cpp = KIND_TO_CPP.get(res.kind, "int32_t")
             if op == "size":
@@ -1732,7 +1743,7 @@ class CppCodeGenerator:
             elif op == "write":
                 lines.append(f"{indent}::DSS::StaticCdr::write_prim<{prim_cpp}>(buf, {expr}, base_offset);")
             else:
-                lines.append(f"{indent}if (!::DSS::StaticCdr::read_prim<{prim_cpp}>(data, size, offset, {expr}, base_offset)) {{ return false; }}")
+                lines.append(f"{indent}if (!::DSS::StaticCdr::read_prim<{prim_cpp}>(data, {self._input_size}, offset, {expr}, base_offset)) {{ return false; }}")
         return lines
 
     def _emit_nd_array_loop(
@@ -1750,7 +1761,7 @@ class CppCodeGenerator:
                 tmp = f"_b{depth}"
                 return [
                     f"{indent}bool {tmp} = false;",
-                    f"{indent}if (!::DSS::StaticCdr::read_bool(data, size, offset, {tmp}, base_offset)) {{ return false; }}",
+                    f"{indent}if (!::DSS::StaticCdr::read_bool(data, {self._input_size}, offset, {tmp}, base_offset)) {{ return false; }}",
                     f"{indent}{expr} = {tmp};",
                 ]
             return self._emit_elem_cdr(res, expr, op, indent, depth)
@@ -1765,7 +1776,7 @@ class CppCodeGenerator:
                     lines.append(f"{indent}::DSS::StaticCdr::align_write(buf, {elem_align}u, base_offset);")
                 else:
                     lines.append(f"{indent}::DSS::StaticCdr::align_read(offset, {elem_align}u, base_offset);")
-                    lines.append(f"{indent}if (offset > size) {{ return false; }}")
+                    lines.append(f"{indent}if (offset > {self._input_size}) {{ return false; }}")
             pre_aligned_prim = True
 
         # Fast-path bulk memcpy/offset for 1D contiguous non-bool, non-enum primitive arrays
@@ -1780,7 +1791,7 @@ class CppCodeGenerator:
                 lines.append(f"{indent}::DSS::StaticCdr::append_bytes(buf, ({expr}).data(), {total_bytes}u);")
                 return lines
             else:
-                lines.append(f"{indent}if ((data == nullptr) || (offset > size) || ({total_bytes}u > size - offset)) {{ return false; }}")
+                lines.append(f"{indent}if ((data == nullptr) || (offset > {self._input_size}) || ({total_bytes}u > {self._input_size} - offset)) {{ return false; }}")
                 lines.append(f"{indent}static_cast<void>(std::memcpy(({expr}).data(), &data[offset], {total_bytes}u)); offset += {total_bytes}u;")
                 return lines
 
@@ -1823,26 +1834,25 @@ class CppCodeGenerator:
         lines.extend(self._emit_field_cdr(m, "val", "write", "        ", False))
         lines.extend([
             "    }",
-            f"    static bool dss_read_{name}(const uint8_t* data, size_t size, size_t& offset, {typ}& val) {{",
+            f"    static bool dss_read_{name}(const uint8_t* data, size_t {self._input_size}, size_t& offset, {typ}& val) {{",
             "        const size_t base_offset{offset};",
             "        static_cast<void>(base_offset);",
         ])
         lines.extend(self._emit_field_cdr(m, "val", "read", "        ", False))
         lines.extend([
-            "        return offset == size;",
+            f"        return offset == {self._input_size};",
             "    }",
         ])
         return lines
 
-    @staticmethod
-    def _emit_optional_cdr(m: MemberDesc, expr: str, op: str, indent: str) -> List[str]:
+    def _emit_optional_cdr(self, m: MemberDesc, expr: str, op: str, indent: str) -> List[str]:
         name = safe_ident(m.name)
         ident = f"MEMBER_ID_{name}"
         lines = [f"{indent}{{"]
         if op == "read":
             lines.extend([
                 f"{indent}    size_t dss_end{{0U}};",
-                f"{indent}    if (!::DSS::StaticCdr::read_optional_header(data, size, offset, base_offset, {ident}, dss_end)) {{ return false; }}",
+                f"{indent}    if (!::DSS::StaticCdr::read_optional_header(data, {self._input_size}, offset, base_offset, {ident}, dss_end)) {{ return false; }}",
                 f"{indent}    if (offset < dss_end) {{",
                 f"{indent}        if (!dss_read_{name}(data, dss_end, offset, ({expr}).emplace())) {{ return false; }}",
                 f"{indent}    }} else {{",
@@ -1896,7 +1906,7 @@ class CppCodeGenerator:
                 lines.append(f"{indent}}}")
                 return lines
             else:
-                lines.append(f"{indent}if ((data == nullptr) || (offset >= size) || (data[offset] > 1U)) {{ return false; }}")
+                lines.append(f"{indent}if ((data == nullptr) || (offset >= {self._input_size}) || (data[offset] > 1U)) {{ return false; }}")
                 lines.append(f"{indent}if (data[offset++] != 0u) {{")
                 lines.append(f"{indent}    ({expr}).emplace();")
                 lines.extend(self._emit_field_cdr(m, f"*({expr})", op, indent + "    ", False))
@@ -1951,22 +1961,22 @@ class CppCodeGenerator:
             else:  # read
                 lines.append(f"{indent}{{")
                 lines.append(f"{indent}    uint32_t _seq_cnt = 0;")
-                lines.append(f"{indent}    if (!::DSS::StaticCdr::read_prim<uint32_t>(data, size, offset, _seq_cnt, base_offset)) {{ return false; }}")
+                lines.append(f"{indent}    if (!::DSS::StaticCdr::read_prim<uint32_t>(data, {self._input_size}, offset, _seq_cnt, base_offset)) {{ return false; }}")
                 if max_seq > 0:
                     lines.append(f"{indent}    if (_seq_cnt > {max_seq}u) {{ return false; }}")
                 lines.append(f"{indent}    if (_seq_cnt > 0u) {{")
                 if is_prim_like:
                     if elem_align > 1:
                         lines.append(f"{indent}        ::DSS::StaticCdr::align_read(offset, {elem_align}u, base_offset);")
-                        lines.append(f"{indent}        if (offset > size) {{ return false; }}")
+                        lines.append(f"{indent}        if (offset > {self._input_size}) {{ return false; }}")
                     per_elem_bytes = (res.total_array_elements() if res.is_array() else 1) * elem_align
-                    lines.append(f"{indent}        if (static_cast<size_t>(_seq_cnt) > (size - offset) / {per_elem_bytes}u) {{ return false; }}")
+                    lines.append(f"{indent}        if (static_cast<size_t>(_seq_cnt) > ({self._input_size} - offset) / {per_elem_bytes}u) {{ return false; }}")
                 elif res.kind == "STRING":
-                    lines.append(f"{indent}        if (static_cast<size_t>(_seq_cnt) > (size - offset) / 4u) {{ return false; }}")
+                    lines.append(f"{indent}        if (static_cast<size_t>(_seq_cnt) > ({self._input_size} - offset) / 4u) {{ return false; }}")
                 else:
                     elem_td = self.reg.get_type(res.non_basic_type_name)
                     if elem_td is None or elem_td.category == "UNION" or len(elem_td.members) > 0:
-                        lines.append(f"{indent}        if (static_cast<size_t>(_seq_cnt) > size - offset) {{ return false; }}")
+                        lines.append(f"{indent}        if (static_cast<size_t>(_seq_cnt) > {self._input_size} - offset) {{ return false; }}")
                 lines.append(f"{indent}        ({expr}).resize(_seq_cnt);")
                 if is_prim_like and (not res.is_array()) and res.kind not in ("BOOLEAN", "ENUM"):
                     lines.append(f"{indent}        const size_t _nbytes = static_cast<size_t>(_seq_cnt) * {elem_align}u;")
@@ -1978,7 +1988,7 @@ class CppCodeGenerator:
                         lines.extend(self._emit_nd_array_loop(res, res.array_dimensions, f"({expr})[_si]", "read", indent + "            ", 0, is_prim_like))
                     elif res.kind == "BOOLEAN":
                         lines.append(f"{indent}            bool _bv = false;")
-                        lines.append(f"{indent}            if (!::DSS::StaticCdr::read_bool(data, size, offset, _bv, base_offset)) {{ return false; }}")
+                        lines.append(f"{indent}            if (!::DSS::StaticCdr::read_bool(data, {self._input_size}, offset, _bv, base_offset)) {{ return false; }}")
                         lines.append(f"{indent}            ({expr})[_si] = _bv;")
                     else:
                         lines.extend(self._emit_elem_cdr(res, f"({expr})[_si]", "read", indent + "            ", 0))
@@ -2106,18 +2116,18 @@ class CppCodeGenerator:
                 lines.extend([
                     "    bool dss_take_indexed(const std::vector<uint8_t>& header, std::vector<uint8_t>& tail) {",
                     "        const auto* const data = header.data();",
-                    "        const auto size = header.size();",
+                    f"        const auto {self._input_size} = header.size();",
                 ])
             else:
-                lines.append("    bool dss_read_indexed(const uint8_t* data, size_t size) {")
+                lines.append(f"    bool dss_read_indexed(const uint8_t* data, size_t {self._input_size}) {{")
             check = "!=" if split else "<"
             # Match from_cdr_buffer: XCDR1 must consume the entire frame.
             length_check = "!=" if self.xcdr1_optional else ">"
-            available = "tail.size()" if split else f"(size - {size}U)"
+            available = "tail.size()" if split else f"({self._input_size} - {size}U)"
             lines.extend([
                 "        size_t offset{0U};",
-                "        if (!::DSS::StaticCdr::verify_and_skip_header(data, size, offset)) { return false; }",
-                f"        if (size {check} {size}U) {{ return false; }}",
+                f"        if (!::DSS::StaticCdr::verify_and_skip_header(data, {self._input_size}, offset)) {{ return false; }}",
+                f"        if ({self._input_size} {check} {size}U) {{ return false; }}",
                 "        uint32_t count{0U};",
                 f"        static_cast<void>(std::memcpy(&count, &data[{size-4}U], 4U));",
                 f"        if (count {length_check} {available}) {{ return false; }}",
@@ -2130,6 +2140,27 @@ class CppCodeGenerator:
             else:
                 lines.append(f"        {payload}.assign(&data[{size}U], &data[{size}U + static_cast<size_t>(count)]);")
             lines.extend(["        return true;", "    }"])
+        return lines
+
+    def _emit_frame_reader(self, type_name: str) -> List[str]:
+        # Only the outer frame has an encapsulation and an exact length.
+        # Nested unions and structs share their parent's decoding cursor.
+        lines: List[str] = []
+        lines.append(f"    bool from_cdr_buffer(const uint8_t* data, size_t {self._input_size}) {{")
+        lines.append("        size_t offset = 0;")
+        lines.append(f"        if (!::DSS::StaticCdr::verify_and_skip_header(data, {self._input_size}, offset)) {{ return false; }}")
+        if self.xcdr1_optional:
+            lines.append(f"        {type_name} candidate{{}};")
+            lines.append(f"        if (!candidate.deserialize_cdr_body(data, {self._input_size}, offset, ::DSS::StaticCdr::ENCAPSULATION_HEADER_SIZE)) {{ return false; }}")
+            lines.append(f"        if (offset != {self._input_size}) {{ return false; }}")
+            lines.append("        *this = std::move(candidate);")
+            lines.append("        return true;")
+        else:
+            lines.append(f"        return deserialize_cdr_body(data, {self._input_size}, offset, ::DSS::StaticCdr::ENCAPSULATION_HEADER_SIZE);")
+        lines.append("    }")
+        lines.append("    bool from_cdr_buffer(const std::vector<uint8_t>& buf) {")
+        lines.append("        return from_cdr_buffer(buf.data(), buf.size());")
+        lines.append("    }")
         return lines
 
     def _emit_struct(self, td: TypeDesc) -> List[str]:
@@ -2233,8 +2264,8 @@ class CppCodeGenerator:
             lines.extend(self._emit_field_cdr(m, f"this->{safe_ident(m.name)}", "write", "        "))
         lines.append("    }")
 
-        lines.append("    bool deserialize_cdr_body(const uint8_t* data, size_t size, size_t& offset, size_t base_offset) {")
-        lines.append("        static_cast<void>(data); static_cast<void>(size); static_cast<void>(offset); static_cast<void>(base_offset);")
+        lines.append(f"    bool deserialize_cdr_body(const uint8_t* data, size_t {self._input_size}, size_t& offset, size_t base_offset) {{")
+        lines.append(f"        static_cast<void>(data); static_cast<void>({self._input_size}); static_cast<void>(offset); static_cast<void>(base_offset);")
         for m in td.members:
             lines.extend(self._emit_field_cdr(m, f"this->{safe_ident(m.name)}", "read", "        "))
         lines.append("        return true;")
@@ -2260,21 +2291,7 @@ class CppCodeGenerator:
         lines.append("        serialize_cdr_body(out_buf, ::DSS::StaticCdr::ENCAPSULATION_HEADER_SIZE);")
         lines.append("        return out_buf.size();")
         lines.append("    }")
-        lines.append("    bool from_cdr_buffer(const uint8_t* data, size_t size) {")
-        lines.append("        size_t offset = 0;")
-        lines.append("        if (!::DSS::StaticCdr::verify_and_skip_header(data, size, offset)) { return false; }")
-        if self.xcdr1_optional:
-            lines.append(f"        {sname} candidate{{}};")
-            lines.append("        if (!candidate.deserialize_cdr_body(data, size, offset, ::DSS::StaticCdr::ENCAPSULATION_HEADER_SIZE)) { return false; }")
-            lines.append("        if (offset != size) { return false; }")
-            lines.append("        *this = std::move(candidate);")
-            lines.append("        return true;")
-        else:
-            lines.append("        return deserialize_cdr_body(data, size, offset, ::DSS::StaticCdr::ENCAPSULATION_HEADER_SIZE);")
-        lines.append("    }")
-        lines.append("    bool from_cdr_buffer(const std::vector<uint8_t>& buf) {")
-        lines.append("        return from_cdr_buffer(buf.data(), buf.size());")
-        lines.append("    }")
+        lines.extend(self._emit_frame_reader(sname))
 
         lines.append("    std::vector<uint8_t> extract_composite_key_bytes() const {")
         lines.append("        std::vector<uint8_t> buf;")
@@ -2332,6 +2349,7 @@ class CppCodeGenerator:
 
         lines.append("")
         lines.append(f'    static constexpr const char* dss_type_name() noexcept {{ return "{td.fq_name}"; }}')
+        lines.append(f"    static constexpr bool XCDR1_OPTIONAL = {str(self.xcdr1_optional).lower()};")
         lines.append("    static constexpr size_t KEY_COUNT = 0u;")
         lines.append("    static constexpr size_t COND_COUNT = 0u;")
 
@@ -2340,7 +2358,7 @@ class CppCodeGenerator:
             if m.case_discriminators:
                 cval = m.case_discriminators[0]
                 d_expr = f"static_cast<{disc_cpp}>({cval})" if is_enum_disc else str(cval)
-                lines.append(f"    void set_{safe_ident(m.name)}(const {m_type}& v) {{ _d = {d_expr}; {safe_ident(m.name)} = v; }}")
+                lines.append(f"    void set_{safe_ident(m.name)}(const {m_type}& v) {{ _d = {d_expr}; this->{safe_ident(m.name)} = v; }}")
 
         fallback_mem: Optional[MemberDesc] = None
         for m in td.members:
@@ -2361,9 +2379,9 @@ class CppCodeGenerator:
                 "::DSS::StaticCdr::write_prim<int32_t>(buf, static_cast<int32_t>(_d), base_offset);",
             ),
             (
-                "bool deserialize_cdr_body(const uint8_t* data, size_t size, size_t& offset, size_t base_offset)",
+                f"bool deserialize_cdr_body(const uint8_t* data, size_t {self._input_size}, size_t& offset, size_t base_offset)",
                 "read",
-                f"int32_t _raw_d = 0; if (!::DSS::StaticCdr::read_prim<int32_t>(data, size, offset, _raw_d, base_offset)) {{ return false; }} _d = static_cast<{disc_cpp}>(_raw_d);",
+                f"int32_t _raw_d = 0; if (!::DSS::StaticCdr::read_prim<int32_t>(data, {self._input_size}, offset, _raw_d, base_offset)) {{ return false; }} _d = static_cast<{disc_cpp}>(_raw_d);",
             ),
         ]:
             lines.append("")
@@ -2373,7 +2391,7 @@ class CppCodeGenerator:
             elif op == "write":
                 lines.append("        static_cast<void>(buf); static_cast<void>(base_offset);")
             else:
-                lines.append("        static_cast<void>(data); static_cast<void>(size); static_cast<void>(offset); static_cast<void>(base_offset);")
+                lines.append(f"        static_cast<void>(data); static_cast<void>({self._input_size}); static_cast<void>(offset); static_cast<void>(base_offset);")
             lines.append(f"        {disc_stmt}")
             if td.members:
                 lines.append("        switch (static_cast<int32_t>(_d)) {")
@@ -2386,12 +2404,12 @@ class CppCodeGenerator:
                         emitted_cases.add(c)
                         lines.append(f"            case {c}:")
                     lines.append("            {")
-                    lines.extend(self._emit_field_cdr(m, safe_ident(m.name), op, "                ", handle_optional=False))
+                    lines.extend(self._emit_field_cdr(m, f"this->{safe_ident(m.name)}", op, "                ", handle_optional=False))
                     lines.append("                break;")
                     lines.append("            }")
                 if fallback_mem is not None:
                     lines.append("            default: {")
-                    lines.extend(self._emit_field_cdr(fallback_mem, safe_ident(fallback_mem.name), op, "                ", handle_optional=False))
+                    lines.extend(self._emit_field_cdr(fallback_mem, f"this->{safe_ident(fallback_mem.name)}", op, "                ", handle_optional=False))
                     lines.append("                break;")
                     lines.append("            }")
                 lines.append("        }")
@@ -2412,14 +2430,7 @@ class CppCodeGenerator:
         lines.append("        serialize_cdr_body(buf, ::DSS::StaticCdr::ENCAPSULATION_HEADER_SIZE);")
         lines.append("        return buf;")
         lines.append("    }")
-        lines.append("    bool from_cdr_buffer(const uint8_t* data, size_t size) {")
-        lines.append("        size_t offset = 0;")
-        lines.append("        if (!::DSS::StaticCdr::verify_and_skip_header(data, size, offset)) { return false; }")
-        lines.append("        return deserialize_cdr_body(data, size, offset, ::DSS::StaticCdr::ENCAPSULATION_HEADER_SIZE);")
-        lines.append("    }")
-        lines.append("    bool from_cdr_buffer(const std::vector<uint8_t>& buf) {")
-        lines.append("        return from_cdr_buffer(buf.data(), buf.size());")
-        lines.append("    }")
+        lines.extend(self._emit_frame_reader(uname))
         lines.append("    std::vector<uint8_t> extract_composite_key_bytes() const { return {}; }")
         lines.append("    std::vector<uint8_t> extract_cond_slot_bytes(size_t) const { return {}; }")
         lines.append("};")
@@ -2472,6 +2483,14 @@ class CppCodeGenerator:
             out.append("// =============================================================================")
             for td in ordered:
                 cur_ns = self._switch_namespace(cur_ns, self._ns_list(td.scope), out)
+                # Preserve field names such as LargeListMetadata::size.
+                # Only rename the generated reader parameter on collision.
+                occupied = {safe_ident(m.name) for m in td.members}
+                self._input_size = "size"
+                if self._input_size in occupied:
+                    self._input_size = "dss_input_size"
+                    while self._input_size in occupied:
+                        self._input_size += "_"
                 if td.category == "ENUM":
                     out.extend(self._emit_enum(td))
                 elif td.category == "TYPEDEF":
@@ -2531,7 +2550,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument(
         "--xcdr1-optional",
         action="store_true",
-        help="Emit XCDR1 LE parameter headers for FINAL struct optional fields. Default: DSS legacy presence byte.",
+        help="Use the XCDR1 LE profile for FINAL structs and unions, with optional struct member headers. Default: DSS legacy presence byte.",
     )
     parser.add_argument(
         "--verbose", "-v",

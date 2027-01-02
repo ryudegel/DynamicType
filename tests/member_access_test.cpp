@@ -165,6 +165,60 @@ void check_indexed_packet(Store& db) {
     }
 }
 
+void check_union(Store& db, Store& legacy, const DSS::CTypeRegistry& types) {
+    using GroupOne::SampleChoice;
+    using GroupOne::Kind;
+    static_assert(SampleChoice::XCDR1_OPTIONAL && SampleChoice::KEY_COUNT == 0U &&
+                  SampleChoice::COND_COUNT == 0U);
+    const std::string name{"Choices"};
+    auto row = Data::create(types, SampleChoice::dss_type_name());
+    check(row && db.register_topic_type(name, SampleChoice::dss_type_name()), "union registration");
+
+    SampleChoice value{};
+    value.set_integer(42);
+    const Bytes integer{0,1,0,0, 1,0,0,0, 42,0,0,0};
+    check(legacy.upsert_static(name, value).empty() && db.upsert_static(name, value) == integer &&
+          db.find_by_key(name, *row, *row) && row->to_cdr_buffer(wire) == integer,
+          "static union insert and dynamic read");
+
+    Reading nested{};
+    check(nested.from_cdr_buffer(present), "union nested fixture");
+    value.set_reading(nested);
+    const auto frame = value.to_cdr_buffer();
+    check(frame.size() == value.calculate_cdr_size() && row->from_cdr_buffer(frame, wire) &&
+          row->to_cdr_buffer(wire) == frame && db.upsert(name, *row) == frame && db.count(name) == 1U,
+          "dynamic union update");
+    SampleChoice copy{};
+    check(db.find_by_key_static(name, value, copy) && copy._d == Kind::SECOND &&
+          copy.reading.to_cdr_buffer() == present, "static union nested read");
+
+    value._d = Kind::OTHER;
+    value.bytes = {1U, 2U, 3U};
+    auto other = value.to_cdr_buffer();
+    check(!copy.from_cdr_buffer(other.data(), other.size() - 1U) && copy.to_cdr_buffer() == frame,
+          "truncated union changed output");
+    other.push_back(0U);
+    check(!copy.from_cdr_buffer(other) && copy.to_cdr_buffer() == frame, "trailing union bytes");
+    other.pop_back();
+    check(db.upsert_static(name, value) == other && db.count(name) == 1U &&
+          db.find_by_key(name, *row, *row) && row->to_cdr_buffer(wire) == other &&
+          copy.from_cdr_buffer(other) && copy._d == Kind::OTHER && copy.bytes == value.bytes,
+          "union default branch");
+    // The leading :: starts a type, not part of @key or @optional.
+    static_assert(GroupTwo::Envelope::KEY_COUNT == 1U && GroupTwo::Envelope::COND_COUNT == 0U);
+    GroupTwo::Envelope wrapper{Kind::FIRST, value, 23};
+    const auto packet = wrapper.to_cdr_buffer();
+    GroupTwo::Envelope decoded{};
+    check(decoded.from_cdr_buffer(packet) && decoded.size == wrapper.size, "size member");
+    auto wrapped = Data::create(types, GroupTwo::Envelope::dss_type_name());
+    check(wrapped && wrapped->from_cdr_buffer(packet, wire) &&
+          wrapped->extract_composite_key_bytes() == wrapper.extract_composite_key_bytes() &&
+          wrapped->to_cdr_buffer(wire) == packet, "scoped key and optional union");
+
+    check(db.erase_by_key_static(name, copy) && db.count(name) == 0U &&
+          !db.find_by_key(name, *row, *row), "union delete");
+}
+
 void check_shared(const std::string& exe, const DSS::CTypeRegistry& types) {
     const TestDomain domain{};
     Store dynamic{domain.id,capacity,types,wire};
@@ -190,6 +244,7 @@ void check_shared(const std::string& exe, const DSS::CTypeRegistry& types) {
     check(dynamic.erase_by_cond(topic,"Reading","zone",42) == 1U &&
           dynamic.count(topic) == 0U, "condition delete");
     check_indexed_packet(dynamic);
+    check_union(dynamic, legacy, types);
 }
 } // namespace
 
@@ -204,7 +259,7 @@ int main(int argc, char** argv) try {
     check_access(types);
     check_bounds();
     check_shared(argv[0], types);
-    std::cout << "PASS  XTypes reference bytes, member IDs, optional state, rollback, two processes\n";
+    std::cout << "PASS  XTypes reference bytes, member IDs, optional state, union CRUD, rollback, two processes\n";
     return 0;
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
