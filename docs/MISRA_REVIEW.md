@@ -14,6 +14,10 @@ C++17 프로젝트에 맞춰 MISRA C++:2023을 목표로 정했습니다. 이 �
 
 엄격한 경고 적용 대상은 NativeMapping, NativeTable, DssShmDataStore, CShmRobustMutex, CShmEventBus, DssUdpIpcAndAgent, dss_c_api, CDynamicInstance, CTypeRegistry의 cpp 파일입니다. MSVC에는 `/W4 /WX`를 적용합니다. GCC에서는 `-Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Wshadow -Wcast-qual -Wold-style-cast -Werror`를 사용했습니다. `tools/analyze_native.sh`에 clang-tidy 검사명과 헤더 필터가 들어 있습니다. Linux에서 활성화된 코드에 대한 선정 검사에서 보고된 진단은 0건입니다. 이 검사기는 MISRA 전체 규칙을 판정하지 않습니다.
 
+P9의 동적 키 조회는 한 영역 안에 전체 행이 들어가고 예상 길이와 일치할 때만 잠금 안에서 원본 주소를 읽습니다. 32비트 필드와 마지막 바이트 시퀀스의 형식, 상한과 남은 길이를 검증한 후에만 기존 결과를 덮어씁니다. 잘못된 캡슐화의 진단은 잠금 해제 후 실행합니다. 정적 조건 조회는 입력 키와 같은 벡터를 교환하지 않습니다. 콜백에는 독립된 스냅숏을 넘기고 재진입, 이동, 예외 및 잘못된 길이를 시험합니다.
+
+Windows의 C4244에 대해 잘못된 길이를 만드는 시험의 채움 값을 `std::uint8_t`로 지정했습니다. C4459에 대해서는 비교용 파일의 전역 `count`를 `sampleCount`로 변경했습니다. 경고 옵션과 합격 기준은 유지합니다. P9의 MSVC와 clang-tidy 결과는 별도 확인이 필요합니다.
+
 P8에서 P5의 컴파일러별 미리 읽기 함수와 관련 포인터 변환을 제거했습니다. 조건 검색에서 이전에 관측한 페이지 번호는 범위를 검사한 뒤 현재 잠금 구간에서 연결을 읽는 용도로만 사용합니다. 후보와 실제 방문 페이지가 다르면 이후 후보를 무시합니다. 인접 행의 연결 한 개를 수정할 때는 행과 연결 구조체의 표준 레이아웃 및 배열 크기를 컴파일 시 검사하고 열 범위를 확인한 뒤 `offsetof`와 `memcpy`를 사용합니다. 새 행의 헤더를 기록하기 전 프로세스 종료를 복구 시험에 추가했습니다.
 
 정적 키의 분할 읽기는 기존의 256바이트 상한과 잠금 구간을 유지합니다. 고정 부분의 길이와 데이터 형식 검사가 성공해야 결과 객체가 본문을 인수합니다. 이전 클라이언트의 진입점은 유지하고 새 비공개 멤버 함수 한 개를 내보냅니다. Windows 경고 검사와 Linux clang-tidy는 별도 확인이 필요합니다.

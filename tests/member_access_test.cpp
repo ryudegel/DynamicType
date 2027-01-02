@@ -2,6 +2,7 @@
 #include "DssShmDataStore.h"
 #include "Reading.hpp"
 
+#include <array>
 #include <cerrno>
 #include <cstdint>
 #include <iostream>
@@ -131,6 +132,27 @@ void run_peer(std::string exe, int domain) {
 #endif
 }
 
+void check_indexed_packet(Store& db) {
+    const std::string name{"Packets"};
+    const auto zone = IndexedPacket::make_cond_key_zone(3);
+    const std::array<Bytes, DSS::MAX_COND_FIELDS> fields{zone, {}, {}, {}};
+    for (const auto size : {0U, 65536U}) {
+        const IndexedPacket packet{7, 3, Bytes(size, 0x5aU)};
+        const auto expected = packet.to_cdr_buffer();
+        const auto visit = [&] {
+            return db.for_each_by_cond_static<IndexedPacket>(name, IndexedPacket::COND_SLOT_zone,
+                zone, [&](const IndexedPacket& row) { check(row.to_cdr_buffer() == expected, "packet bytes"); });
+        };
+        check(db.upsert_static(name, packet) == expected && visit() == 1U, "valid packet");
+        auto trailing = expected;
+        trailing.push_back(0U);
+        IndexedPacket probe = packet;
+        check(db.upsert_raw(name, packet.extract_composite_key_bytes(), fields, 1U, trailing) &&
+              !probe.from_cdr_buffer(trailing) && !db.find_by_key_static(name, probe, probe) &&
+              probe.to_cdr_buffer() == expected && visit() == 0U, "XCDR1 trailing bytes");
+    }
+}
+
 void check_shared(const std::string& exe, const DSS::CTypeRegistry& types) {
     const TestDomain domain{};
     Store dynamic{domain.id,capacity,types,wire};
@@ -149,6 +171,7 @@ void check_shared(const std::string& exe, const DSS::CTypeRegistry& types) {
           dynamic.find_by_cond(topic,"Reading","state",0).empty(), "remove stale index");
     check(dynamic.erase_by_cond(topic,"Reading","zone",42) == 1U &&
           dynamic.count(topic) == 0U, "condition delete");
+    check_indexed_packet(dynamic);
 }
 } // namespace
 

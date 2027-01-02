@@ -4,6 +4,7 @@
 #include "NativeTable.hpp"
 
 #include <atomic>
+#include <cstring>
 #include <limits>
 #include <new>
 #include <optional>
@@ -570,12 +571,34 @@ bool DssDomainShmStore::find_by_key(const std::string& topic, const CDynamicInst
             return false;
         }
         key.extract_key_into(lease.key());
-        if (impl_->table.select(topic, Table::primary, lease.key(),
-                                nullptr, &bytes, &header) == 0U) {
+        auto* const tail{out.reusable_word_tail()};
+        Table::Frame frame{};
+        if ((tail != nullptr) && !tail->empty() && (header.length >= 4U) &&
+            (header.length <= header.bytes.size()) &&
+            (tail->size() <= (std::numeric_limits<std::uint32_t>::max() - header.length))) {
+            frame.size = header.length + tail->size();
+        }
+        if (impl_->table.select(topic, Table::primary, lease.key(), nullptr, &bytes, &header,
+                                nullptr, (frame.size < Table::Prefix::minimum) ? nullptr : &frame) == 0U) {
             return false;
         }
+        if ((frame.data != nullptr) && (tail != nullptr)) {
+            // The current tail already has the exact length. Validate the
+            // prefix and count before replacing any fields. The final copy
+            // cannot allocate or fail. Never call stream diagnostics here.
+            if ((frame.data[0U] == 0U) && (frame.data[1U] == 1U)) {
+                if (!out.from_snapshot(frame.data, header.length, *tail, impl_->profile)) {
+                    return false;
+                }
+                static_cast<void>(std::memcpy(tail->data(), frame.data + header.length, tail->size()));
+                return true;
+            }
+            // Let the decoder report invalid encapsulation outside the lock.
+            header.length = 0U;
+            bytes.assign(frame.data, frame.data + frame.size);
+        }
     }
-    // The decode target trades its old sequence buffer for the owned snapshot.
+    // The fallback trades its old sequence buffer for the owned snapshot.
     // Validation and publication both run after releasing the domain mutex.
     return out.from_snapshot(header.bytes.data(), header.length, bytes, impl_->profile);
 }
@@ -622,11 +645,21 @@ void DssDomainShmStore::visit_static_rows(const std::string& topic, const std::s
                                         const Bytes& key, const std::size_t prefix,
                                         const std::function<void(Results&, const Results&, std::size_t)>& visit)
 {
+    visit_reusable_rows(topic, slot, key, prefix, {}, visit);
+}
+
+void DssDomainShmStore::visit_reusable_rows(const std::string& topic, const std::size_t slot,
+    const Bytes& key, const std::size_t prefix, const std::function<void(Results&)>& prepare,
+    const std::function<void(Results&, const Results&, std::size_t)>& visit)
+{
     if (slot >= MAX_COND_FIELDS) {
         return;
     }
     ReadLease lease{impl_->cache};
     auto& rows{lease.rows()};
+    if (prepare) {
+        prepare(rows);
+    }
     Table::Split split{prefix, lease.headers()};
     std::size_t count{0U};
     {
@@ -636,7 +669,9 @@ void DssDomainShmStore::visit_static_rows(const std::string& topic, const std::s
     if (count > 0U) {
         const auto firstSize{rows.front().size()};
         visit(rows, split.headers, count);
-        lease.prepareNext(firstSize);
+        if (!prepare) {
+            lease.prepareNext(firstSize);
+        }
     }
 }
 

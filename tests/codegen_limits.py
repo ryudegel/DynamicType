@@ -50,7 +50,8 @@ with tempfile.TemporaryDirectory(dir=sys.argv[1]) as folder:
                    "@key long a; string v; @cond long b;", "@key long a; @cond short b;",
                    "@key long a; @optional long v; @cond long b;", "@key long a[2];",
                    "@key long a; long dss_indexed_frame;", "@key long a; long dss_key_into;",
-                   "@key long a; long dss_prefix_size;", "@key long a; sequence<octet> dss_take_indexed;"):
+                   "@key long a; long dss_prefix_size;", "@key long a; sequence<octet> dss_take_indexed;",
+                   "@key long a; sequence<octet> dss_octets;"):
         if "using DssIndexOwner" in generate("struct Fallback {" + fields + "};"):
             raise RuntimeError("unsafe fixed index in " + fields)
 

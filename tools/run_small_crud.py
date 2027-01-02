@@ -113,10 +113,11 @@ def report(results: dict, output: Path, backends: tuple = BACKENDS) -> bool:
 
 
 def compare_outputs(roots: dict, output: Path) -> None:
-    # Exercise the same static API with a fresh and a retained output vector.
+    # Compare two vector lifetimes and a callback consuming rows immediately.
     # Keep these results separate from the original per-operation counts.
-    sizes = (52, 256, 1024, 2048, 4096, 8192, 16384, 32768, 65536)
-    cases = [(mode, size) for mode in ("fresh", "reuse") for size in sizes]
+    sizes = (52, 256, *(2**n for n in range(10, 21)))
+    labels = {"fresh": "매번 생성", "reuse": "재사용", "callback": "콜백"}
+    cases = [(mode, size) for mode in labels for size in sizes]
     samples = {(name, *case): [] for name in roots for case in cases}
     with TemporaryDirectory(dir=output) as tmp:
         trial = Path(tmp) / "output.csv"
@@ -135,7 +136,8 @@ def compare_outputs(roots: dict, output: Path) -> None:
                     case = mode, int(width)
                     if case not in remaining or int(index) != r:
                         raise ValueError(f"Invalid static output trial {case}")
-                    expected = min(512, 16 * 1024 * 1024 // (32 * int(width))) * 8
+                    budget = (128 if int(width) > 65536 else 16) * 1024 * 1024
+                    expected = min(512, budget // (32 * int(width))) * 8
                     if int(calls) != expected or not isfinite(float(ns)) or float(ns) <= 0:
                         raise ValueError(f"Invalid workload or time for {case}")
                     remaining.remove(case)
@@ -144,16 +146,16 @@ def compare_outputs(roots: dict, output: Path) -> None:
                 if remaining:
                     raise ValueError(f"Missing output cases for {name}")
     with (output / "small-crud.md").open("a", encoding="utf-8") as report_file:
-        print("\n## 정적 조건 검색과 결과 벡터 수명\n", file=report_file)
-        print("32건, 키 4개, 호출당 4건입니다. 매번 새 벡터를 넘기거나 직전 결과를 그대로 넘겼습니다. "
+        print("\n## 정적 조건 검색과 결과 처리 방식\n", file=report_file)
+        print("32건, 키 4개, 호출당 4건입니다. 결과 벡터를 매번 생성하거나 재사용하는 경우와 "
+              "콜백으로 각 행의 측정값과 마지막 본문 바이트를 읽는 경우를 비교합니다. "
               "각 경우의 5회 중앙값을 µs/호출로 표시합니다. 위 CRUD 집계에는 포함하지 않습니다.\n",
               file=report_file)
-        print("| 결과 벡터 | CDR (B) | Boost | 현재 | Boost 대비 시간 변화 |", file=report_file)
+        print("| 결과 처리 | CDR (B) | Boost | 현재 | Boost 대비 시간 변화 |", file=report_file)
         print("|---|---:|---:|---:|---:|", file=report_file)
         for mode, size in cases:
             a, b = (median(samples[name, mode, size]) for name in ("boost", "native"))
-            label = "재사용" if mode == "reuse" else "매번 생성"
-            print(f"| {label} | {size:,} | {a / 1000:.4f} | {b / 1000:.4f} | {b / a - 1:+.1%} |",
+            print(f"| {labels[mode]} | {size:,} | {a / 1000:.4f} | {b / 1000:.4f} | {b / a - 1:+.1%} |",
                   file=report_file)
 
 

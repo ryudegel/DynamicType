@@ -35,8 +35,9 @@ def client_header(text):
                                     Decode="out_obj.dss_read_indexed(bytes.data(), bytes.size())"))
         text = part(text, "size_t find_by_cond_static(", "size_t for_each_by_cond_static(",
                     lambda s: timed(s, Decode="item.dss_take_indexed(headers.at(i), bytes)"))
-        text = part(text, "size_t find_by_cond_static(", "size_t for_each_by_cond_static(",
-                    lambda s: timed(s, Decode="item.dss_read_indexed(bytes.data(), bytes.size())"))
+        if "auto& item{out_list.emplace_back()}" not in text:
+            text = part(text, "size_t find_by_cond_static(", "size_t for_each_by_cond_static(",
+                        lambda s: timed(s, Decode="item.dss_read_indexed(bytes.data(), bytes.size())"))
     primary = ("detail::decode_record(out_obj, raw_cdr.data(), raw_cdr.size())" if fast
                else "out_obj.from_cdr_buffer(raw_cdr.data(), raw_cdr.size())")
     text = part(text, "bool find_by_key_static(", "bool erase_by_key_static(",
@@ -44,6 +45,9 @@ def client_header(text):
                                 Decode=primary))
     decode = ("detail::decode_record(item, bytes.data(), bytes.size())" if fast
               else "item.from_cdr_buffer(data, len)")
+    if "auto& item{out_list.emplace_back()}" in text:
+        text = replace(text, "out_list.emplace_back()",
+                       "p0::measure(p0::Append, [&]() -> auto& { return out_list.emplace_back(); })")
     return part(text, "size_t find_by_cond_static(", "size_t for_each_by_cond_static(",
                 lambda s: timed(s, Decode=decode,
                                 Append="out_list.push_back(std::move(item))"))
@@ -98,6 +102,9 @@ def native_store(text):
         end = "key.extract_key_into(lease.key())"
         s = replace(s, start, "{ const p0::Scope schemaScope{p0::SchemaCheck};\n        " + start)
         s = replace(s, end, "}\n        " + end)
+        if "out.reusable_word_tail()" in s:
+            s = timed(s, Decode="out.from_snapshot(frame.data, header.length, *tail, impl_->profile)",
+                      Copy="std::memcpy(tail->data(), frame.data + header.length, tail->size())")
         return timed(guard(s), Encode=end,
                      Decode="out.from_snapshot(header.bytes.data(), header.length, bytes, impl_->profile)")
 

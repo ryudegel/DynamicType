@@ -41,6 +41,8 @@ bool put(Store& store, const Sensor& row, const Bytes& bytes) {
     return store.upsert_raw(topic, row.extract_composite_key_bytes(), conditions, Sensor::COND_COUNT, bytes);
 }
 
+const std::uint8_t* payload_data(const Data& value);
+
 void check_contiguous(const DSS::CTypeRegistry& registry, Profile profile) {
     const Sensor a{1, 2, 3, 4, 5, Bytes(65539U, 0x5aU)};
     const Sensor b{1, 2, 6, 7, 8, Bytes(65539U, 0xa5U)};
@@ -53,9 +55,12 @@ void check_contiguous(const DSS::CTypeRegistry& registry, Profile profile) {
         Store writer{domain.id, capacity, registry, profile};
         Store reader{domain.id, capacity, registry, profile};
         require(reader.register_topic_type(topic, "Sensor") && put(writer, a, first), "seed large row");
-        // The same instance acts as key and destination. Prime both decode buffers.
+        // Read into the existing owned sequence, even for an aliased key.
+        const auto* const original = payload_data(*out);
         const auto read = [&] { return reader.find_by_key(topic, *out, *out); };
-        require(read() && read() && out->to_cdr_buffer(profile) == first, "alias key and output");
+        require(read() && payload_data(*out) == original && out->to_cdr_buffer(profile) == first,
+                "same-size key buffer was replaced");
+        require(read() && out->to_cdr_buffer(profile) == first, "alias key and output");
         const auto reject = [&](const Bytes& bad) {
             require(put(writer, b, bad), "insert malformed row");
             require(!read() && out->to_cdr_buffer(profile) == first, "invalid CDR changed active data");
@@ -282,7 +287,7 @@ void check_fragmented(const DSS::CTypeRegistry& registry, Profile profile) {
         };
         require(read(), "fragmented static condition");
         const auto* const first = rows.front().payload.data();
-        require(read() && rows.front().payload.data() != first, "fragmented payload reused too early");
+        require(read() && rows.front().payload.data() == first, "fragmented payload not reused");
         require(read() && rows.front().payload.data() == first, "fragmented payload not recycled");
     }
 }

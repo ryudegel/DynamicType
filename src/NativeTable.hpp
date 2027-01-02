@@ -30,9 +30,17 @@ public:
     static constexpr std::size_t primary{0U};
     static constexpr std::size_t all{5U};
 
+    // A contiguous lookup of exactly this size may borrow a frame only
+    // until the caller drops the domain lock. No mapped pointer is retained.
+    struct Frame final {
+        std::size_t size{0U};
+        const std::uint8_t* data{nullptr};
+    };
+
     // Optional, caller-owned destination for the fixed part of a primary read.
     // A zero length on return means the entire record is in the first buffer.
     struct Prefix final {
+        static constexpr std::size_t minimum{4U * 1024U};
         std::size_t length{0U};
         std::array<std::uint8_t, 256U> bytes{};
     };
@@ -66,7 +74,8 @@ public:
     // The first returned-count entries of many are valid. Existing entries
     // are reusable buffers, so the vector can remain larger after a shorter read.
     std::size_t select(const std::string& topic, std::size_t column, const Bytes& value,
-                       Results* many, Bytes* first, Prefix* prefixOut = nullptr, Split* split = nullptr);
+                       Results* many, Bytes* first, Prefix* prefixOut = nullptr, Split* split = nullptr,
+                       Frame* frame = nullptr);
     std::size_t erase(const std::string& topic, std::size_t column, const Bytes& value);
     std::size_t available();
 

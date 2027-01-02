@@ -2040,6 +2040,7 @@ class CppCodeGenerator:
         # offsets are wire positions, never offsets into the C++ object.
         lines = [
             f"    static constexpr size_t dss_prefix_size = {size}U;",
+            f"    std::vector<uint8_t>& dss_octets() noexcept {{ return {payload}; }}",
             "    void dss_key_into(std::vector<uint8_t>& bytes) const {",
             "        bytes.resize(KEY_COUNT * 4U);",
         ]
@@ -2075,6 +2076,8 @@ class CppCodeGenerator:
             else:
                 lines.append("    bool dss_read_indexed(const uint8_t* data, size_t size) {")
             check = "!=" if split else "<"
+            # Match from_cdr_buffer: XCDR1 must consume the entire frame.
+            length_check = "!=" if self.xcdr1_optional else ">"
             available = "tail.size()" if split else f"(size - {size}U)"
             lines.extend([
                 "        size_t offset{0U};",
@@ -2082,7 +2085,7 @@ class CppCodeGenerator:
                 f"        if (size {check} {size}U) {{ return false; }}",
                 "        uint32_t count{0U};",
                 f"        static_cast<void>(std::memcpy(&count, &data[{size-4}U], 4U));",
-                f"        if (count > {available}) {{ return false; }}",
+                f"        if (count {length_check} {available}) {{ return false; }}",
             ])
             for i, m in enumerate(td.members[:-1]):
                 lines.append(f"        static_cast<void>(std::memcpy(&this->{safe_ident(m.name)}, &data[{4*i+4}U], 4U));")
@@ -2140,7 +2143,7 @@ class CppCodeGenerator:
         keys = [i for i, m in enumerate(td.members) if m.is_key]
         conds = [i for i, m in enumerate(td.members) if m.is_cond]
         extensions = {"DssIndexOwner", "dss_condition_words", "dss_indexed_frame", "dss_read_indexed",
-                      "dss_prefix_size", "dss_key_into", "dss_take_indexed"}
+                      "dss_prefix_size", "dss_key_into", "dss_take_indexed", "dss_octets"}
         occupied = {sname, *(safe_ident(m.name) for m in td.members)}
         if (not extensions.intersection(occupied)
                 and keys and keys == list(range(len(keys))) and len(keys) <= prefix

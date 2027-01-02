@@ -2619,7 +2619,10 @@ struct CDynamicInstance::Impl {
             offset += sizeof(uint32_t);
         }
         if (words_ != fields_.size()) {
-            std::get<std::vector<uint8_t>>(fields_.back()).swap(*bytes);
+            auto& current{std::get<std::vector<uint8_t>>(fields_.back())};
+            if (&current != bytes) {
+                current.swap(*bytes);
+            }
         }
         return true;
     }
@@ -3786,6 +3789,14 @@ std::size_t CDynamicInstance::fixed_octet_prefix(const TypeDescriptor* const des
     }
     CdrStream::align_read(offset, sizeof(std::uint32_t), base);
     return offset + sizeof(std::uint32_t);
+}
+
+// Only the flat word decoder validates all fields before publishing.
+std::vector<std::uint8_t>* CDynamicInstance::reusable_word_tail() noexcept {
+    if (!impl_ || (impl_->words_ == 0U) || (impl_->words_ == impl_->fields_.size())) {
+        return nullptr;
+    }
+    return std::get_if<std::vector<std::uint8_t>>(&impl_->fields_.back());
 }
 
 std::size_t CDynamicInstance::octet_prefix_size() {

@@ -15,6 +15,7 @@ set(DSS_P2_SOURCE "" CACHE PATH "Native source before small-record optimization"
 set(DSS_P3_SOURCE "" CACHE PATH "Native P3 source before condition lookup optimization")
 set(DSS_P6_SOURCE "" CACHE PATH "Native P6 source for uninstrumented key comparisons")
 set(DSS_P7_SOURCE "" CACHE PATH "Native P7 source for uninstrumented key comparisons")
+set(DSS_P8_SOURCE "" CACHE PATH "Native P8 source for uninstrumented key comparisons")
 option(DSS_LOOKUP_PROFILE "Build clean and instrumented P0 search clients" OFF)
 find_package(Python3 3.10 REQUIRED COMPONENTS Interpreter)
 find_package(Threads REQUIRED)
@@ -22,7 +23,8 @@ get_filename_component(root "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/$<0:>")
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/$<0:>")
 if((DSS_P6_SOURCE AND DSS_P7_SOURCE) OR
-   ((DSS_P6_SOURCE OR DSS_P7_SOURCE) AND
+   (DSS_P8_SOURCE AND (DSS_P6_SOURCE OR DSS_P7_SOURCE)) OR
+   ((DSS_P6_SOURCE OR DSS_P7_SOURCE OR DSS_P8_SOURCE) AND
     (DSS_P3_SOURCE OR DSS_P2_SOURCE OR DSS_P1_SOURCE OR DSS_P0_SOURCE OR DSS_PREVIOUS_SOURCE OR DSS_REFERENCE_SOURCE OR DSS_LOOKUP_PROFILE)) OR
    (DSS_P3_SOURCE AND (DSS_P2_SOURCE OR DSS_P1_SOURCE OR DSS_P0_SOURCE OR DSS_PREVIOUS_SOURCE OR DSS_REFERENCE_SOURCE)) OR
    (DSS_P2_SOURCE AND (DSS_P1_SOURCE OR DSS_P0_SOURCE OR DSS_PREVIOUS_SOURCE OR DSS_REFERENCE_SOURCE OR DSS_LOOKUP_PROFILE)) OR
@@ -39,6 +41,8 @@ elseif(DSS_REFERENCE_SOURCE)
     target_include_directories(dss_core SYSTEM PRIVATE "${DSS_REFERENCE_HEADERS}")
 elseif(DSS_PREVIOUS_SOURCE)
     add_subdirectory("${DSS_PREVIOUS_SOURCE}" previous EXCLUDE_FROM_ALL)
+elseif(DSS_P8_SOURCE)
+    add_subdirectory("${DSS_P8_SOURCE}" baseline_p8 EXCLUDE_FROM_ALL)
 elseif(DSS_P7_SOURCE)
     add_subdirectory("${DSS_P7_SOURCE}" baseline_p7 EXCLUDE_FROM_ALL)
 elseif(DSS_P6_SOURCE)

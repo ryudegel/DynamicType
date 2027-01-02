@@ -6,3 +6,10 @@ struct Reading {
     @id(10) @cond long zone;
     @optional @cond long state;
 };
+
+@final
+struct IndexedPacket {
+    @key long id;
+    @cond long zone;
+    sequence<octet> payload;
+};

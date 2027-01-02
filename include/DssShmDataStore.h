@@ -58,6 +58,15 @@ struct SplitFrame<T, std::void_t<decltype(T::dss_prefix_size),
                                                    std::declval<std::vector<uint8_t>&>()))>>
     : IndexedFrame<T> {};
 
+// Older generators still support split snapshots without exposing the tail.
+template<typename T, typename = void>
+struct ReusableOctets : std::false_type {};
+
+template<typename T>
+struct ReusableOctets<T, std::void_t<decltype(std::declval<T&>().dss_octets())>>
+    : std::conjunction<SplitFrame<T>, std::is_same<decltype(std::declval<T&>().dss_octets()),
+                                                  std::vector<uint8_t>&>> {};
+
 template<typename T>
 std::vector<uint8_t> encode_record(const T& value) {
     if constexpr (IndexedFrame<T>::value) {
@@ -370,16 +379,17 @@ public:
                 out_list.reserve(count);
                 for (size_t i{0U}; i < count; ++i) {
                     auto& bytes{rows.at(i)};
-                    StaticT item{};
-                    bool valid{false};
                     if constexpr (detail::SplitFrame<StaticT>::value) {
-                        valid = (i < headers.size()) && (!headers.at(i).empty())
-                            ? item.dss_take_indexed(headers.at(i), bytes)
-                            : item.dss_read_indexed(bytes.data(), bytes.size());
-                    } else {
-                        valid = detail::decode_record(item, bytes.data(), bytes.size());
+                        if ((i < headers.size()) && !headers.at(i).empty()) {
+                            auto& item{out_list.emplace_back()};
+                            if (!item.dss_take_indexed(headers.at(i), bytes)) {
+                                out_list.pop_back();
+                            }
+                            continue;
+                        }
                     }
-                    if (valid) {
+                    StaticT item{};
+                    if (detail::decode_record(item, bytes.data(), bytes.size())) {
                         out_list.push_back(std::move(item));
                     }
                 }
@@ -397,6 +407,25 @@ public:
         if (detail::StaticProfile<StaticT>::value != profile()) { return 0U; }
         size_t matched = 0;
         StaticT reusable{};
+        if constexpr (detail::ReusableOctets<StaticT>::value) {
+            visit_static_rows(topic_name, cond_slot, cond_key_bytes, StaticT::dss_prefix_size,
+                [&](RawRows& rows, const RawRows& headers, size_t count) {
+                    for (size_t i{0U}; i < count; ++i) {
+                        auto& bytes{rows.at(i)};
+                        const bool split{(i < headers.size()) && !headers.at(i).empty()};
+                        if (split ? reusable.dss_take_indexed(headers.at(i), bytes)
+                                  : reusable.dss_read_indexed(bytes.data(), bytes.size())) {
+                            cb(reusable);
+                            ++matched;
+                            if (split) {
+                                // Return only the buffer still owned by the cursor.
+                                reusable.dss_octets().swap(bytes);
+                            }
+                        }
+                    }
+                });
+            return matched;
+        }
         static_cast<void>(for_each_raw_cdr_by_cond_slot(
             topic_name, cond_slot, cond_key_bytes,
             [&reusable, &cb, &matched](const uint8_t* data, size_t len) {
@@ -443,6 +472,10 @@ private:
     void visit_static_rows(const std::string& topic, std::size_t slot, const std::vector<uint8_t>& key,
                            std::size_t prefix, const std::function<void(RawRows&, const RawRows&, std::size_t)>& visit);
 
+    void visit_reusable_rows(const std::string& topic, std::size_t slot, const std::vector<uint8_t>& key,
+                             std::size_t prefix, const std::function<void(RawRows&)>& prepare,
+                             const std::function<void(RawRows&, const RawRows&, std::size_t)>& visit);
+
     // Only generated split frames overwrite all fields on success. Reuse
     // contiguous payload buffers and return replaced tails to the bounded cache.
     template<typename T>
@@ -451,20 +484,39 @@ private:
         std::vector<T> staged{};
         staged.swap(out); // Leave the destination empty on a miss or exception.
         size_t written{0U};
-        visit_static_rows(topic, slot, key, T::dss_prefix_size,
-            [&staged, &written](RawRows& data, const RawRows& headers, size_t count) {
-                staged.resize(count);
-                for (size_t i{0U}; i < count; ++i) {
-                    auto& target{staged.at(written)};
-                    auto& bytes{data.at(i)};
-                    const bool valid{(i < headers.size()) && (!headers.at(i).empty())
-                        ? target.dss_take_indexed(headers.at(i), bytes)
-                        : target.dss_read_indexed(bytes.data(), bytes.size())};
-                    if (valid) {
-                        ++written;
-                    }
+        const auto decode = [&staged, &written](RawRows& data, const RawRows& headers, size_t count) {
+            staged.resize(count);
+            for (size_t i{0U}; i < count; ++i) {
+                auto& target{staged.at(written)};
+                auto& bytes{data.at(i)};
+                const bool valid{(i < headers.size()) && (!headers.at(i).empty())
+                    ? target.dss_take_indexed(headers.at(i), bytes)
+                    : target.dss_read_indexed(bytes.data(), bytes.size())};
+                if (valid) {
+                    ++written;
                 }
-            });
+            }
+        };
+        if constexpr (detail::ReusableOctets<T>::value) {
+            // Offer large buffers before the lock. The query key itself may
+            // belong to a previous result, so never lend the aliased vector.
+            if ((key.size() == sizeof(std::uint32_t)) &&
+                (staged.front().dss_octets().size() >= 16U * 1024U)) {
+                visit_reusable_rows(topic, slot, key, T::dss_prefix_size,
+                    [&staged, &key](RawRows& data) {
+                        for (size_t i{0U}; (i < staged.size()) && (i < data.size()); ++i) {
+                            auto& tail{staged.at(i).dss_octets()};
+                            if ((&tail != &key) && (tail.capacity() >= data.at(i).capacity())) {
+                                tail.swap(data.at(i));
+                            }
+                        }
+                    }, decode);
+            } else {
+                visit_static_rows(topic, slot, key, T::dss_prefix_size, decode);
+            }
+        } else {
+            visit_static_rows(topic, slot, key, T::dss_prefix_size, decode);
+        }
         staged.resize(written);
         staged.swap(out);
         return written;

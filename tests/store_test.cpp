@@ -301,10 +301,13 @@ void check_static_snapshots(Store& store) {
                     store.find_by_key_static(topic, probe, probe) && probe.payload.data() == owned &&
                     probe.to_cdr_buffer() == expected, "static key snapshot ownership");
             auto invalid = expected;
-            std::fill_n(invalid.begin() + 24, 4U, 0xffU);
+            std::fill_n(invalid.begin() + 24, 4U, std::uint8_t{0xffU});
             const Conditions fields{zone, Sensor::make_cond_key_state(probe.state), {}, {}};
             require(store.upsert_raw(topic, probe.extract_composite_key_bytes(), fields, 2U, invalid) &&
                     !store.find_by_key_static(topic, probe, probe) && probe.to_cdr_buffer() == expected &&
+                    store.for_each_by_cond_static<Sensor>(topic, slot, zone, [](const Sensor&) {
+                        require(false, "invalid split row reached visitor");
+                    }) == 0U &&
                     store.upsert_static(topic, probe) == expected, "invalid split key modified output");
         }
         require(store.find_by_cond_static(topic, slot, zone, rows) == 1U &&
@@ -332,7 +335,10 @@ void check_static_snapshots(Store& store) {
     const auto before = probe.to_cdr_buffer();
     require(!store.find_by_key_static(topic, probe, probe) && probe.to_cdr_buffer() == before,
             "malformed key read changed probe");
-    require(store.find_by_cond_static(topic, slot, zone, rows) == 259U &&
+    require(store.for_each_by_cond_static<Sensor>(topic, slot, zone, [](const Sensor& row) {
+                require(row.sensor_id > 0, "malformed mixed snapshot");
+            }) == 259U &&
+            store.find_by_cond_static(topic, slot, zone, rows) == 259U &&
             store.erase_by_cond_slot(topic, slot, zone) == 260U, "malformed condition row");
     std::sort(rows.begin(), rows.end(), [](const Sensor& a, const Sensor& b) { return a.sensor_id < b.sensor_id; });
     for (std::size_t i{0U}; i < rows.size(); ++i) {
@@ -377,6 +383,33 @@ void check_snapshots(Store& store, const DSS::CTypeRegistry& registry) {
         fresh.front().payload.front() = 0U;
     }
     require(held.front().to_cdr_buffer() == largeBytes, "aliased static payload");
+    const auto* const retained = held.front().payload.data();
+    require(store.find_by_cond_static(topic, slot, inner, held) == 1U &&
+            held.front().payload.data() == retained && held.front().to_cdr_buffer() == largeBytes,
+            "retained large payload");
+    held.push_back(large);
+    held.back().payload.assign(inner.begin(), inner.end());
+    require(store.find_by_cond_static(topic, slot, held.back().payload, held) == 1U &&
+            held.front().to_cdr_buffer() == largeBytes, "query key belongs to previous result");
+    Sensor kept{};
+    require(store.for_each_by_cond_static<Sensor>(topic, slot, inner, [&](Sensor& value) {
+                std::vector<Sensor> nested;
+                require(store.find_by_cond_static(topic, slot, inner, nested) == 1U &&
+                        nested.front().to_cdr_buffer() == largeBytes, "nested static query");
+                kept = std::move(value);
+            }) == 1U, "moved static row");
+    struct BreakVisit {};
+    bool staticStopped{false};
+    try {
+        store.for_each_by_cond_static<Sensor>(topic, slot, inner, [](const Sensor&) {
+            throw BreakVisit{};
+        });
+    } catch (const BreakVisit&) {
+        staticStopped = true;
+    }
+    require(staticStopped && store.for_each_by_cond_static<Sensor>(topic, slot, inner, [&](const Sensor& row) {
+                require(row.to_cdr_buffer() == largeBytes, "snapshot after visitor exception");
+            }) == 1U && kept.to_cdr_buffer() == largeBytes, "static visitor lifetime");
     std::vector<Bytes> expected{a.to_cdr_buffer(), b.to_cdr_buffer()};
     const auto count = store.for_each_raw_cdr_by_cond_slot(topic, slot, outer,
         [&](const std::uint8_t* data, std::size_t length) {

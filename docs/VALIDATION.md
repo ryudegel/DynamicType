@@ -1,5 +1,44 @@
 # 검증 결과와 재현 절차
 
+## P9 대용량 조건 조회와 동적 키 조회
+
+[P8 실행](https://github.com/ryudegel/DynamicType/actions/runs/53249314819)에서 Windows의 512 KiB 정적 조건 조회 중 키 필드가 2개인 경우 복사에 466.96 µs, 인덱스 탐색에 1.41 µs가 들었습니다. 계측한 전체 시간은 516.89 µs였습니다. 결과 4건의 본문을 어떻게 전달하는지 먼저 검토했습니다.
+
+- 분할 가능한 생성 타입의 콜백은 잠금 안에서 본문을 한 번 복사합니다. 잠금을 해제하고 길이를 확인한 뒤 벡터를 교환해 콜백용 객체에 본문을 넘깁니다. 기존에 각 행을 복원할 때 하던 본문 복사 한 번을 없앴습니다. 콜백이 가져간 버퍼는 재사용하지 않습니다.
+- 이전 결과를 다시 넘기면 4바이트 조건과 첫 본문 16 KiB 이상에서 그 공간을 읽기에 활용할 수 있습니다. 매번 새 벡터를 넘기면 각 행의 본문을 독립적으로 소유할 공간과 복사 한 번은 필요합니다. 분할 행은 결과 벡터에 직접 생성합니다. 다음 조건 조회용 본문을 전부 미리 할당하는 실험은 대형 조회 시간이 늘어 제외했습니다.
+- 같은 크기의 연속 행을 읽는 동적 키 조회는 32비트 정수 필드와 마지막 바이트 시퀀스에서 기존 결과의 본문을 바로 채울 수 있습니다. 잠금 안에서 복사 전에 유효성을 검증합니다. 앞부분은 256 B 이내, 전체 CDR은 4 KiB 이상이어야 합니다. 분산 저장이나 크기 변경 시 기존 경로를 유지합니다.
+
+### P8과 같은 환경에서 비교한 시간
+
+[기준 커밋](https://github.com/ryudegel/DynamicType/commit/3e368c14e12a238da7f133802d17bd3d5b0aa916)과 P9를 Linux x64에서 GCC 14, C++17, `-O3 -DNDEBUG`로 각각 빌드했습니다. 비교 클라이언트가 사용하는 생성 헤더는 동일합니다. 두 버전의 실행 순서를 교대로 바꿔 15회씩 측정했습니다. 아래는 `small_crud --outputs`에서 4필드 키, 32건, 조건당 4건을 읽는 호출의 중앙값입니다. 같은 열에서 P8과 P9의 µs/호출과 소요 시간 변화를 표시합니다.
+
+| CDR | 매번 새 벡터 | 이전 결과 재사용 | 콜백 |
+|---|---:|---:|---:|
+| 64 KiB | 8.74 → 8.74 (변화 없음) | 9.18 → 8.35 (−9.1%) | 15.63 → 8.48 (−45.8%) |
+| 128 KiB | 22.27 → 22.79 (+2.3%) | 26.36 → 21.33 (−19.1%) | 35.85 → 22.24 (−38.0%) |
+| 256 KiB | 58.72 → 59.02 (+0.5%) | 71.81 → 55.63 (−22.5%) | 82.45 → 53.97 (−34.5%) |
+| 512 KiB | 143.12 → 145.59 (+1.7%) | 145.87 → 143.10 (−1.9%) | 239.80 → 144.55 (−39.7%) |
+| 1 MiB | 298.03 → 294.02 (−1.3%) | 298.06 → 288.92 (−3.1%) | 542.33 → 290.44 (−46.4%) |
+
+다섯 크기에서 콜백은 각각 15회 중 14~15회 빨랐습니다. 128·256 KiB 재사용은 각각 14회 빨랐습니다. 1 MiB 재사용은 8호출씩 잰 예비 시험에서 +10.1%, 대형 5개 크기만 128 MiB씩 읽은 시험에서 +1.0%, 위 시험에서 −3.1%였습니다. 새 벡터와 512 KiB 이상 재사용에서는 일관된 개선을 확인하지 못했습니다.
+
+`keys`의 삽입 직후 정적 조건 조회는 매번 새 벡터를 사용합니다. 키 4개 기준 128 KiB는 −59.1%, 256 KiB는 −5.2%, 512 KiB는 +9.3%, 1 MiB는 +6.2%였습니다. 삽입 및 삭제와 함께 실행한 결과는 미리 채운 후 조회만 반복한 위 표와 분리해서 해석해야 합니다.
+
+`key_read`의 동적 키 4개, 32건에서 64 KiB는 −5.4%, 128 KiB는 +10.8%, 1 MiB는 −14.0%였습니다. 1 MiB는 15회 모두 빨랐습니다. 별도로 128 MiB씩 읽은 9회 비교에서는 128 KiB가 +2.4%, 512 KiB가 −26.3%, 1 MiB가 −24.8%였습니다.
+
+P8의 Windows 계측에서 차이가 컸던 구성을 확인하기 위해 계측을 끈 `lookup`에서 128·256·512 KiB만 골라 같은 32건을 15회씩 비교했습니다. 128 KiB 동적 키 조회는 키 필드가 1·2·3·4·8개일 때 각각 −4.0%, −4.9%, −0.2%, +1.4%, +3.5%였습니다. 512 KiB 정적 조건 조회는 키 필드 2개에서 −9.7%였으나 나머지 네 구성에서는 −0.5%~+1.8%였습니다.
+
+64 KiB 원시 단독 갱신은 −0.6%로 15회 중 6회만 빨랐습니다. 1 MiB 삽입은 정적 −2.0%, 동적 +2.6%였습니다. 대형 갱신에서 구간을 교환하는 실험과 빈 구간을 추가 탐색하는 실험은 제외했습니다. 후자는 1 MiB 정적 삽입이 2.6% 빨라져도 256 KiB 정적 삽입이 11회 중앙값으로 12.4% 느려졌습니다. P9는 쓰기 알고리즘을 유지합니다.
+
+### 검증 범위와 재현
+
+- Windows C4244는 바이트를 채울 때 명시한 값의 타입을 바꾸고, C4459는 비교 프로그램의 전역 표본 수 이름을 변경했습니다. 경고를 억제하지 않았습니다. Release의 `/O2`와 `-O3`를 유지하고 특정 CPU용 옵션이나 컴파일러별 코드를 추가하지 않았습니다.
+- Release와 ASan·UBSan에서 각각 13개 묶음을 통과했습니다. LeakSanitizer는 제외했습니다. 강제 종료 복구 23건, P2 부모가 복구하는 호환 시험 24건, 생성기와 헤더 조합 5개, P8 실행 파일과 P8 생성 헤더의 재빌드를 확인했습니다. 같은 5만 건의 재생 출력은 54,750,657바이트가 일치했습니다. 계측 조회 400건도 검사했습니다.
+- 중첩 조회, 입력 키가 이전 결과에 포함된 경우, 콜백에서의 이동 및 예외, 분산 저장, 잘못된 길이와 동시 갱신을 검사했습니다. XCDR1에서는 새로 생성한 해당 타입의 전체 읽기와 분할 읽기 모두 시퀀스 뒤에 바이트가 남으면 거부합니다. 기본 프로필의 동작은 유지합니다.
+- 기존 DSS 및 C API 관련 Linux 심볼 332개를 유지하고 비공개 멤버 함수 2개를 추가했습니다. 공유메모리 리비전 1·2와 CDR 형식에는 변화가 없습니다. 정적 타입 최적화를 모두 사용하려면 생성 헤더를 갱신하고 P9 라이브러리로 다시 빌드합니다.
+- `P3 small CRUD` 작업은 Boost와 현재 구현에 대해 `--outputs`를 별도로 실행합니다. 13개 크기와 세 방식의 39개 조합에서 조회 전후 전체 CDR을 확인합니다. 콜백은 측정 중에도 각 행의 측정값과 본문 끝을 읽고 합계를 검증합니다. 64 KiB 이하의 호출 수를 유지하고, 128 KiB부터 1 MiB까지는 회차당 128 MiB를 읽습니다. `DSS_OUTPUT_RAW` 390행과 `small-crud.md`의 5회 중앙값으로 비교합니다. 기존 CRUD 판정과 분리합니다.
+- 로컬에 Windows, Boost 헤더, CMake 및 clang-tidy가 없어 위 수치는 P8과 비교한 결과입니다. MSVC 진단, clang-tidy 및 두 OS의 Boost 대비 성능은 별도 확인이 필요합니다.
+
 ## P8 복사량과 인덱스 기록량 감소
 
 ### 구조상 줄일 수 있는 작업
@@ -97,7 +136,7 @@ Release와 ASan·UBSan에서 각각 13개 묶음이 통과했습니다. LeakSani
 
 개발 기준은 [P4](https://github.com/ryudegel/DynamicType/commit/2b94c5414a9a50f27484274713434ececfecc620)입니다. 로컬 Linux에서 P4와 현재 구현에 같은 5만 건을 재생해 출력 54,750,657바이트가 일치했습니다. Release와 ASan·UBSan에서 각각 13개 시험을 통과했습니다. P2 복구 프로그램으로 새 구현의 강제 종료 지점 18개를 검사했습니다. 이 결과는 Windows 및 Ubuntu Actions의 동일 러너 Boost 비교와 구분합니다.
 
-- `P3 small CRUD`의 기존 조건 조회는 호출마다 빈 결과 벡터를 사용합니다. 별도 `--outputs` 시험에서 Boost와 현재 구현에 같은 두 가지 입력을 제공합니다. 매번 새 벡터를 생성하거나 직전 결과를 그대로 넘깁니다. 키 필드 4개, 32건, 조건당 4건, 52 B부터 64 KiB까지 9개 크기에서 측정 전후 전체 CDR을 확인합니다. 로그의 `DSS_OUTPUT_RAW` 행과 `small-crud.md`의 5회 중앙값 표를 사용합니다. 기존 CRUD 집계와 목표 판정은 그대로 유지합니다.
+- `P3 small CRUD`의 기존 조건 조회는 호출마다 빈 결과 벡터를 사용합니다. P5의 별도 `--outputs` 시험에서는 Boost와 당시 구현에 같은 두 가지 입력을 제공했습니다. 매번 새 벡터를 생성하거나 직전 결과를 그대로 넘깁니다. 키 필드 4개, 32건, 조건당 4건, 52 B부터 64 KiB까지 9개 크기에서 측정 전후 전체 CDR을 확인합니다. 로그의 `DSS_OUTPUT_RAW` 행과 `small-crud.md`의 5회 중앙값 표를 사용합니다. 기존 CRUD 집계와 목표 판정은 그대로 유지합니다.
 - `keys.csv`로 32 KiB 삽입 직후의 정적·동적 조건 조회와 256 B 10만 건 조회를 각각 확인합니다. 32 KiB에서는 벡터 재사용 시험과 삽입 직후 시험 결과가 다를 수 있습니다. 로컬에서 일관된 개선을 확인하지 못했습니다.
 - `P2 key read`는 4 KiB 경계 전후와 8 KiB를 포함합니다. `direct_read_test`와 `table_model_test`는 잘린 데이터와 재시도, 분할·비분할 행 혼합, 충돌 버킷에서 다른 핸들의 교체·삭제 이후 결과와 손상 검출을 확인합니다.
 
@@ -237,7 +276,7 @@ python3 tools/compare_sizes.py results/boost-raw.csv results/native-raw.csv resu
 
 ## 데이터 크기와 복합키 필드 수의 교차 시험
 
-P8부터 `Boost vs native` 작업에서 Boost와 [P7](https://github.com/ryudegel/DynamicType/commit/1b53dbc7e4e1abed2ff7af87957305803d0ded63), 현재 독립형을 같은 OS 러너에서 비교합니다. 세 빌드는 동일한 생성 헤더를 사용해야 합니다. 총 5회 측정하며 매번 키 필드 수의 실행 순서를 한 칸씩 옮깁니다. 각 필드 수에서 두 회차씩 버전 순서를 뒤집고 다음 두 회차에서는 가운데 버전도 바꿉니다. 매 실행은 새 128 MiB 세그먼트를 사용합니다. 비교용 계측을 고객용 라이브러리에 넣지 않습니다.
+P9부터 `Boost vs native` 작업에서 Boost와 [P8](https://github.com/ryudegel/DynamicType/commit/3e368c14e12a238da7f133802d17bd3d5b0aa916), 현재 독립형을 같은 OS 러너에서 비교합니다. 세 빌드는 동일한 생성 헤더를 사용해야 합니다. 총 5회 측정하며 매번 키 필드 수의 실행 순서를 한 칸씩 옮깁니다. 각 필드 수에서 두 회차씩 버전 순서를 뒤집고 다음 두 회차에서는 가운데 버전도 바꿉니다. 매 실행은 새 128 MiB 세그먼트를 사용합니다. 비교용 계측을 고객용 라이브러리에 넣지 않습니다.
 
 - `tests/compare/Keys.idl`은 32비트 정수 8개 중 앞의 1·2·3·4·8개에 `@key`를 붙입니다. 두 조건 필드와 측정값, 바이트 시퀀스는 동일합니다. 키는 각각 4·8·12·16·32 B이며 전체 CDR 크기에는 캡슐화와 키가 포함됩니다. 기존 Sensor 시험과 최소 크기가 다릅니다.
 - 32건을 고정하고 52 B와 64 B부터 1 MiB까지 2배 간격으로 총 16개 크기를 측정합니다. 별도로 256 B를 고정하고 100·1,000·10,000·100,000건을 측정합니다. 각 경우에 다섯 키 구성과 정적·동적 API를 모두 사용합니다.
@@ -246,16 +285,16 @@ P8부터 `Boost vs native` 작업에서 Boost와 [P7](https://github.com/ryudege
 - 원시 CSV는 버전별로 1,000행이고 집계 CSV는 세 버전 합계 OS별 600행입니다. `key_fields`가 키 필드 수이며 시간 단위는 ns입니다. Boost의 조건 삭제 값은 공란입니다.
 
 ```sh
-cmake -S tests/compare -B build/p7 -DCMAKE_BUILD_TYPE=Release -DDSS_P7_SOURCE=../DynamicType-p7
-cmake --build build/p7 --config Release --target keys key_read --parallel 2
-python3 tools/run_keys.py build/boost build/native results --p7 build/p7
-python3 tools/compare_keys.py results/boost-keys-raw.csv results/native-keys-raw.csv results/keys.csv results/keys.md --p7 results/p7-keys-raw.csv
-python3 tools/run_key_read.py build/boost build/p7 build/native results --p7-baseline
+cmake -S tests/compare -B build/p8 -DCMAKE_BUILD_TYPE=Release -DDSS_P8_SOURCE=../DynamicType-p8
+cmake --build build/p8 --config Release --target keys key_read --parallel 2
+python3 tools/run_keys.py build/boost build/native results --p8 build/p8
+python3 tools/compare_keys.py results/boost-keys-raw.csv results/native-keys-raw.csv results/keys.csv results/keys.md --p8 results/p8-keys-raw.csv
+python3 tools/run_key_read.py build/boost build/p8 build/native results --p8-baseline
 ```
 
-P7 소스를 `../DynamicType-p7`에 준비하고 위의 Boost와 현재 독립형 빌드를 먼저 완료합니다. 두 스크립트에서 `--p7`와 인자를 모두 생략하면 기존 두 버전 비교도 가능합니다. `keys.csv`의 `insert_ns`와 `cond_find_ns`에서 삽입과 같은 주기의 조건 검색을 각각 확인합니다.
+P8 소스를 `../DynamicType-p8`에 준비하고 위의 Boost와 현재 독립형 빌드를 먼저 완료합니다. 두 스크립트에서 `--p8`와 인자를 모두 생략하면 기존 두 버전 비교도 가능합니다. `keys.csv`의 `insert_ns`와 `cond_find_ns`에서 삽입과 같은 주기의 조건 검색을 각각 확인합니다.
 
-마지막 명령은 같은 세 버전에서 계측을 끄고 동적 키 조회와 직렬화된 두 값의 교대 갱신을 측정합니다. 결과는 `p7-key-read-raw.csv` 375행과 `p7-key-read.csv` 75행입니다. 로그에는 `DSS_P7_READ_RAW`와 `DSS_P7_READ`로 남깁니다. 64 KiB와 1 MiB의 `write_solo`와 `write_pair`는 각각 단독 갱신과 읽기 스레드가 있는 갱신입니다. 별도 `P2 key read` 작업의 P1 비교 및 구간 계측과 구분합니다.
+마지막 명령은 같은 세 버전에서 계측을 끄고 동적 키 조회와 직렬화된 두 값의 교대 갱신을 측정합니다. 결과는 `p8-key-read-raw.csv` 375행과 `p8-key-read.csv` 75행입니다. 로그에는 `DSS_P8_READ_RAW`와 `DSS_P8_READ`로 남깁니다. 64 KiB와 1 MiB의 `write_solo`와 `write_pair`는 각각 단독 갱신과 읽기 스레드가 있는 갱신입니다. 별도 `P2 key read` 작업의 P1 비교 및 구간 계측과 구분합니다.
 
 ## P0 검색 구간별 성능시험
 

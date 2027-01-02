@@ -8,7 +8,7 @@ from size_summary import APIS, COUNTS, ROUNDS
 
 FIELDS = ["sweep", "api", "key_fields", "cdr_bytes", "rows"]
 WIDTHS = (1, 2, 3, 4, 8)
-BASELINES = ("p6", "p7")
+BASELINES = ("p6", "p7", "p8")
 SIZES = [52] + [2**n for n in range(6, 21)]
 SCENARIOS = [("size", size, 32) for size in SIZES] + [("count", 256, n) for n in COUNTS]
 CASES = [(kind, api, width, size, n) for kind, size, n in SCENARIOS
@@ -25,13 +25,16 @@ def backend_names(args) -> tuple:
     return ("boost", *(name for name in BASELINES if getattr(args, name)), "native")
 
 
-def markdown(boost: dict, native: dict, p6: dict | None = None, p7: dict | None = None) -> str:
-    reports = tuple(report for report in (boost, p6, p7, native) if report is not None)
+def markdown(boost: dict, native: dict, p6: dict | None = None, p7: dict | None = None,
+             p8: dict | None = None) -> str:
+    reports = tuple(report for report in (boost, p6, p7, p8, native) if report is not None)
     labels = ["기존 Boost"]
     if p6 is not None:
         labels.append("P6")
     if p7 is not None:
         labels.append("P7")
+    if p8 is not None:
+        labels.append("P8")
     order = " → ".join([*labels, "현재 독립형"])
     lines = [
         "## 데이터 크기와 복합키 필드 수에 따른 성능",

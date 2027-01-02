@@ -143,12 +143,12 @@ jobs:
           ref: a8e02d9066da0927f260c8b210ffd3b6cdcc2290
           path: p3
           persist-credentials: false
-      - name: Check out P7 for same-runner key comparisons
+      - name: Check out P8 for same-runner key comparisons
         if: matrix.suite == 'Boost vs native'
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: 1b53dbc7e4e1abed2ff7af87957305803d0ded63
-          path: p7
+          ref: 3e368c14e12a238da7f133802d17bd3d5b0aa916
+          path: p8
           persist-credentials: false
       - name: Verify and unpack Boost headers for the baseline only
         shell: bash
@@ -169,12 +169,12 @@ jobs:
           cmake -S tests/compare -B build/boost "${opts[@]}" -DDSS_REFERENCE_SOURCE=reference -DDSS_REFERENCE_HEADERS=boost_1_87_0
           cmake -S tests/compare -B build/previous "${opts[@]}" -DDSS_PREVIOUS_SOURCE=previous
           cmake -S tests/compare -B build/p3 "${opts[@]}" -DDSS_P3_SOURCE=p3
-          cmake -S tests/compare -B build/p7 "${opts[@]}" -DDSS_P7_SOURCE=p7
+          cmake -S tests/compare -B build/p8 "${opts[@]}" -DDSS_P8_SOURCE=p8
           cmake -S tests/compare -B build/native "${opts[@]}"
           cmake --build build/boost --config Release --parallel 2
           cmake --build build/previous --config Release --parallel 2
           cmake --build build/p3 --config Release --target typed replay --parallel 2
-          cmake --build build/p7 --config Release --target keys key_read --parallel 2
+          cmake --build build/p8 --config Release --target keys key_read --parallel 2
           cmake --build build/native --config Release --parallel 2
       - name: Verify binary replay and alternate five rounds of typed operations
         if: matrix.suite == 'Boost vs native'
@@ -188,26 +188,26 @@ jobs:
           for backend in boost native previous p3; do
             awk -v name="$backend" '{sub(/\r$/,""); print "DSS_PAIR_RAW," name "," $0}' "results/$backend-raw.csv"
           done
-      - name: Compare Boost, P7 and native with one to eight key fields at equal CDR sizes
+      - name: Compare Boost, P8 and native with one to eight key fields at equal CDR sizes
         if: matrix.suite == 'Boost vs native'
         shell: bash
         run: |
           set -euo pipefail
-          python tools/run_keys.py build/boost build/native results --p7 build/p7
-          python tools/compare_keys.py results/boost-keys-raw.csv results/native-keys-raw.csv results/keys.csv results/keys.md --p7 results/p7-keys-raw.csv
+          python tools/run_keys.py build/boost build/native results --p8 build/p8
+          python tools/compare_keys.py results/boost-keys-raw.csv results/native-keys-raw.csv results/keys.csv results/keys.md --p8 results/p8-keys-raw.csv
           cat results/keys.md >> "$GITHUB_STEP_SUMMARY"
-          for backend in boost p7 native; do
+          for backend in boost p8 native; do
             awk -v name="$backend" '{sub(/\r$/,""); print "DSS_KEYS_RAW," name "," $0}' "results/$backend-keys-raw.csv"
           done
-      - name: Compare uninstrumented dynamic key reads and concurrent updates with Boost and P7
+      - name: Compare uninstrumented dynamic key reads and concurrent updates with Boost and P8
         if: matrix.suite == 'Boost vs native'
         shell: bash
         run: |
           set -euo pipefail
-          python tools/run_key_read.py build/boost build/p7 build/native results --p7-baseline
-          cat results/p7-key-read.md >> "$GITHUB_STEP_SUMMARY"
-          awk '{sub(/\r$/,""); print "DSS_P7_READ," $0}' results/p7-key-read.csv
-          awk '{sub(/\r$/,""); print "DSS_P7_READ_RAW," $0}' results/p7-key-read-raw.csv
+          python tools/run_key_read.py build/boost build/p8 build/native results --p8-baseline
+          cat results/p8-key-read.md >> "$GITHUB_STEP_SUMMARY"
+          awk '{sub(/\r$/,""); print "DSS_P8_READ," $0}' results/p8-key-read.csv
+          awk '{sub(/\r$/,""); print "DSS_P8_READ_RAW," $0}' results/p8-key-read-raw.csv
       - name: Save typed and key comparisons and replay status
         if: matrix.suite == 'Boost vs native' && !cancelled() && hashFiles('results/*') != ''
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -223,13 +223,13 @@ jobs:
             results/comparison.md
             results/replay.txt
             results/boost-keys-raw.csv
-            results/p7-keys-raw.csv
+            results/p8-keys-raw.csv
             results/native-keys-raw.csv
             results/keys.csv
             results/keys.md
-            results/p7-key-read.csv
-            results/p7-key-read-raw.csv
-            results/p7-key-read.md
+            results/p8-key-read.csv
+            results/p8-key-read-raw.csv
+            results/p8-key-read.md
 
       - name: Build clean and traced lookup clients in separate binaries
         if: matrix.suite == 'P0 lookup'

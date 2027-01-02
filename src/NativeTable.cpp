@@ -613,11 +613,10 @@ bool Table::equal(Cursor& cursor, const Input input) const
 
 void Table::body(const Id page, const Row& row, Bytes& result, Prefix* const prefixOut) const
 {
-    constexpr std::size_t minimumSplit{4U * 1024U};
     std::size_t size{row.lengths.at(bodyField)};
     const std::size_t total{length(row)};
     if ((prefixOut != nullptr) &&
-        ((size < minimumSplit) || (prefixOut->length > prefixOut->bytes.size()) ||
+        ((size < Prefix::minimum) || (prefixOut->length > prefixOut->bytes.size()) ||
          (prefixOut->length >= size))) {
         prefixOut->length = 0U;
     }
@@ -1151,8 +1150,12 @@ Bytes* Table::Split::prepare(const std::size_t index, const std::size_t size) co
 }
 
 std::size_t Table::select(const std::string& topic, const std::size_t column, const Bytes& value,
-                          Results* const many, Bytes* const first, Prefix* const prefixOut, Split* const split)
+                          Results* const many, Bytes* const first, Prefix* const prefixOut, Split* const split,
+                          Frame* const frame)
 {
+    if (frame != nullptr) {
+        frame->data = nullptr;
+    }
     recover();
     require(column <= all);
     const Query request{query(topic, column, view(value))};
@@ -1199,7 +1202,12 @@ std::size_t Table::select(const std::string& topic, const std::size_t column, co
         if (matched) {
             ++count;
             if (first != nullptr) {
-                body(page, row, *first, prefixOut);
+                if ((frame != nullptr) && (frame->size == row.lengths.at(bodyField)) &&
+                    (frame->size != 0U) && (length(row) <= capacity(page))) {
+                    frame->data = &mapping_.data()[payload(page) + length(row) - frame->size];
+                } else {
+                    body(page, row, *first, prefixOut);
+                }
                 break;
             }
             if (many != nullptr) {
