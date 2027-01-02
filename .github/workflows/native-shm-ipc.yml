@@ -143,12 +143,12 @@ jobs:
           ref: a8e02d9066da0927f260c8b210ffd3b6cdcc2290
           path: p3
           persist-credentials: false
-      - name: Check out P9 for same-runner key, CRUD and output comparisons
+      - name: Check out P10 for same-runner key, CRUD and output comparisons
         if: matrix.suite == 'Boost vs native' || matrix.suite == 'P3 small CRUD'
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: 0545d33a7aff0348cfcd41f2b5f8f0eb769c089e
-          path: p9
+          ref: acd606dcff4507b26feff4e6d0affa0ca8206e81
+          path: p10
           persist-credentials: false
       - name: Verify and unpack Boost headers for the baseline only
         shell: bash
@@ -169,12 +169,12 @@ jobs:
           cmake -S tests/compare -B build/boost "${opts[@]}" -DDSS_REFERENCE_SOURCE=reference -DDSS_REFERENCE_HEADERS=boost_1_87_0
           cmake -S tests/compare -B build/previous "${opts[@]}" -DDSS_PREVIOUS_SOURCE=previous
           cmake -S tests/compare -B build/p3 "${opts[@]}" -DDSS_P3_SOURCE=p3
-          cmake -S tests/compare -B build/p9 "${opts[@]}" -DDSS_P9_SOURCE=p9
+          cmake -S tests/compare -B build/p10 "${opts[@]}" -DDSS_P10_SOURCE=p10
           cmake -S tests/compare -B build/native "${opts[@]}"
           cmake --build build/boost --config Release --parallel 2
           cmake --build build/previous --config Release --parallel 2
           cmake --build build/p3 --config Release --target typed replay --parallel 2
-          cmake --build build/p9 --config Release --target keys key_read --parallel 2
+          cmake --build build/p10 --config Release --target keys key_read --parallel 2
           cmake --build build/native --config Release --parallel 2
       - name: Verify binary replay and alternate five rounds of typed operations
         if: matrix.suite == 'Boost vs native'
@@ -189,26 +189,26 @@ jobs:
           for backend in boost native previous p3; do
             awk -v name="$backend" '{sub(/\r$/,""); print "DSS_PAIR_RAW," name "," $0}' "results/$backend-raw.csv"
           done
-      - name: Compare Boost, P9 and native with one to eight key fields at equal CDR sizes
+      - name: Compare Boost, P10 and native with one to eight key fields at equal CDR sizes
         if: matrix.suite == 'Boost vs native'
         shell: bash
         run: |
           set -euo pipefail
-          python tools/run_keys.py build/boost build/native results --p9 build/p9
-          python tools/compare_keys.py results/boost-keys-raw.csv results/native-keys-raw.csv results/keys.csv results/keys.md --p9 results/p9-keys-raw.csv
+          python tools/run_keys.py build/boost build/native results --p10 build/p10
+          python tools/compare_keys.py results/boost-keys-raw.csv results/native-keys-raw.csv results/keys.csv results/keys.md --p10 results/p10-keys-raw.csv
           cat results/keys.md >> "$GITHUB_STEP_SUMMARY"
-          for backend in boost p9 native; do
+          for backend in boost p10 native; do
             awk -v name="$backend" '{sub(/\r$/,""); print "DSS_KEYS_RAW," name "," $0}' "results/$backend-keys-raw.csv"
           done
-      - name: Compare uninstrumented dynamic key reads and concurrent updates with Boost and P9
+      - name: Compare uninstrumented dynamic key reads and concurrent updates with Boost and P10
         if: matrix.suite == 'Boost vs native'
         shell: bash
         run: |
           set -euo pipefail
-          python tools/run_key_read.py build/boost build/p9 build/native results --p9-baseline
-          cat results/p9-key-read.md >> "$GITHUB_STEP_SUMMARY"
-          awk '{sub(/\r$/,""); print "DSS_P9_READ," $0}' results/p9-key-read.csv
-          awk '{sub(/\r$/,""); print "DSS_P9_READ_RAW," $0}' results/p9-key-read-raw.csv
+          python tools/run_key_read.py build/boost build/p10 build/native results --p10-baseline
+          cat results/p10-key-read.md >> "$GITHUB_STEP_SUMMARY"
+          awk '{sub(/\r$/,""); print "DSS_P10_READ," $0}' results/p10-key-read.csv
+          awk '{sub(/\r$/,""); print "DSS_P10_READ_RAW," $0}' results/p10-key-read-raw.csv
       - name: Save typed and key comparisons and replay status
         if: matrix.suite == 'Boost vs native' && !cancelled() && hashFiles('results/*') != ''
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -224,13 +224,13 @@ jobs:
             results/comparison.md
             results/replay.txt
             results/boost-keys-raw.csv
-            results/p9-keys-raw.csv
+            results/p10-keys-raw.csv
             results/native-keys-raw.csv
             results/keys.csv
             results/keys.md
-            results/p9-key-read.csv
-            results/p9-key-read-raw.csv
-            results/p9-key-read.md
+            results/p10-key-read.csv
+            results/p10-key-read-raw.csv
+            results/p10-key-read.md
 
       - name: Build clean and traced lookup clients in separate binaries
         if: matrix.suite == 'P0 lookup'
@@ -346,8 +346,8 @@ jobs:
           cmake -S tests/compare -B build/p2 "${opts[@]}" -DDSS_P2_SOURCE=p2
           cmake -S tests/compare -B build/p3 "${opts[@]}" -DDSS_P3_SOURCE=p3
           cmake -S tests/compare -B build/native "${opts[@]}"
-          cmake -S tests/compare -B build/p9 "${opts[@]}" -DDSS_P9_SOURCE=p9
-          for backend in p2 p9; do
+          cmake -S tests/compare -B build/p10 "${opts[@]}" -DDSS_P10_SOURCE=p10
+          for backend in p2 p10; do
             cmake --build "build/$backend" --config Release --target small_crud --parallel 2
           done
           for backend in boost p3 native; do
@@ -358,7 +358,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python tools/run_small_crud.py build/boost build/p2 build/native results --p3 build/p3 --p9 build/p9
+          python tools/run_small_crud.py build/boost build/p2 build/native results --p3 build/p3 --p10 build/p10 --outputs-focus
           cat results/small-crud.md >> "$GITHUB_STEP_SUMMARY"
           awk '{sub(/\r$/,""); print "DSS_SMALL," $0}' results/small-crud.csv
           awk '{sub(/\r$/,""); print "DSS_SMALL_RAW," $0}' results/small-crud-raw.csv
@@ -382,6 +382,7 @@ jobs:
             results/small-crud-raw.csv
             results/small-crud.md
             results/output-raw.csv
+            results/output-focus-raw.csv
             results/key-order.csv
             results/key-order-raw.csv
             results/key-order.md

@@ -8,7 +8,7 @@ from size_summary import APIS, COUNTS, ROUNDS
 
 FIELDS = ["sweep", "api", "key_fields", "cdr_bytes", "rows"]
 WIDTHS = (1, 2, 3, 4, 8)
-BASELINES = ("p6", "p7", "p8", "p9")
+BASELINES = ("p6", "p7", "p8", "p9", "p10")
 SIZES = [52] + [2**n for n in range(6, 21)]
 SCENARIOS = [("size", size, 32) for size in SIZES] + [("count", 256, n) for n in COUNTS]
 CASES = [(kind, api, width, size, n) for kind, size, n in SCENARIOS
@@ -26,17 +26,11 @@ def backend_names(args) -> tuple:
 
 
 def markdown(boost: dict, native: dict, p6: dict | None = None, p7: dict | None = None,
-             p8: dict | None = None, p9: dict | None = None) -> str:
-    reports = tuple(report for report in (boost, p6, p7, p8, p9, native) if report is not None)
-    labels = ["기존 Boost"]
-    if p6 is not None:
-        labels.append("P6")
-    if p7 is not None:
-        labels.append("P7")
-    if p8 is not None:
-        labels.append("P8")
-    if p9 is not None:
-        labels.append("P9")
+             p8: dict | None = None, p9: dict | None = None, p10: dict | None = None) -> str:
+    versions = [(name.upper(), report) for name, report in zip(BASELINES, (p6, p7, p8, p9, p10))
+                if report is not None]
+    reports = (boost, *(report for _, report in versions), native)
+    labels = ["기존 Boost", *(label for label, _ in versions)]
     order = " → ".join([*labels, "현재 독립형"])
     lines = [
         "## 데이터 크기와 복합키 필드 수에 따른 성능",

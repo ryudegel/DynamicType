@@ -104,7 +104,27 @@ P8에서 이 타입의 정적 키 조회는 전체 CDR이 4 KiB 이상이고 고
 
 P9 생성 헤더를 쓰면 4바이트 조건과 직전 첫 결과의 본문이 16 KiB 이상인 경우, 잠금을 얻기 전에 기존 결과의 본문 버퍼를 같은 위치의 읽기 버퍼와 교환할 수 있습니다. 조건 키 자체인 벡터와 더 작은 용량의 버퍼는 건너뜁니다. 일치한 행은 검증 후 결과에 다시 넘깁니다. 첫 조회나 매번 새 벡터에 받는 경우에는 호출자가 소유할 본문 공간이 각 행에 필요합니다. 새 헤더에서 이 기능을 사용하려면 P9 라이브러리의 `visit_reusable_rows`가 필요합니다.
 
-값을 보관할 필요가 없을 때는 `for_each_by_cond_static<T>`로 한 행씩 처리할 수 있습니다. P9에서 생성한 분할 가능 타입은 같은 잠금에서 얻은 스냅숏의 본문을 콜백용 객체로 옮기고, 콜백이 끝나면 객체가 여전히 소유하는 버퍼만 돌려줍니다. 참조는 콜백 안에서만 유효합니다. 값을 따로 저장하려면 복사하거나 이동합니다. 이전 생성 헤더와 다른 타입의 콜백에는 기존 전체 CDR 복원 경로를 사용합니다.
+값을 보관할 필요가 없을 때는 `for_each_by_cond_static<T>`로 한 행씩 처리할 수 있습니다. P9에서 생성한 분할 가능 타입은 같은 잠금에서 얻은 스냅숏의 본문을 콜백용 객체로 옮기고, 콜백이 끝나면 객체가 여전히 소유하는 버퍼만 돌려줍니다. P11에서는 두 정적 방문 경로 모두 지역 함수를 `std::cref`로 전달합니다. 새 헤더로 클라이언트를 다시 컴파일하면 적용됩니다. 라이브러리는 호출 중에만 이 함수를 사용합니다. 행 참조는 콜백 안에서만 유효합니다. 값을 따로 저장하려면 복사하거나 이동합니다. 이전 생성 헤더와 다른 타입의 콜백에는 기존 전체 CDR 복원 경로를 사용합니다.
+
+다음 예에서는 사용한 결과를 다음 조회로 덮어써도 되는 경우와, 각 행을 바로 처리하는 경우를 보여 줍니다. 예제의 `store`에는 `Sensor` 토픽이 등록되어 있어야 합니다. `consume`은 호출이 끝난 뒤 행 참조를 보관하지 않습니다.
+
+```cpp
+const auto zone = Sensor::make_cond_key_zone(7);
+std::vector<Sensor> rows{};
+for (std::size_t i{0U}; i < repeats; ++i) {
+    // Keep the previous rows and their capacities until the next call.
+    const auto count = store.find_by_cond_static(topic, Sensor::COND_SLOT_zone, zone, rows);
+    for (std::size_t j{0U}; j < count; ++j) {
+        consume(rows.at(j));
+    }
+}
+
+// To process one snapshot immediately, use this form instead.
+const auto visited = store.for_each_by_cond_static<Sensor>(
+    topic, Sensor::COND_SLOT_zone, zone, [&](const Sensor& row) { consume(row); });
+static_cast<void>(visited);
+```
+
 
 ### 동적 타입 조회와 인덱스 탐색
 

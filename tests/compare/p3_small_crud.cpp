@@ -132,14 +132,17 @@ void run(const DSS::CTypeRegistry& registry, std::ostream& out, std::size_t roun
 
 // Run separately so result lifetimes cannot affect the original CRUD sweep.
 // Check every hit in all three modes before and after the timed queries.
-void outputTrial(const DSS::CTypeRegistry& registry, std::ostream& out, std::size_t round) {
+void outputTrial(const DSS::CTypeRegistry& registry, std::ostream& out, std::size_t round, bool focus) {
     constexpr std::array<std::string_view, 3U> modes{"fresh", "reuse", "callback"};
     constexpr std::array<std::size_t, 13U> frames{
         52U, 256U, 1024U, 2048U, 4096U, 8192U, 16384U,
         32768U, 65536U, 131072U, 262144U, 524288U, mib};
+    constexpr std::array<std::size_t, 2U> focusFrames{262144U, 524288U};
     const auto groups = shuffled(sampleCount / groupSize);
-    for (std::size_t n{0U}; n < frames.size(); ++n) {
-        const auto bytes = frames.at((n + round - 1U) % frames.size());
+    const auto frameCount = focus ? focusFrames.size() : frames.size();
+    for (std::size_t n{0U}; n < frameCount; ++n) {
+        const auto index = (n + round - 1U) % frameCount;
+        const auto bytes = focus ? focusFrames.at(index) : frames.at(index);
         Domain domain;
         Store db{domain.id, 128U * mib, registry};
         require(db.register_topic_type(topic, Keys4::dss_type_name()), "output fixture");
@@ -207,11 +210,14 @@ void outputTrial(const DSS::CTypeRegistry& registry, std::ostream& out, std::siz
 
 int main(int argc, char** argv) try {
     using namespace typed_bench;
-    const bool outputs = (argc == 5) && (std::string{argv[4]} == "--outputs");
-    require(argc == 4 || outputs, "usage: small_crud Keys.idl output.csv ROUND [--outputs]");
-    const std::string arg{argv[3]};
-    require(arg.size() == 1U && arg[0] >= '1' && arg[0] <= '5', "expected round 1..5");
-    const auto round = static_cast<std::size_t>(arg[0] - '0');
+    const bool focus = (argc == 5) && (std::string_view{argv[4]} == "--outputs-focus");
+    const bool outputs = focus || ((argc == 5) && (std::string_view{argv[4]} == "--outputs"));
+    require((argc == 4) || outputs, "usage: small_crud Keys.idl output.csv ROUND [--outputs|--outputs-focus]");
+    const std::string_view arg{argv[3]};
+    const bool single = (arg.size() == 1U) && (arg[0] >= '1') && (arg[0] <= (focus ? '9' : '5'));
+    const bool two = focus && (arg.size() == 2U) && (arg[0] == '1') && (arg[1] >= '0') && (arg[1] <= '5');
+    require(single || two, focus ? "expected round 1..15" : "expected round 1..5");
+    const auto round = static_cast<std::size_t>(arg.back() - '0') + (two ? 10U : 0U);
     DSS::CTypeRegistry registry;
     require(registry.load_idl_file(argv[1]), "load key IDL");
     std::ofstream out;
@@ -219,7 +225,7 @@ int main(int argc, char** argv) try {
     out.open(argv[2]);
     if (outputs) {
         out << "mode,cdr_bytes,round,calls,cond_find_ns\n" << std::fixed << std::setprecision(4);
-        outputTrial(registry, out, round);
+        outputTrial(registry, out, round, focus);
         out.close();
         return 0;
     }

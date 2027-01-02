@@ -407,32 +407,34 @@ public:
         if (detail::StaticProfile<StaticT>::value != profile()) { return 0U; }
         size_t matched = 0;
         StaticT reusable{};
+        // Both visitors finish synchronously, including nested calls. A
+        // reference wrapper avoids allocating storage for the closure.
         if constexpr (detail::ReusableOctets<StaticT>::value) {
-            visit_static_rows(topic_name, cond_slot, cond_key_bytes, StaticT::dss_prefix_size,
-                [&](RawRows& rows, const RawRows& headers, size_t count) {
-                    for (size_t i{0U}; i < count; ++i) {
-                        auto& bytes{rows.at(i)};
-                        const bool split{(i < headers.size()) && !headers.at(i).empty()};
-                        if (split ? reusable.dss_take_indexed(headers.at(i), bytes)
-                                  : reusable.dss_read_indexed(bytes.data(), bytes.size())) {
-                            ++matched;
-                            cb(reusable);
-                            if (split) {
-                                // Return only the buffer still owned by the cursor.
-                                reusable.dss_octets().swap(bytes);
-                            }
-                        }
-                    }
-                });
-        } else {
-            static_cast<void>(for_each_raw_cdr_by_cond_slot(
-                topic_name, cond_slot, cond_key_bytes,
-                [&reusable, &cb, &matched](const uint8_t* data, size_t len) {
-                    if (reusable.from_cdr_buffer(data, len)) {
+            const auto visit = [&reusable, &matched, &cb](RawRows& rows, const RawRows& headers, size_t count) {
+                for (size_t i{0U}; i < count; ++i) {
+                    auto& bytes{rows.at(i)};
+                    const bool split{(i < headers.size()) && !headers.at(i).empty()};
+                    if (split ? reusable.dss_take_indexed(headers.at(i), bytes)
+                              : reusable.dss_read_indexed(bytes.data(), bytes.size())) {
                         ++matched;
                         cb(reusable);
+                        if (split) {
+                            // Return only the buffer still owned by the cursor.
+                            reusable.dss_octets().swap(bytes);
+                        }
                     }
-                }));
+                }
+            };
+            visit_static_rows(topic_name, cond_slot, cond_key_bytes, StaticT::dss_prefix_size, std::cref(visit));
+        } else {
+            const auto visit = [&reusable, &cb, &matched](const uint8_t* data, size_t len) {
+                if (reusable.from_cdr_buffer(data, len)) {
+                    ++matched;
+                    cb(reusable);
+                }
+            };
+            static_cast<void>(for_each_raw_cdr_by_cond_slot(
+                topic_name, cond_slot, cond_key_bytes, std::cref(visit)));
         }
         return matched;
     }

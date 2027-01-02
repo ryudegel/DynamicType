@@ -12,6 +12,7 @@
 #include <future>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -291,6 +292,69 @@ void check_hash_refresh() {
             registry.compute_type_hash("Envelope") != resolved, "cached a stale dependency");
 }
 
+void check_static_batches(Store& store) {
+    const std::string topic{"StaticBatches"};
+    const auto slot = Sensor::COND_SLOT_zone;
+    const auto zone = Sensor::make_cond_key_zone(7);
+    constexpr std::size_t bytes{64U * 1024U};
+    std::array<Sensor, 4U> original{};
+    for (std::size_t i{0U}; i < original.size(); ++i) {
+        auto& row{original.at(i)};
+        row = Sensor{8, static_cast<std::int32_t>(i), 7, 1, 9, Bytes(bytes, static_cast<std::uint8_t>(i))};
+        require(store.upsert_static(topic, row) == row.to_cdr_buffer(), "static batch setup");
+    }
+    const auto snapshot = [&]() {
+        std::vector<Sensor> fresh{};
+        require(store.find_by_cond_static(topic, slot, zone, fresh) == original.size(), "static batch count");
+        std::sort(fresh.begin(), fresh.end(), [](const Sensor& a, const Sensor& b) {
+            return a.sensor_id < b.sensor_id;
+        });
+        for (std::size_t i{0U}; i < original.size(); ++i) {
+            require(fresh.at(i).to_cdr_buffer() == original.at(i).to_cdr_buffer(), "static batch bytes");
+        }
+        return fresh;
+    };
+    const auto held = snapshot();
+    auto second = snapshot();
+    auto third = snapshot();
+    third.front().payload.front() = 0xffU;
+    require(second.front().payload.front() == 0U, "fresh batch alias");
+
+    // A move-only temporary visitor may move a result out of the cursor
+    // and re-enter the same store before the next row is decoded.
+    std::vector<Sensor> kept{};
+    require(store.for_each_by_cond_static<Sensor>(topic, slot, zone,
+        [state = std::make_unique<std::size_t>(0U), &kept, &snapshot](Sensor& row) mutable {
+            kept.push_back(std::move(row));
+            if (*state == 0U) {
+                static_cast<void>(snapshot());
+            }
+            ++(*state);
+            require(*state == kept.size(), "visitor state");
+        }) == original.size() && kept.size() == original.size(), "static batch visitor");
+    std::sort(kept.begin(), kept.end(), [](const Sensor& a, const Sensor& b) {
+        return a.sensor_id < b.sensor_id;
+    });
+
+    // Change the match count and mix split tails with a short frame.
+    require(store.erase_by_key_static(topic, original.back()), "static batch erase");
+    auto changed = original.front();
+    changed.payload.resize(3U);
+    require(store.upsert_static(topic, changed) == changed.to_cdr_buffer(), "static batch resize");
+    std::vector<Sensor> smaller{};
+    require(store.find_by_cond_static(topic, slot, zone, smaller) == 3U, "stale batch count");
+    for (const auto& row : smaller) {
+        const auto& expected = (row.sensor_id == 0) ? changed : original.at(static_cast<std::size_t>(row.sensor_id));
+        require(row.to_cdr_buffer() == expected.to_cdr_buffer(), "stale batch length");
+    }
+    require(store.erase_by_cond_slot(topic, slot, zone) == 3U &&
+            store.find_by_cond_static(topic, slot, zone, second) == 0U && second.empty(), "static batch miss");
+    for (std::size_t i{0U}; i < original.size(); ++i) {
+        require(held.at(i).to_cdr_buffer() == original.at(i).to_cdr_buffer() &&
+                kept.at(i).to_cdr_buffer() == original.at(i).to_cdr_buffer(), "static batch lifetime");
+    }
+}
+
 void check_static_snapshots(Store& store) {
     const std::string topic{"SplitRows"};
     const auto slot = Sensor::COND_SLOT_zone;
@@ -361,6 +425,7 @@ void check_static_snapshots(Store& store) {
 }
 
 void check_snapshots(Store& store, const DSS::CTypeRegistry& registry) {
+    check_static_batches(store);
     check_static_snapshots(store);
     const std::string topic{"Snapshots"};
     const auto slot = Sensor::COND_SLOT_zone;
