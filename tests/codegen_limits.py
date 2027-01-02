@@ -43,6 +43,17 @@ with tempfile.TemporaryDirectory(dir=sys.argv[1]) as folder:
             raise RuntimeError(result.stderr)
         return header.read_text(encoding="utf-8")
 
+    generate("enum Limits { Last = 2147483647, Reset = -2147483648, Next, End = 0x7fffffff };")
+    for text in ("A = 2147483647, B", "A = 2147483648", "A = -2147483649"):
+        generate("enum Bad {" + text + "};", error="int32 range")
+    prefix = '<types><enum name="Limits"><enumerator name="Last" value="2147483647"/>'
+    generate(prefix + '</enum></types>', ".xml")
+    generate(prefix + '<enumerator name="Next"/></enum></types>', ".xml", error="int32 range")
+    generate("const long C = 17; enum Mode { A=(-1), B=010, D=+9, E=C };")
+    for invalid in ("", "2x", "NotAValue", "1+1", "09", "1 2"):
+        generate("enum Bad { A = " + invalid + " };", error="enumerator")
+        generate(prefix + f'<enumerator name="B" value="{invalid}"/></enum></types>',
+                 ".xml", error="enumerator")
     direct = generate("struct Direct { @key long id; long value; @cond unsigned long zone; };")
     if "using DssIndexOwner = Direct;" not in direct or "return {2U};" not in direct:
         raise RuntimeError("expected condition offset after a required 32-bit prefix")

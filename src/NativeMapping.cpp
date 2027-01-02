@@ -155,9 +155,10 @@ void Mapping::open(const std::string& name, const std::size_t bytes)
     if (view_ != nullptr) {
         throw std::logic_error{"DSS: mapping already open"};
     }
+    const bool validName = makeName(name, object);
     if ((bytes == 0U) ||
         (bytes > static_cast<std::size_t>(std::numeric_limits<std::ptrdiff_t>::max())) ||
-        (!makeName(name, object))) {
+        (!validName)) {
         throw std::invalid_argument{"DSS: invalid segment name or size"};
     }
 #if defined(_WIN32)

@@ -1,4 +1,5 @@
-#pragma once
+#ifndef DSS_PUBLIC_CTYPEREGISTRY_H
+#define DSS_PUBLIC_CTYPEREGISTRY_H
 
 #include "DssExport.h"
 
@@ -159,6 +160,8 @@ enum class CacheValidationMode : uint8_t {
     TRUST_CACHE = 2
 };
 
+namespace detail { struct RegistryAccess; }
+
 class DSS_API CTypeRegistry {
 public:
     explicit CTypeRegistry(const fs::path& root_or_file_path = ".",
@@ -303,6 +306,7 @@ public:
                            size_t expected_file_count = 0);
 
 private:
+    friend struct detail::RegistryAccess;
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
@@ -310,3 +314,5 @@ private:
 } // namespace DSS
 
 DSS_POP_DLL_WARNINGS
+
+#endif // DSS_PUBLIC_CTYPEREGISTRY_H

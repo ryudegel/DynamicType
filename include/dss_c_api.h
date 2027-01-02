@@ -1,4 +1,5 @@
-#pragma once
+#ifndef DSS_PUBLIC_DSS_C_API_H
+#define DSS_PUBLIC_DSS_C_API_H
 
 #include <stddef.h>
 #include <stdint.h>
@@ -191,3 +192,5 @@ DSS_API uint64_t dss_store_get_registered_topic_hash(DssStoreHandle store, const
 #ifdef __cplusplus
 } // extern "C"
 #endif
+
+#endif // DSS_PUBLIC_DSS_C_API_H

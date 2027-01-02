@@ -14,6 +14,9 @@
 #include <process.h>
 #else
 #include <cerrno>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
@@ -120,6 +123,68 @@ void udp_limits(Node& receiver) {
 }
 
 #ifndef _WIN32
+// The test exclusively owns these quiescent V2 objects.
+template<typename Open>
+void check_invalid_state(const std::string& object, off_t offset, Open open) {
+    const auto rejected = [&open]() {
+        try {
+            open();
+        } catch (const std::runtime_error&) {
+            return true;
+        }
+        return false;
+    };
+    const int fd = ::shm_open(object.c_str(), O_RDWR, 0);
+    check(fd >= 0, "open isolated IPC object");
+    const std::uint32_t invalid{99U};
+    const auto written = ::pwrite(fd, &invalid, sizeof(invalid), offset);
+    const int closed = ::close(fd);
+    check((written == static_cast<ssize_t>(sizeof(invalid))) && (closed == 0), "write invalid IPC state");
+    check(rejected(), "invalid IPC state accepted");
+    const int reader = ::shm_open(object.c_str(), O_RDWR, 0);
+    check(reader >= 0, "reopen isolated IPC object");
+    std::uint32_t state{};
+    const auto count = ::pread(reader, &state, sizeof(state), offset);
+    // Retain magic and a ready flag, but truncate immediately after the flag.
+    const std::uint32_t ready{2U};
+    const auto restored = ::pwrite(reader, &ready, sizeof(ready), offset);
+    const off_t length = offset + static_cast<off_t>(sizeof(ready));
+    const int truncated = ::ftruncate(reader, length);
+    const int result = ::close(reader);
+    check((count == static_cast<ssize_t>(sizeof(state))) && (state == invalid), "invalid IPC state overwritten");
+    check((restored == static_cast<ssize_t>(sizeof(ready))) && (truncated == 0) && (result == 0),
+          "truncate IPC object");
+    check(rejected(), "truncated IPC object accepted");
+    const int probe = ::shm_open(object.c_str(), O_RDONLY, 0);
+    check(probe >= 0, "reopen truncated IPC object");
+    struct stat info{};
+    const int inspected = ::fstat(probe, &info);
+    const int released = ::close(probe);
+    check((inspected == 0) && (released == 0) && (info.st_size == length), "truncated IPC object resized");
+}
+
+void invalid_state_test(const std::string& id) {
+    const Names names(id + "_invalid");
+    check(Bus::remove(names.name), "clear invalid-state bus fixture");
+    check(Mutex::remove(names.mutex), "clear invalid-state mutex fixture");
+    {
+        Bus bus(names.name, 16U, 256U);
+        Mutex mutex(names.mutex);
+    }
+    check_invalid_state("/dss_rmtx_" + names.mutex, 8, [&names]() { Mutex mutex(names.mutex); });
+    const auto object = "/dss_evbus_v2_" + names.name;
+    check_invalid_state(object, 24, [&names]() { Bus bus(names.name); });
+
+    // Simulate a creator interrupted between ftruncate and allocation.
+    const int fd = ::shm_open(object.c_str(), O_RDWR | O_TRUNC, 0);
+    check(fd >= 0, "reset bus fixture");
+    const int resized = ::ftruncate(fd, 4096);
+    const int closed = ::close(fd);
+    check((resized == 0) && (closed == 0), "prepare sparse bus");
+    Bus recovered(names.name, 16U, 256U);
+    check(recovered.publish_erase("Sensor", {1U}) == 1U, "recover sparse bus");
+}
+
 void inherited_owner_test(const Names& names) {
     Mutex mutex(names.mutex);
     mutex.lock();
@@ -257,6 +322,7 @@ int main(int argc, char** argv) try {
     process_test(argv[0],names);
 #ifndef _WIN32
     inherited_owner_test(names);
+    invalid_state_test(names.name);
 #endif
     subscriber_test(names.name);
     check(Bus::remove(names.name) && Mutex::remove(names.mutex) &&

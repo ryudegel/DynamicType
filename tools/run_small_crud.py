@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 
 from compare_keys import SIZES, WIDTHS
 from run_comparison import EXE
-from run_keys import IDL
+from run_keys import IDL, backend_order
 from size_summary import APIS, ROUNDS
 
 BACKENDS = ("boost", "p2", "native")
@@ -58,9 +58,12 @@ def compare(roots: dict, output: Path) -> dict:
         writer = csv.writer(raw, lineterminator="\n")
         writer.writerow(["backend", *HEADER])
         for r in range(ROUNDS):
-            start = (r // 2) % len(names)
-            order = names[start:] + names[:start]
-            for name in order if r % 2 == 0 else reversed(order):
+            # With five builds, balance every position across the five trials.
+            if len(names) == 5:
+                order = tuple(names[(r + i) % len(names)] for i in (0, 1, -1, 2, -2))
+            else:
+                order = backend_order(names, r)
+            for name in order:
                 print(f"Small CRUD {r + 1}/{ROUNDS} {name}", flush=True)
                 target = Path(tmp) / f"{name}-{r + 1}.csv"
                 exe = roots[name] / "bin" / ("small_crud" + EXE)
@@ -82,7 +85,7 @@ def compare(roots: dict, output: Path) -> dict:
 
 def report(results: dict, output: Path, backends: tuple = BACKENDS) -> bool:
     refs = backends[:-1]
-    labels = {"boost": "Boost", "p2": "P2", "p3": "P3", "native": "현재"}
+    labels = {"boost": "Boost", "p2": "P2", "p3": "P3", "p9": "P9", "native": "현재"}
     columns = " | ".join(f"{labels[b]} 이하" for b in refs)
     order = " / ".join(labels[b] for b in backends)
     lines = [
@@ -119,17 +122,24 @@ def compare_outputs(roots: dict, output: Path) -> None:
     labels = {"fresh": "매번 생성", "reuse": "재사용", "callback": "콜백"}
     cases = [(mode, size) for mode in labels for size in sizes]
     samples = {(name, *case): [] for name in roots for case in cases}
-    with TemporaryDirectory(dir=output) as tmp:
+    fields = ["backend", "mode", "cdr_bytes", "round", "calls", "cond_find_ns"]
+    with TemporaryDirectory(dir=output) as tmp, \
+            (output / "output-raw.csv").open("w", newline="", encoding="utf-8") as raw:
         trial = Path(tmp) / "output.csv"
-        print("DSS_OUTPUT_RAW,backend,mode,cdr_bytes,round,calls,cond_find_ns")
+        writer = csv.writer(raw, lineterminator="\n")
+        writer.writerow(fields)
+        # Preserve the two-build log for existing paired sample consumers.
+        print("DSS_OUTPUT_RAW", *fields, sep=",")
+        if "p9" in roots:
+            print("DSS_P9_OUTPUT_RAW", *fields, sep=",")
         for r in range(1, ROUNDS + 1):
-            for name in (tuple(roots) if r % 2 else tuple(reversed(roots))):
+            for name in backend_order(tuple(roots), r - 1):
                 exe = roots[name] / "bin" / ("small_crud" + EXE)
                 subprocess.run([exe, IDL, trial, str(r), "--outputs"], check=True, timeout=120)
                 with trial.open(encoding="utf-8-sig", newline="") as stream:
                     header, *rows = csv.reader(stream, strict=True)
                 trial.unlink()
-                if header != ["mode", "cdr_bytes", "round", "calls", "cond_find_ns"]:
+                if header != fields[1:]:
                     raise ValueError("Unexpected output trial header")
                 remaining = set(cases)
                 for mode, width, index, calls, ns in rows:
@@ -142,7 +152,9 @@ def compare_outputs(roots: dict, output: Path) -> None:
                         raise ValueError(f"Invalid workload or time for {case}")
                     remaining.remove(case)
                     samples[(name, *case)].append(float(ns))
-                    print(f"DSS_OUTPUT_RAW,{name},{mode},{width},{index},{calls},{ns}")
+                    row = [name, mode, width, index, calls, ns]
+                    writer.writerow(row)
+                    print("DSS_P9_OUTPUT_RAW" if name == "p9" else "DSS_OUTPUT_RAW", *row, sep=",")
                 if remaining:
                     raise ValueError(f"Missing output cases for {name}")
     with (output / "small-crud.md").open("a", encoding="utf-8") as report_file:
@@ -151,12 +163,19 @@ def compare_outputs(roots: dict, output: Path) -> None:
               "콜백으로 각 행의 측정값과 마지막 본문 바이트를 읽는 경우를 비교합니다. "
               "각 경우의 5회 중앙값을 µs/호출로 표시합니다. 위 CRUD 집계에는 포함하지 않습니다.\n",
               file=report_file)
-        print("| 결과 처리 | CDR (B) | Boost | 현재 | Boost 대비 시간 변화 |", file=report_file)
-        print("|---|---:|---:|---:|---:|", file=report_file)
+        refs = {"boost": "Boost"}
+        if "p9" in roots:
+            refs["p9"] = "P9"
+        names = " | ".join(refs.values())
+        changes = " | ".join(f"{label} 대비 시간 변화" for label in refs.values())
+        print(f"| 결과 처리 | CDR (B) | {names} | 현재 | {changes} |", file=report_file)
+        print("|---|" + "---:|" * (2 + 2 * len(refs)), file=report_file)
         for mode, size in cases:
-            a, b = (median(samples[name, mode, size]) for name in ("boost", "native"))
-            print(f"| {labels[mode]} | {size:,} | {a / 1000:.4f} | {b / 1000:.4f} | {b / a - 1:+.1%} |",
-                  file=report_file)
+            times = [median(samples[name, mode, size]) for name in refs]
+            current = median(samples["native", mode, size])
+            values = " | ".join(f"{ns / 1000:.4f}" for ns in [*times, current])
+            ratios = " | ".join(f"{current / ns - 1:+.1%}" for ns in times)
+            print(f"| {labels[mode]} | {size:,} | {values} | {ratios} |", file=report_file)
 
 
 if __name__ == "__main__":
@@ -164,14 +183,16 @@ if __name__ == "__main__":
     for arg in (*BACKENDS, "output"):
         parser.add_argument(arg, type=Path)
     parser.add_argument("--p3", type=Path, help="Optional P3 native build")
+    parser.add_argument("--p9", type=Path, help="Optional P9 native build for CRUD and static output")
     parser.add_argument("--require-boost", action="store_true",
                         help="Fail on any non-delete operation with a higher median time than Boost")
     args = parser.parse_args()
     output = args.output.resolve()
-    backends = ("boost", "p2", "p3", "native") if args.p3 else BACKENDS
-    results = compare({b: getattr(args, b).resolve() for b in backends}, output)
-    passed = report(results, output, backends)
-    compare_outputs({"boost": args.boost.resolve(), "native": args.native.resolve()}, output)
+    roots = {b: getattr(args, b).resolve() for b in ("boost", "p2", "p3", "p9", "native")
+             if getattr(args, b)}
+    results = compare(roots, output)
+    passed = report(results, output, tuple(roots))
+    compare_outputs({b: roots[b] for b in ("boost", "p9", "native") if b in roots}, output)
     if not passed:
         if args.require_boost:
             raise SystemExit("Boost timing target missed (see small-crud.md)")

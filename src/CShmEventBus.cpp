@@ -257,7 +257,7 @@ struct EventBusState {
 #endif
     }
 
-    void wait_doorbell(uint32_t observed_epoch, int64_t wait_ms) const noexcept {
+    void wait_doorbell(uint32_t observed_epoch, int64_t wait_ms) const {
         if (!hdr || wait_ms == 0) {
             return;
         }
@@ -268,7 +268,10 @@ struct EventBusState {
         if (hdr->doorbell_epoch.load(std::memory_order_acquire) != observed_epoch) {
             return;
         }
-        static_cast<void>(::WaitForSingleObject(h_wait, slice_ms));
+        const DWORD result = ::WaitForSingleObject(h_wait, slice_ms);
+        if ((result != WAIT_OBJECT_0) && (result != WAIT_TIMEOUT)) {
+            throw std::runtime_error("CShmEventBus: event wait failed");
+        }
 #else
         struct timespec rel_ts{};
         const struct timespec* ts_ptr = nullptr;
@@ -277,13 +280,17 @@ struct EventBusState {
             rel_ts.tv_nsec = static_cast<long>((wait_ms % 1000LL) * 1000000LL);
             ts_ptr = &rel_ts;
         }
-        static_cast<void>(::syscall(SYS_futex,
-                        static_cast<void*>(&hdr->doorbell_epoch),
-                        FUTEX_WAIT,
-                        observed_epoch,
-                        ts_ptr,
-                        nullptr,
-                        0));
+        const auto result = ::syscall(SYS_futex, static_cast<void*>(&hdr->doorbell_epoch),
+                                      FUTEX_WAIT, observed_epoch, ts_ptr, nullptr, 0);
+        if (result < 0) {
+            const int err = errno;
+            // Spurious wakes and timeouts recheck the cursor. A permanent
+            // error must not busy-loop in an infinite wait or a listener.
+            if ((err != EAGAIN) && (err != EINTR) && (err != ETIMEDOUT)) {
+                throw std::runtime_error("CShmEventBus: futex wait failed (errno=" +
+                                         std::to_string(err) + ")");
+            }
+        }
 #endif
     }
 
@@ -519,17 +526,30 @@ struct EventBusState {
         uint32_t final_stride = req_stride;
         size_t final_total = req_total;
 
-        if (static_cast<size_t>(st.st_size) >= sizeof(ShmEventBusHeader)) {
+        if (st.st_size != 0) {
+            constexpr auto header_size = static_cast<off_t>(sizeof(ShmEventBusHeader));
+            if (st.st_size < header_size) {
+                throw std::runtime_error("CShmEventBus: truncated event mapping");
+            }
+            // A creator may have stopped after ftruncate. Reserve the sparse
+            // header page before its first mapped read, even on a full tmpfs.
+            if (::posix_fallocate(fd, 0, header_size) != 0) {
+                throw std::runtime_error("CShmEventBus: cannot reserve mapping probe");
+            }
             void* probe = ::mmap(nullptr, sizeof(ShmEventBusHeader), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
             if (probe == MAP_FAILED) {
                 close_res();
                 throw std::runtime_error("CShmEventBus: could not inspect existing mapping");
             }
             {
-                auto* ph = static_cast<ShmEventBusHeader*>(probe);
-                if (ph->magic == SHM_EVBUS_MAGIC &&
-                    ph->version == SHM_EVBUS_VERSION &&
-                    ph->init_state.load(std::memory_order_acquire) == 2u &&
+                if (probe == nullptr) {
+                    static_cast<void>(::munmap(probe, sizeof(ShmEventBusHeader)));
+                    throw std::runtime_error("CShmEventBus: unusable null probe");
+                }
+                const auto* const ph = static_cast<const ShmEventBusHeader*>(probe);
+                const auto state = ph->init_state.load(std::memory_order_acquire);
+                if ((state == 2U) && (ph->magic == SHM_EVBUS_MAGIC) &&
+                    (ph->version == SHM_EVBUS_VERSION) &&
                     valid_layout(ph->capacity, ph->max_data_bytes, ph->slot_stride,
                                  static_cast<uint64_t>(st.st_size)))
                 {
@@ -543,10 +563,14 @@ struct EventBusState {
                         needs_init = false;
                     }
                 }
-                // Leave committed but incompatible/corrupt mappings untouched.
-                const bool invalid = needs_init && (ph->init_state.load(std::memory_order_acquire) == 2U);
-                static_cast<void>(::munmap(probe, sizeof(ShmEventBusHeader)));
-                if (invalid) {
+                // Only the zero state of an interrupted V2 initializer is recoverable.
+                const bool interrupted = (state == 0U) &&
+                    ((ph->magic == 0U) || (ph->magic == SHM_EVBUS_MAGIC)) &&
+                    ((ph->version == 0U) || (ph->version == SHM_EVBUS_VERSION));
+                if (::munmap(probe, sizeof(ShmEventBusHeader)) != 0) {
+                    throw std::runtime_error("CShmEventBus: cannot release mapping probe");
+                }
+                if (needs_init && !interrupted) {
                     close_res();
                     throw std::runtime_error("CShmEventBus: incompatible event mapping");
                 }
@@ -580,6 +604,10 @@ struct EventBusState {
             throw std::runtime_error("CShmEventBus: mmap failed (errno=" + std::to_string(err) + ")");
         }
 
+        if (mapped == nullptr) {
+            static_cast<void>(::munmap(mapped, final_total));
+            throw std::runtime_error("CShmEventBus: unusable null mapping");
+        }
         capacity = final_cap;
         capacity_mask = capacity - 1u;
         max_data_bytes = final_data;
@@ -1009,7 +1037,10 @@ bool CShmEventSubscriber::try_pop(ShmEvent& event, uint64_t* dropped) {
     if (dropped != nullptr) {
         *dropped = 0U;
     }
-    return impl_ && impl_->state->try_pop(event, dropped);
+    if (!impl_) {
+        return false;
+    }
+    return impl_->state->try_pop(event, dropped);
 }
 
 bool CShmEventSubscriber::wait_pop(ShmEvent& event, int64_t timeout_ms, uint64_t* dropped,
@@ -1017,7 +1048,10 @@ bool CShmEventSubscriber::wait_pop(ShmEvent& event, int64_t timeout_ms, uint64_t
     if (dropped != nullptr) {
         *dropped = 0U;
     }
-    return impl_ && impl_->state->wait_pop(event, timeout_ms, dropped, cancel_flag);
+    if (!impl_) {
+        return false;
+    }
+    return impl_->state->wait_pop(event, timeout_ms, dropped, cancel_flag);
 }
 
 size_t CShmEventSubscriber::drain(std::vector<ShmEvent>& out_events,

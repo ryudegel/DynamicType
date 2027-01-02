@@ -28,6 +28,8 @@ src/CShmEventBus.cpp
 src/CShmRobustMutex.cpp
 src/DssShmDataStore.cpp
 src/DssUdpIpcAndAgent.cpp
+src/DssText.hpp
+src/RegistryAccess.hpp
 src/NativeMapping.cpp
 src/NativeMapping.hpp
 src/NativeTable.cpp
@@ -36,6 +38,7 @@ src/dss_c_api.cpp
 tools/dss_idl_gen.py
 tools/size_summary.py
 tools/analyze_native.sh
+tools/check_misra.py
 tests/Sensor.idl
 tests/Reading.idl
 tests/c_api_test.cpp

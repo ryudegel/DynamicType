@@ -185,6 +185,9 @@ struct DssUdpNode::Impl {
                 is_bound = (port != 0U);
             }
         }
+        if (!is_bound) {
+            close_socket();
+        }
     }
 
     ~Impl() noexcept {
@@ -275,9 +278,12 @@ bool DssAgentBroker::process_incoming_udp_and_publish_dds() {
     }
 
     if (frame.cdr_payload.empty()) {
-        if (frame.pk_bytes.empty() ||
-            !impl_->shm_store.get_raw_cdr_by_key(frame.topic_name, frame.pk_bytes, frame.cdr_payload) ||
-            frame.cdr_payload.empty()) {
+        if (frame.pk_bytes.empty()) {
+            return false;
+        }
+        const bool found = impl_->shm_store.get_raw_cdr_by_key(
+            frame.topic_name, frame.pk_bytes, frame.cdr_payload);
+        if (!found || frame.cdr_payload.empty()) {
             return false;
         }
     }
@@ -309,7 +315,10 @@ void DssAgentBroker::publish_raw_cdr_to_dds(const std::string& topic_name,
         type = topic_name;
     }
     const auto sample = CDynamicInstance::create(impl_->registry, type);
-    const bool decoded = sample && sample->from_cdr_buffer(cdr_bytes);
+    bool decoded{false};
+    if (sample) {
+        decoded = sample->from_cdr_buffer(cdr_bytes);
+    }
     std::cout << "  [DSSAGENT demo] local CDR decode "
               << (decoded ? "succeeded" : "failed")
               << ". No DDS writer is connected.\n";

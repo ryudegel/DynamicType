@@ -2,6 +2,7 @@
 
 #include "CShmRobustMutex.h"
 #include "NativeTable.hpp"
+#include "RegistryAccess.hpp"
 
 #include <atomic>
 #include <cstring>
@@ -229,12 +230,12 @@ struct DssDomainShmStore::Impl final {
         // name. Query the caller's registry on every read, including after
         // a dependency reload or reuse of a registry address.
         const auto& stored{known->second};
-        return (descriptor->fq_name == stored.type) &&
-               (descriptor->key_member_indices.size() == stored.keys) &&
-               (descriptor->cond_member_indices.size() == stored.conditions) &&
-               (stored.hash != 0U) &&
-               (types->compute_type_hash(descriptor->fq_name) == stored.hash) &&
-               types->freeze_type(descriptor->fq_name);
+        if ((descriptor->fq_name != stored.type) ||
+            (descriptor->key_member_indices.size() != stored.keys) ||
+            (descriptor->cond_member_indices.size() != stored.conditions) || (stored.hash == 0U)) {
+            return false;
+        }
+        return detail::RegistryAccess::match_and_freeze(*types, descriptor->fq_name, stored.hash);
     }
 
     // The returned object may outlive its store or be used on another
@@ -436,9 +437,10 @@ Bytes DssDomainShmStore::upsert(const std::string& topic, const CDynamicInstance
     if (!describe(*types, *inst.schema, schema)) {
         return {};
     }
-    if ((impl_->registry != nullptr) && (impl_->registry != types) &&
-        (impl_->registry->compute_type_hash(schema.type) != schema.hash)) {
-        return {};
+    if ((impl_->registry != nullptr) && (impl_->registry != types)) {
+        if (impl_->registry->compute_type_hash(schema.type) != schema.hash) {
+            return {};
+        }
     }
     Bytes payload{inst.to_cdr_buffer(impl_->profile)};
     std::array<std::size_t, MAX_COND_FIELDS> slots{};
@@ -567,8 +569,10 @@ bool DssDomainShmStore::find_by_key(const std::string& topic, const CDynamicInst
         if (!impl_->compatible(topic, inputTypes, key.schema->fq_name)) {
             return false;
         }
-        if ((inputTypes != outputTypes) && !impl_->compatible(topic, outputTypes, out.schema->fq_name)) {
-            return false;
+        if (inputTypes != outputTypes) {
+            if (!impl_->compatible(topic, outputTypes, out.schema->fq_name)) {
+                return false;
+            }
         }
         key.extract_key_into(lease.key());
         auto* const tail{out.reusable_word_tail()};

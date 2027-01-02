@@ -1,4 +1,5 @@
-#pragma once
+#ifndef DSS_PUBLIC_CSHMROBUSTMUTEX_H
+#define DSS_PUBLIC_CSHMROBUSTMUTEX_H
 
 #include "DssExport.h"
 
@@ -88,3 +89,5 @@ private:
 } // namespace DSS
 
 DSS_POP_DLL_WARNINGS
+
+#endif // DSS_PUBLIC_CSHMROBUSTMUTEX_H

@@ -235,6 +235,16 @@ void check_schema_cache(int domain, Store& store, const DSS::CTypeRegistry& regi
         " @cond long zone; @cond long state; long other; sequence<octet> payload; };"),
         "load alternate Sensor");
     Store peer(domain, capacity, alternate);
+    require(!alternate.is_type_frozen("Sensor") && peer.get_all("Telemetry", "Sensor").empty() &&
+            !alternate.is_type_frozen("Sensor"), "hash mismatch froze the caller's type");
+    DSS::CTypeRegistry matching;
+    require(matching.load_idl_string(
+        "@annotation cond {}; @final struct Sensor { @key long site_id; @key long sensor_id;"
+        " @cond long zone; @cond long state; long reading; sequence<octet> payload; };"),
+        "load matching Sensor");
+    Store reader(domain, capacity, matching);
+    require(!matching.is_type_frozen("Sensor") && reader.get_all("Telemetry", "Sensor").empty() &&
+            matching.is_type_frozen("Sensor"), "matching schema not frozen on empty read");
     const Sensor row{1, 2, 3, 4, 5, {6U}};
     const auto bytes = row.to_cdr_buffer();
     auto key = DSS::CDynamicInstance::create(registry, "Sensor");
@@ -303,11 +313,12 @@ void check_static_snapshots(Store& store) {
             auto invalid = expected;
             std::fill_n(invalid.begin() + 24, 4U, std::uint8_t{0xffU});
             const Conditions fields{zone, Sensor::make_cond_key_state(probe.state), {}, {}};
+            std::size_t rejectedVisits{0U};
             require(store.upsert_raw(topic, probe.extract_composite_key_bytes(), fields, 2U, invalid) &&
                     !store.find_by_key_static(topic, probe, probe) && probe.to_cdr_buffer() == expected &&
-                    store.for_each_by_cond_static<Sensor>(topic, slot, zone, [](const Sensor&) {
-                        require(false, "invalid split row reached visitor");
-                    }) == 0U &&
+                    store.for_each_by_cond_static<Sensor>(topic, slot, zone, [&](const Sensor&) {
+                        ++rejectedVisits;
+                    }) == 0U && rejectedVisits == 0U &&
                     store.upsert_static(topic, probe) == expected, "invalid split key modified output");
         }
         require(store.find_by_cond_static(topic, slot, zone, rows) == 1U &&
@@ -400,10 +411,13 @@ void check_snapshots(Store& store, const DSS::CTypeRegistry& registry) {
             }) == 1U, "moved static row");
     struct BreakVisit {};
     bool staticStopped{false};
+    const auto stopAtLarge = [&](const Sensor& row) {
+        if (row.zone == large.zone) { throw BreakVisit{}; }
+    };
+    require(store.for_each_by_cond_static<Sensor>(topic, slot, outer, stopAtLarge) == 2U,
+            "static visitor normal return");
     try {
-        store.for_each_by_cond_static<Sensor>(topic, slot, inner, [](const Sensor&) {
-            throw BreakVisit{};
-        });
+        static_cast<void>(store.for_each_by_cond_static<Sensor>(topic, slot, inner, stopAtLarge));
     } catch (const BreakVisit&) {
         staticStopped = true;
     }

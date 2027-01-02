@@ -8,18 +8,20 @@
 #endif
 
 #include "CTypeRegistry.h"
+#include "DssText.hpp"
+#include "RegistryAccess.hpp"
 
 #include <algorithm>
 #include <array>
 #include <limits>
 #include <type_traits>
-#include <cctype>
 #include <charconv>
 #include <chrono>
 #include <cstring>
 #include <fstream>
 #include <iostream>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <unordered_map>
@@ -30,13 +32,6 @@
 #else
 #include <sys/stat.h>
 #include <unistd.h>
-#endif
-
-#ifdef max
-#undef max
-#endif
-#ifdef min
-#undef min
 #endif
 
 namespace DSS {
@@ -561,7 +556,10 @@ public:
         }
     }
 
-    uint64_t compute_type_hash(const std::string& fq_type_name) const {
+    // A nonzero expected hash requests a conditional freeze. A cached
+    // nonzero hash already denotes a frozen type. Never trust a prior match
+    // across calls, since loading a dependency invalidates cached hashes.
+    uint64_t compute_type_hash(const std::string& fq_type_name, uint64_t freeze_if_matching = 0U) const {
         const std::lock_guard<std::mutex> guard{freeze_mtx_};
         // Exact canonical names dominate typed lookups. Keep the slow path
         // for aliases, newly frozen types and invalidated dependent schemas.
@@ -579,7 +577,11 @@ public:
         std::unordered_set<std::string> stack;
         hash_type_recursive(h, *td, stack, 0);
         if (h == 0U) { h = 1U; }
-        if (frozen != frozen_types_.end()) { frozen->second = h; }
+        if (frozen != frozen_types_.end()) {
+            frozen->second = h;
+        } else if (freeze_if_matching == h) {
+            freeze_recursive_locked(td->fq_name, 0);
+        }
         return h;
     }
 
@@ -886,8 +888,8 @@ public:
 
     MemberDescriptor resolve_typedef(const MemberDescriptor& member) const {
         MemberDescriptor resolved = member;
-        int depth = 0;
-        while ((resolved.kind == FieldKind::UNKNOWN || !resolved.non_basic_type_name.empty()) && depth++ < 32) {
+        for (unsigned depth{0U}; (depth < 32U) &&
+             ((resolved.kind == FieldKind::UNKNOWN) || !resolved.non_basic_type_name.empty()); ++depth) {
             const TypeDescriptor* td = get_type(resolved.non_basic_type_name);
             if (!td) { break; }
 
@@ -933,8 +935,8 @@ public:
         if (clean == "true" || clean == "TRUE") { return 1; }
         if (clean == "false" || clean == "FALSE") { return 0; }
 
-        if (std::isdigit(static_cast<unsigned char>(clean[0])) || clean[0] == '-') {
-            return safe_stoi(clean);
+        if (::DSS::text::digit(clean[0]) || clean[0] == '-') {
+            return safe_stoi(clean).value_or(-1);
         }
 
         std::string norm = normalize_fqn(clean);
@@ -1234,9 +1236,9 @@ private:
     static bool has_schema_extension(const fs::path& p) {
         const std::string ext = p.extension().string();
         if (ext.size() != 4 || ext[0] != '.') { return false; }
-        const char c1 = static_cast<char>(std::tolower(static_cast<unsigned char>(ext[1])));
-        const char c2 = static_cast<char>(std::tolower(static_cast<unsigned char>(ext[2])));
-        const char c3 = static_cast<char>(std::tolower(static_cast<unsigned char>(ext[3])));
+        const char c1 = ::DSS::text::lower(ext[1]);
+        const char c2 = ::DSS::text::lower(ext[2]);
+        const char c3 = ::DSS::text::lower(ext[3]);
         return (c1 == 'x' && c2 == 'm' && c3 == 'l') || (c1 == 'i' && c2 == 'd' && c3 == 'l');
     }
 
@@ -1359,14 +1361,14 @@ private:
     }
 
     static std::string to_lower(std::string s) {
-        for (char& c : s) { c = static_cast<char>(std::tolower(static_cast<unsigned char>(c))); }
+        for (char& c : s) { c = ::DSS::text::lower(c); }
         return s;
     }
 
     static std::string trim(std::string_view sv) {
         size_t s = 0, e = sv.size();
-        while (s < e && std::isspace(static_cast<unsigned char>(sv[s]))) { ++s; }
-        while (e > s && std::isspace(static_cast<unsigned char>(sv[e - 1]))) { --e; }
+        while (s < e && ::DSS::text::space(sv[s])) { ++s; }
+        while (e > s && ::DSS::text::space(sv[e - 1])) { --e; }
         return std::string(sv.substr(s, e - s));
     }
 
@@ -1558,9 +1560,9 @@ private:
     MiniXmlNode parse_xml_tag_header(std::string_view content) {
         MiniXmlNode node;
         size_t i = 0;
-        while (i < content.size() && std::isspace(static_cast<unsigned char>(content[i]))) { ++i; }
+        while (i < content.size() && ::DSS::text::space(content[i])) { ++i; }
         size_t name_start = i;
-        while (i < content.size() && !std::isspace(static_cast<unsigned char>(content[i])) && content[i] != '/') { ++i; }
+        while (i < content.size() && !::DSS::text::space(content[i]) && content[i] != '/') { ++i; }
         node.tag = std::string(content.substr(name_start, i - name_start));
         if (auto colon = node.tag.find(':'); colon != std::string::npos) {
             node.tag = node.tag.substr(colon + 1);
@@ -1568,16 +1570,16 @@ private:
 
         node.attrs.reserve(4);
         while (i < content.size()) {
-            while (i < content.size() && std::isspace(static_cast<unsigned char>(content[i]))) { ++i; }
+            while (i < content.size() && ::DSS::text::space(content[i])) { ++i; }
             if (i >= content.size()) { break; }
 
             size_t eq = content.find('=', i);
             if (eq == std::string_view::npos) { parse_failed_ = true; break; }
             std::string key(content.substr(i, eq - i));
-            while (!key.empty() && std::isspace(static_cast<unsigned char>(key.back()))) { key.pop_back(); }
+            while (!key.empty() && ::DSS::text::space(key.back())) { key.pop_back(); }
 
             i = eq + 1;
-            while (i < content.size() && std::isspace(static_cast<unsigned char>(content[i]))) { ++i; }
+            while (i < content.size() && ::DSS::text::space(content[i])) { ++i; }
             if (i < content.size() && (content[i] == '"' || content[i] == '\'')) {
                 char quote = content[i++];
                 size_t val_end = content.find(quote, i);
@@ -1764,6 +1766,26 @@ private:
         types_[td.fq_name] = std::move(td);
     }
 
+    bool append_enumerator(TypeDescriptor& td, const std::string& scope, const std::string& name,
+                           const std::optional<std::string>& expression) {
+        int32_t value{0};
+        if (expression.has_value()) {
+            const auto parsed = parse_integer(*expression, scope, true);
+            if (!parsed.has_value()) { return false; }
+            value = *parsed;
+        } else if (!td.enumerators.empty()) {
+            // INT32_MAX is valid as a final value or before an explicit reset.
+            const int32_t previous = td.enumerators.back().value;
+            if (previous == std::numeric_limits<int32_t>::max()) { return false; }
+            value = previous + 1;
+        }
+        enum_value_map_[name] = value;
+        enum_value_map_[join_scope(scope, name)] = value;
+        enum_value_map_[td.fq_name + "::" + name] = value;
+        td.enumerators.push_back(EnumEnumerator{name, value});
+        return true;
+    }
+
     void parse_xml_enum(const MiniXmlNode& node, const std::string& scope) {
         std::string short_name = node.attr("name");
         if (short_name.empty()) { return; }
@@ -1775,19 +1797,20 @@ private:
         td.short_name = std::move(short_name);
         td.fq_name = std::move(fq_name);
 
-        int32_t auto_val = 0;
         td.enumerators.reserve(node.children.size());
         for (const auto& child : node.children) {
             if (child.tag == "enumerator") {
-                EnumEnumerator e;
-                e.name = child.attr("name");
-                std::string val_str = child.attr("value");
-                e.value = val_str.empty() ? auto_val : parse_length(val_str, scope);
-                auto_val = e.value + 1;
-                enum_value_map_[e.name] = e.value;
-                enum_value_map_[join_scope(scope, e.name)] = e.value;
-                enum_value_map_[td.fq_name + "::" + e.name] = e.value;
-                td.enumerators.push_back(std::move(e));
+                std::optional<std::string> expression;
+                for (const auto& attribute : child.attrs) {
+                    if (attribute.first == "value") {
+                        expression = attribute.second;
+                        break;
+                    }
+                }
+                if (!append_enumerator(td, scope, child.attr("name"), expression)) {
+                    parse_failed_ = true;
+                    return;
+                }
             }
         }
         short_name_to_fqn_[td.short_name] = td.fq_name;
@@ -1837,16 +1860,16 @@ private:
         std::string out;
         size_t p = 0;
         while (p < s.size()) {
-            while (p < s.size() && (std::isspace(static_cast<unsigned char>(s[p])) || s[p] == '/')) { ++p; }
+            while (p < s.size() && (::DSS::text::space(s[p]) || s[p] == '/')) { ++p; }
             if (p >= s.size() || s[p] != '@') { break; }
 
             size_t start = p++;
-            while (p < s.size() && (std::isalnum(static_cast<unsigned char>(s[p])) || s[p] == '_' || s[p] == ':')) {
+            while (p < s.size() && (::DSS::text::alphanumeric(s[p]) || s[p] == '_' || s[p] == ':')) {
                 ++p;
             }
             if (p == start + 1) { break; } // '@' with no identifier
 
-            while (p < s.size() && std::isspace(static_cast<unsigned char>(s[p]))) { ++p; }
+            while (p < s.size() && ::DSS::text::space(s[p])) { ++p; }
             if (p < s.size() && s[p] == '(') {
                 int depth = 1;
                 ++p;
@@ -1934,7 +1957,7 @@ private:
         std::vector<std::string> tokens;
         size_t i = 0;
         while (i < s.size()) {
-            if (std::isspace(static_cast<unsigned char>(s[i]))) { ++i; continue; }
+            if (::DSS::text::space(s[i])) { ++i; continue; }
 
             if (s[i] == '"') {
                 size_t start = i++;
@@ -1959,7 +1982,7 @@ private:
             }
 
             size_t start = i;
-            while (i < s.size() && !std::isspace(static_cast<unsigned char>(s[i])) &&
+            while (i < s.size() && !::DSS::text::space(s[i]) &&
                    std::string_view("{};,:<>()[]=@\"").find(s[i]) == std::string_view::npos) {
                 ++i;
             }
@@ -1985,7 +2008,7 @@ private:
     static bool is_ident(const std::string& t) {
         if (t.empty()) { return false; }
         char c = t[0];
-        return std::isalnum(static_cast<unsigned char>(c)) || c == '_';
+        return ::DSS::text::alphanumeric(c) || c == '_';
     }
 
     // Called with pos immediately after '@'. Unknown annotations retain
@@ -2081,7 +2104,6 @@ private:
                 td.fq_name = join_scope(scope, td.short_name);
                 if (pos < tok.size() && tok[pos] == "{") {
                     ++pos;
-                    int32_t auto_v = 0;
                     while (pos < tok.size() && tok[pos] != "}") {
                         if (tok[pos] == "," || tok[pos] == "@") {
                             if (tok[pos] == "@") {
@@ -2093,18 +2115,26 @@ private:
                             } else { ++pos; }
                             continue;
                         }
-                        EnumEnumerator e;
-                        e.name = tok[pos++];
-                        e.value = auto_v++;
-                        if (pos < tok.size() && tok[pos] == "=") {
+                        const auto& name = tok[pos];
+                        ++pos;
+                        std::optional<std::string> expression;
+                        if ((pos < tok.size()) && (tok[pos] == "=")) {
                             ++pos;
-                            if (pos < tok.size()) { e.value = parse_length(tok[pos++], scope); }
-                            auto_v = e.value + 1;
+                            expression.emplace();
+                            while ((pos < tok.size()) && (tok[pos] != ",") && (tok[pos] != "}")) {
+                                // Preserve token boundaries (1 2 is not 12), except a unary sign.
+                                if (!expression->empty() && (tok[pos - 1U] != "-") && (tok[pos - 1U] != "+")) {
+                                    expression->push_back(' ');
+                                }
+                                expression->append(tok[pos]);
+                                ++pos;
+                            }
+                            if (pos == tok.size()) { parse_failed_ = true; return; }
                         }
-                        enum_value_map_[e.name] = e.value;
-                        enum_value_map_[join_scope(scope, e.name)] = e.value;
-                        enum_value_map_[td.fq_name + "::" + e.name] = e.value;
-                        td.enumerators.push_back(std::move(e));
+                        if (!append_enumerator(td, scope, name, expression)) {
+                            parse_failed_ = true;
+                            return;
+                        }
                     }
                     if (pos < tok.size() && tok[pos] == "}") { ++pos; }
                 }
@@ -2364,20 +2394,21 @@ private:
     }
 
     // [Optimization] O(1) short_const_to_val_ hash lookup
-    int32_t parse_length(const std::string& raw_val, const std::string& scope, int depth = 0) const {
-        if (depth > 8) { return -1; }
+    std::optional<int32_t> parse_integer(const std::string& raw_val, const std::string& scope,
+                                         bool require_full, int depth = 0) const {
+        if (depth > 8) { return std::nullopt; }
         std::string val = strip_parens_and_quotes(raw_val);
-        if (val.empty() || val == "-1" || val == "UNBOUNDED") { return -1; }
+        if (val.empty() || val == "UNBOUNDED") { return std::nullopt; }
 
-        if (!std::isdigit(static_cast<unsigned char>(val[0])) && val[0] != '-') {
+        if (!::DSS::text::digit(val[0]) && val[0] != '-') {
             std::string norm = normalize_fqn(val);
             if (auto it = constants_.find(norm); it != constants_.end()) {
-                return parse_length(it->second, scope, depth + 1);
+                return parse_integer(it->second, scope, require_full, depth + 1);
             }
             std::string cur = scope;
             while (!cur.empty()) {
                 if (auto it = constants_.find(cur + "::" + norm); it != constants_.end()) {
-                    return parse_length(it->second, cur, depth + 1);
+                    return parse_integer(it->second, cur, require_full, depth + 1);
                 }
                 auto p = cur.rfind("::");
                 cur = (p == std::string::npos) ? "" : cur.substr(0, p);
@@ -2385,19 +2416,32 @@ private:
             auto last_colon = norm.rfind("::");
             std::string short_c = (last_colon != std::string::npos) ? norm.substr(last_colon + 2) : norm;
             if (auto it = short_const_to_val_.find(short_c); it != short_const_to_val_.end()) {
-                return parse_length(it->second, scope, depth + 1);
+                return parse_integer(it->second, scope, require_full, depth + 1);
             }
         }
-        return safe_stoi(val);
+        return safe_stoi(val, require_full);
     }
 
-    static int32_t safe_stoi(const std::string& s) {
+    static std::optional<int32_t> safe_stoi(const std::string& s, bool require_full = false) {
         std::string clean = strip_parens_and_quotes(s);
         try {
-            return static_cast<int32_t>(std::stoll(clean, nullptr, 0));
-        } catch (...) {
-            return -1;
+            size_t consumed{0U};
+            const auto value = std::stoll(clean, &consumed, 0);
+            if ((require_full && (consumed != clean.size())) ||
+                (value < std::numeric_limits<int32_t>::lowest()) ||
+                (value > std::numeric_limits<int32_t>::max())) {
+                return std::nullopt;
+            }
+            return static_cast<int32_t>(value);
+        } catch (const std::invalid_argument&) {
+            return std::nullopt;
+        } catch (const std::out_of_range&) {
+            return std::nullopt;
         }
+    }
+
+    int32_t parse_length(const std::string& raw_val, const std::string& scope) const {
+        return parse_integer(raw_val, scope, false).value_or(-1);
     }
 
     void parse_array_dims(const std::string& dims_str, const std::string& scope, std::vector<uint32_t>& out) const {
@@ -2733,6 +2777,12 @@ bool CTypeRegistry::freeze_type(const std::string& fq_type_name) const {
 bool CTypeRegistry::is_type_frozen(const std::string& fq_type_name) const noexcept {
     return impl_ ? impl_->is_type_frozen(fq_type_name) : false;
 }
+bool detail::RegistryAccess::match_and_freeze(const CTypeRegistry& types, const std::string& name,
+                                              std::uint64_t expected) {
+    if ((types.impl_ == nullptr) || (expected == 0U)) { return false; }
+    return types.impl_->compute_type_hash(name, expected) == expected;
+}
+
 uint64_t CTypeRegistry::compute_type_hash(const std::string& fq_type_name) const {
     return impl_ ? impl_->compute_type_hash(fq_type_name) : 0;
 }

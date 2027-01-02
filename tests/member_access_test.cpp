@@ -6,6 +6,7 @@
 #include <cerrno>
 #include <cstdint>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -80,6 +81,17 @@ void check_access(const DSS::CTypeRegistry& types) {
 }
 
 void check_bounds() {
+    constexpr std::size_t limit{(std::numeric_limits<std::size_t>::max)()};
+    std::size_t cursor{limit - 1U};
+    std::uint32_t word{27U};
+    check(!DSS::StaticCdr::read_prim(present.data(), present.size(), cursor, word, 0U) &&
+          word == 27U && cursor == limit, "alignment wrapped into the header");
+    cursor = 0U;
+    check(!DSS::StaticCdr::read_prim(present.data(), present.size(), cursor, word, 4U) &&
+          word == 27U, "cursor before origin");
+    cursor = limit - 3U;
+    Reading{}.calculate_cdr_body_size(cursor, 0U);
+    check(cursor == limit, "generated size wrapped");
     DSS::CTypeRegistry reg;
     check(reg.load_idl_string("struct Limits { unsigned long long number; string<3> word;"
                               "sequence<octet, 2> bytes; };"), "parse bounds");
@@ -169,6 +181,12 @@ void check_shared(const std::string& exe, const DSS::CTypeRegistry& types) {
     check(dynamic.find_by_cond(topic,"Reading","state",0).size() == 1U, "zero lookup");
     check(a->clear_optional(11U) == Status::Ok && dynamic.upsert(topic,*a) == present &&
           dynamic.find_by_cond(topic,"Reading","state",0).empty(), "remove stale index");
+    std::size_t visits{0U};
+    check(dynamic.for_each_by_cond_static<Reading>(topic, Reading::COND_SLOT_zone,
+          Reading::make_cond_key_zone(42), [&](const Reading& row) {
+              check(row.to_cdr_buffer() == present, "XCDR1 visitor bytes");
+              ++visits;
+          }) == 1U && visits == 1U, "XCDR1 static visitor");
     check(dynamic.erase_by_cond(topic,"Reading","zone",42) == 1U &&
           dynamic.count(topic) == 0U, "condition delete");
     check_indexed_packet(dynamic);

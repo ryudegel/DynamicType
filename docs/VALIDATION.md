@@ -1,5 +1,51 @@
 # 검증 결과와 재현 절차
 
+## P10 MISRA C++:2023 적용과 성능 재검증
+
+[P9 기준](https://github.com/ryudegel/DynamicType/commit/0545d33a7aff0348cfcd41f2b5f8f0eb769c089e)과 P10을 Linux x64, GCC 14.2, C++17, `-O3 -DNDEBUG`로 비교했습니다. 두 버전이 같은 코어를 번갈아 사용하며 회차마다 시작 순서를 바꿉니다. 각자 생성한 헤더와 각자의 공유 라이브러리를 사용했습니다. 비교 작업이 사용하는 동일 생성 헤더로도 별도 5회 검증했습니다. 아래 시간은 각 회차의 호출당 평균을 구한 뒤 15회 중앙값을 취한 값입니다. 키 조회는 한 건, 조건 조회는 네 건입니다.
+
+### 안전성·호환성
+
+- [MISRA 적용 기록](MISRA_REVIEW.md)에 조치한 규칙, 검사 범위, 수동 검토 후보와 한계를 기록했습니다. P9의 Windows C4702 두 건에 대해 발생 경로를 분리했습니다. 엄격 빌드에서 같은 경고가 다시 발생하면 해당 시험 빌드가 실패합니다.
+- 등록된 타입의 조회와 키 삭제는 레지스트리의 동결 상태와 해시를 하나의 잠금 구간에서 확인합니다. 해시가 다른 타입을 동결하지 않는지, 빈 토픽도 일치하는 타입은 동결하는지, 의존 타입이 바뀌면 다시 검사하는지 확인했습니다.
+- Release 및 ASan·UBSan·float-cast-overflow에서 각각 기능 시험 13개와 소스 검사 1개가 통과했습니다. 로컬에서는 CMake가 없어 GCC와 Make로 같은 시험을 직접 실행했습니다. LeakSanitizer는 제외했습니다. 독립 배포본 48개 파일, C11 헤더, C++17 정적 헤더, 소스 검사에서 Windows 분기에 주입한 오류 탐지를 확인했습니다.
+- 강제 종료 후 복구 23건, 이전 P2 프로세스가 P10의 중단된 쓰기를 복구하는 24건과 생성기·헤더 조합 5개가 통과했습니다. P9와 P10의 동일한 50,000개 연산에서 출력 54,750,657바이트가 일치했습니다. 기존 DSS·C API Linux 심볼 334개가 유지됐고 P9 실행 파일 및 생성 헤더로 저장소와 분할 조회를 확인했습니다. 공유메모리 리비전 1·2는 유지합니다.
+- 로컬에 MSVC, clang-tidy와 Boost 헤더가 없어 Windows 경고 해소, 정적 분석 및 Boost 상대 성능은 새 실행에서 확인해야 합니다. 두 OS 이전 기록의 재생은 집계 로직 검증에만 사용했습니다. 별도 제품 스키마와 외부 DDS 구현은 시험하지 않았습니다.
+
+### 시간 비교
+
+기본 비교는 `keys` 200개, `key_read` 25개, 2 KiB 이하 `small_crud` 420개와 `--outputs` 39개입니다. 684개 중 376개에서 P10의 중앙값이 낮았습니다. 조합별 변화율의 중앙값은 −0.48%였습니다. 이 값은 모든 조합을 같은 비중으로 센 결과입니다. 특정 제품의 전체 처리 시간이나 각 조건의 성능 보장에는 사용할 수 없습니다.
+
+| 측정 항목 | P9 (µs) | P10 (µs) | 시간 변화 |
+|---|---:|---:|---:|
+| 반복 동적 키 조회 52 B | 0.153 | 0.142 | −6.9% |
+| 반복 동적 키 조회 256 B | 0.164 | 0.153 | −6.7% |
+| 반복 동적 키 조회 1 MiB | 74.85 | 72.50 | −3.1% |
+| 삽입 직후 정적 조건 조회 512 KiB | 154.06 | 152.16 | −1.2% |
+| 정적 조건 조회 512 KiB, 새 벡터 | 147.48 | 153.87 | +4.3% |
+| 정적 조건 조회 512 KiB, 이전 결과 재사용 | 150.51 | 152.93 | +1.6% |
+| 정적 조건 조회 1 MiB, 콜백 | 315.88 | 303.17 | −4.0% |
+| 동시 갱신 중 단일 동적 키 조회 1 MiB | 68.40 | 73.19 | +7.0% |
+
+512 KiB 정적 조건 조회를 별도 `lookup`에서 4필드 키, 32건, 회차당 32 MiB로 측정하면 160.53 → 152.34 µs였습니다. 64 KiB~1 MiB만 선택해 크기별 128 MiB를 읽은 15회 추가 시험에서 512 KiB 새 벡터는 150.62 → 146.86 µs, 재사용은 145.87 → 144.92 µs였습니다. 같은 크기의 결과라도 입력 순서와 결과 보관 방식에 따라 달라졌습니다.
+
+### 2 KiB 이하
+
+키 1·2·3·4·8개와 크기 7개를 조합했습니다. 표의 값은 각 35개 조합의 중앙값에 대한 시간 변화율을 구한 뒤 그 변화율들의 중앙값을 취한 결과입니다. 각 회차를 64주기와 256주기로 달리해 각각 15회씩 측정했습니다.
+
+| 연산 | 정적 64주기 | 정적 256주기 | 동적 64주기 | 동적 256주기 |
+|---|---:|---:|---:|---:|
+| 삽입 | −0.11% | −1.47% | +0.02% | −1.91% |
+| 본문 갱신 | +1.65% | −1.14% | −0.80% | −0.56% |
+| 조건 갱신 | +0.76% | −0.92% | −0.18% | −1.56% |
+| 키 조회 | +1.92% | −0.25% | −4.47% | −8.41% |
+| 조건 조회 | −0.73% | +1.19% | −4.82% | −5.10% |
+| 키 삭제 | +0.79% | −1.24% | −3.47% | −6.00% |
+
+정적 2 KiB·키 4개는 혼합 시험의 64주기·256주기 모두 키와 조건 조회에서 시간이 늘었습니다. 그 조합만 별도 시험으로 분리해 P9와 P10 클라이언트·라이브러리의 네 가지 조합을 순환시켰습니다. 각 조합당 32회, 회차당 2,048주기입니다. 각 버전의 클라이언트와 라이브러리를 함께 사용했을 때 키 조회는 138.17 → 132.03 ns, 조건 조회는 484.78 → 483.45 ns였습니다. 혼합 시험의 지연 증가가 단독 시험에서는 재현되지 않았습니다.
+
+512 KiB 정적 조건 검색도 실행 순서를 바꿔 `keys`를 15회 더 실행했습니다. 전체 30쌍에서는 P9 159.48 µs, P10 164.12 µs였습니다. P10이 빠른 회차는 16회였고 회차별 변화율의 중앙값은 −0.31%였습니다. 버전별 중앙값의 비율과 회차별 변화율의 중앙값은 계산 방식이 다릅니다. 개별 구간의 차이가 남아 있으며, 모든 부하에서 동일한 성능을 보장할 수 없습니다.
+
 ## P9 대용량 조건 조회와 동적 키 조회
 
 [P8 실행](https://github.com/ryudegel/DynamicType/actions/runs/53249314819)에서 Windows의 512 KiB 정적 조건 조회 중 키 필드가 2개인 경우 복사에 466.96 µs, 인덱스 탐색에 1.41 µs가 들었습니다. 계측한 전체 시간은 516.89 µs였습니다. 결과 4건의 본문을 어떻게 전달하는지 먼저 검토했습니다.
@@ -276,7 +322,7 @@ python3 tools/compare_sizes.py results/boost-raw.csv results/native-raw.csv resu
 
 ## 데이터 크기와 복합키 필드 수의 교차 시험
 
-P9부터 `Boost vs native` 작업에서 Boost와 [P8](https://github.com/ryudegel/DynamicType/commit/3e368c14e12a238da7f133802d17bd3d5b0aa916), 현재 독립형을 같은 OS 러너에서 비교합니다. 세 빌드는 동일한 생성 헤더를 사용해야 합니다. 총 5회 측정하며 매번 키 필드 수의 실행 순서를 한 칸씩 옮깁니다. 각 필드 수에서 두 회차씩 버전 순서를 뒤집고 다음 두 회차에서는 가운데 버전도 바꿉니다. 매 실행은 새 128 MiB 세그먼트를 사용합니다. 비교용 계측을 고객용 라이브러리에 넣지 않습니다.
+P10부터 `Boost vs native` 작업에서 Boost와 [P9](https://github.com/ryudegel/DynamicType/commit/0545d33a7aff0348cfcd41f2b5f8f0eb769c089e), 현재 독립형을 같은 OS 러너에서 비교합니다. 세 빌드는 동일한 생성 헤더를 사용해야 합니다. 총 5회 측정하며 매번 키 필드 수의 실행 순서를 한 칸씩 옮깁니다. 각 필드 수에서 두 회차씩 버전 순서를 뒤집고 다음 두 회차에서는 가운데 버전도 바꿉니다. 매 실행은 새 128 MiB 세그먼트를 사용합니다. 비교용 계측을 고객용 라이브러리에 넣지 않습니다.
 
 - `tests/compare/Keys.idl`은 32비트 정수 8개 중 앞의 1·2·3·4·8개에 `@key`를 붙입니다. 두 조건 필드와 측정값, 바이트 시퀀스는 동일합니다. 키는 각각 4·8·12·16·32 B이며 전체 CDR 크기에는 캡슐화와 키가 포함됩니다. 기존 Sensor 시험과 최소 크기가 다릅니다.
 - 32건을 고정하고 52 B와 64 B부터 1 MiB까지 2배 간격으로 총 16개 크기를 측정합니다. 별도로 256 B를 고정하고 100·1,000·10,000·100,000건을 측정합니다. 각 경우에 다섯 키 구성과 정적·동적 API를 모두 사용합니다.
@@ -285,16 +331,16 @@ P9부터 `Boost vs native` 작업에서 Boost와 [P8](https://github.com/ryudege
 - 원시 CSV는 버전별로 1,000행이고 집계 CSV는 세 버전 합계 OS별 600행입니다. `key_fields`가 키 필드 수이며 시간 단위는 ns입니다. Boost의 조건 삭제 값은 공란입니다.
 
 ```sh
-cmake -S tests/compare -B build/p8 -DCMAKE_BUILD_TYPE=Release -DDSS_P8_SOURCE=../DynamicType-p8
-cmake --build build/p8 --config Release --target keys key_read --parallel 2
-python3 tools/run_keys.py build/boost build/native results --p8 build/p8
-python3 tools/compare_keys.py results/boost-keys-raw.csv results/native-keys-raw.csv results/keys.csv results/keys.md --p8 results/p8-keys-raw.csv
-python3 tools/run_key_read.py build/boost build/p8 build/native results --p8-baseline
+cmake -S tests/compare -B build/p9 -DCMAKE_BUILD_TYPE=Release -DDSS_P9_SOURCE=../DynamicType-p9
+cmake --build build/p9 --config Release --target keys key_read --parallel 2
+python3 tools/run_keys.py build/boost build/native results --p9 build/p9
+python3 tools/compare_keys.py results/boost-keys-raw.csv results/native-keys-raw.csv results/keys.csv results/keys.md --p9 results/p9-keys-raw.csv
+python3 tools/run_key_read.py build/boost build/p9 build/native results --p9-baseline
 ```
 
-P8 소스를 `../DynamicType-p8`에 준비하고 위의 Boost와 현재 독립형 빌드를 먼저 완료합니다. 두 스크립트에서 `--p8`와 인자를 모두 생략하면 기존 두 버전 비교도 가능합니다. `keys.csv`의 `insert_ns`와 `cond_find_ns`에서 삽입과 같은 주기의 조건 검색을 각각 확인합니다.
+P9 소스를 `../DynamicType-p9`에 준비하고 위의 Boost와 현재 독립형 빌드를 먼저 완료합니다. 두 스크립트에서 `--p9`와 인자를 모두 생략하면 기존 두 버전 비교도 가능합니다. `keys.csv`의 `insert_ns`와 `cond_find_ns`에서 삽입과 같은 주기의 조건 검색을 각각 확인합니다.
 
-마지막 명령은 같은 세 버전에서 계측을 끄고 동적 키 조회와 직렬화된 두 값의 교대 갱신을 측정합니다. 결과는 `p8-key-read-raw.csv` 375행과 `p8-key-read.csv` 75행입니다. 로그에는 `DSS_P8_READ_RAW`와 `DSS_P8_READ`로 남깁니다. 64 KiB와 1 MiB의 `write_solo`와 `write_pair`는 각각 단독 갱신과 읽기 스레드가 있는 갱신입니다. 별도 `P2 key read` 작업의 P1 비교 및 구간 계측과 구분합니다.
+마지막 명령은 같은 세 버전에서 계측을 끄고 동적 키 조회와 직렬화된 두 값의 교대 갱신을 측정합니다. 결과는 `p9-key-read-raw.csv` 375행과 `p9-key-read.csv` 75행입니다. 로그에는 `DSS_P9_READ_RAW`와 `DSS_P9_READ`로 남깁니다. 64 KiB와 1 MiB의 `write_solo`와 `write_pair`는 각각 단독 갱신과 읽기 스레드가 있는 갱신입니다. 별도 `P2 key read` 작업의 P1 비교 및 구간 계측과 구분합니다.
 
 ## P0 검색 구간별 성능시험
 
@@ -395,20 +441,23 @@ python3 tools/run_key_read.py build/boost build/p1 build/native results --trace
 
 ## P3 소형 레코드의 삽입·갱신·검색·삭제
 
-Actions의 `P3 small CRUD`에서 Boost 1.87 기반 원본 `8cb26cde`, P2 `37dca4c6`, 현재 구현을 분리해 빌드합니다. 동일 러너에서 실행 순서를 바꾸며 다섯 회차를 측정합니다. 정적·동적 API, 전체 CDR 52·64·128·256·512·1,024·2,048 B, 32비트 키 필드 1·2·3·4·8개를 조합합니다. 키는 개별 필드가 모두 일치해야 합니다.
+Actions의 `P3 small CRUD`에서 Boost 1.87 기반 원본 `8cb26cde`, P2 `37dca4c6`, P3 `a8e02d90`, P9 `0545d33a`, 현재 구현을 분리해 빌드합니다. 동일 러너에서 실행 순서를 바꾸며 다섯 회차를 측정합니다. 정적·동적 API, 전체 CDR 52·64·128·256·512·1,024·2,048 B, 32비트 키 필드 1·2·3·4·8개를 조합합니다. 키는 개별 필드가 모두 일치해야 합니다.
 
 한 주기에 32건을 삽입하고 키를 유지한 채 측정값과 바이트 본문만 바꿉니다. 다음에 두 조건 필드만 바꾼 뒤 해당 키 검색, 조건 검색, 키 삭제를 실행합니다. 52 B에서는 빈 바이트 시퀀스를 유지하며 측정값이 바뀝니다. 입력 객체 생성은 측정에서 제외하고 직렬화, 키·조건 추출, 함수의 반환값 처리는 포함합니다. 조회는 갱신 직후 수행합니다. 예열과 사후 검증에서 각 단계의 전체 CDR, 이전·새 조건값, 삭제 후 건수와 공간 회수를 대조합니다. 조건 조회 한 번에 4건을 반환합니다.
 
 각 회차는 64주기입니다. small-crud-raw.csv에는 회차별 평균 시간(ns/호출), small-crud.csv에는 5회 중앙값이 있습니다. 요약에서 현재 구현의 시간이 기준 이하인 조합을 셉니다. 하나라도 삽입, 본문 갱신, 조건 갱신, 키 검색, 조건 검색이 Boost보다 느리면 보고서에 미충족으로 표시합니다. 삭제 시간은 별도로 표시합니다. CI는 누락과 기능 오류를 실패 처리합니다. 아래 명령의 `--require-boost`는 성능 미달도 실패 처리합니다. 단일 프로세스 순차 호출이며 동시 쓰기나 개별 지연 상한을 보장하지 않습니다.
 
-앞 절의 build/boost, build/native 설정과 별도 P2 체크아웃을 사용합니다.
+P10부터 P9를 포함한 다섯 빌드에서 70개 조합씩 측정해 한 OS에서 중앙값 350행, 원시 자료 1,750행을 생성합니다. 결과 반환 방식 시험은 Boost, P9, 현재 구현에 대해 크기 13개와 방식 3개를 비교합니다. `output-raw.csv`는 총 585행이며 P9의 별도 로그 접두사는 `DSS_P9_OUTPUT_RAW`입니다.
+
+앞 절의 build/boost, build/native, build/p9 설정과 별도 P2·P3 체크아웃을 사용합니다.
 
 ```sh
 cmake -S tests/compare -B build/p2 -DCMAKE_BUILD_TYPE=Release -DDSS_P2_SOURCE=../DynamicType-p2
-for backend in boost p2 native; do
+cmake -S tests/compare -B build/p3 -DCMAKE_BUILD_TYPE=Release -DDSS_P3_SOURCE=../DynamicType-p3
+for backend in boost p2 p3 p9 native; do
   cmake --build build/$backend --config Release --target small_crud --parallel 2
 done
-python3 tools/run_small_crud.py build/boost build/p2 build/native results --require-boost
+python3 tools/run_small_crud.py build/boost build/p2 build/native results --p3 build/p3 --p9 build/p9 --require-boost
 ```
 
 전체 CDR이 2,048 B 이하이고 인덱스와 본문 길이가 같을 때 기존 조건값 전체를 비교합니다. 한 구간에 들어가는 4,096 B 이하 레코드에 충분한 연속 여유 공간이 있으면 이전 레코드를 복구용으로 복사하고 인덱스를 유지한 채 본문만 교체합니다. 준비 중에는 원본, Published 상태에서는 백업, 두 번째 Staging부터는 교체가 끝난 원본을 복구합니다. 이 경로에서 Published는 백업이 유효하다는 뜻입니다. 중간 종료와 복구 중 재종료를 별도로 시험합니다.

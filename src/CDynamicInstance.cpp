@@ -8,11 +8,11 @@
 #endif
 
 #include "CDynamicInstance.h"
+#include "DssText.hpp"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <cctype>
 #include <cmath>
 #include <cstring>
 #include <iomanip>
@@ -22,13 +22,6 @@
 #include <sstream>
 #include <stdexcept>
 #include <unordered_set>
-
-#ifdef max
-#undef max
-#endif
-#ifdef min
-#undef min
-#endif
 
 namespace DSS {
 
@@ -318,7 +311,10 @@ struct CDynamicInstance::Impl {
             case FieldKind::UINT32:  return fits_in<uint32_t>(v);
             case FieldKind::INT64:   return fits_in<int64_t>(v);
             case FieldKind::UINT64:  return fits_in<uint64_t>(v);
-            default:                 return true;
+            case FieldKind::BOOLEAN:
+            case FieldKind::FLOAT32:
+            case FieldKind::FLOAT64: return true;
+            default:                 return false;
         }
     }
 
@@ -354,6 +350,17 @@ struct CDynamicInstance::Impl {
                   << " field '" << path << "'\n";
     }
 
+    // CHAR8 accepts signed character codes as well as unsigned bytes. Convert
+    // a validated floating input via a type spanning both ranges before wrapping.
+    template <typename Target, typename V>
+    static Target encode_number(const V value) noexcept {
+        if constexpr (std::is_same_v<Target, uint8_t> && std::is_floating_point_v<V>) {
+            return static_cast<uint8_t>(static_cast<int16_t>(value));
+        } else {
+            return static_cast<Target>(value);
+        }
+    }
+
     template <typename ValT>
     static void encode_primitive_element(FieldKind kind, uint8_t* dst, const ValT& val) {
         switch (kind) {
@@ -369,7 +376,7 @@ struct CDynamicInstance::Impl {
             }
             case FieldKind::BYTE:
             case FieldKind::CHAR8: {
-                uint8_t v = static_cast<uint8_t>(val);
+                const uint8_t v = encode_number<uint8_t>(val);
                 static_cast<void>(std::memcpy(dst, &v, 1));
                 break;
             }
@@ -414,30 +421,43 @@ struct CDynamicInstance::Impl {
                 static_cast<void>(std::memcpy(dst, &v, sizeof(v)));
                 break;
             }
-            default: {
-                uint8_t v = static_cast<uint8_t>(val);
-                static_cast<void>(std::memcpy(dst, &v, 1));
-                break;
-            }
+            default: break; // Non-numeric kinds are rejected by value_fits_kind.
         }
+    }
+
+    template <typename Target, typename V>
+    static Target decode_number(const V value) noexcept {
+        if constexpr (std::is_floating_point_v<V> && std::is_integral_v<Target> &&
+                      !std::is_same_v<Target, bool>) {
+            // Failed reads use the same fallback as missing or unparseable fields.
+            if (!fits_in<Target>(value)) { return Target{}; }
+        }
+        return static_cast<Target>(value);
+    }
+
+    template <typename V>
+    static V read_primitive(const uint8_t* const src) noexcept {
+        V value{};
+        static_cast<void>(std::memcpy(&value, src, sizeof(value)));
+        return value;
     }
 
     template <typename OutT>
     static OutT decode_primitive_element(FieldKind kind, const uint8_t* src) {
         switch (kind) {
-            case FieldKind::BOOLEAN: { uint8_t v = 0; std::memcpy(&v, src, 1); return static_cast<OutT>(v != 0); }
+            case FieldKind::BOOLEAN: return static_cast<OutT>(read_primitive<uint8_t>(src) != 0U);
             case FieldKind::BYTE:
-            case FieldKind::CHAR8:   { uint8_t v = 0; std::memcpy(&v, src, 1); return static_cast<OutT>(v); }
-            case FieldKind::INT16:   { int16_t v = 0; std::memcpy(&v, src, sizeof(v)); return static_cast<OutT>(v); }
-            case FieldKind::UINT16:  { uint16_t v = 0; std::memcpy(&v, src, sizeof(v)); return static_cast<OutT>(v); }
+            case FieldKind::CHAR8:   return static_cast<OutT>(read_primitive<uint8_t>(src));
+            case FieldKind::INT16:   return static_cast<OutT>(read_primitive<int16_t>(src));
+            case FieldKind::UINT16:  return static_cast<OutT>(read_primitive<uint16_t>(src));
             case FieldKind::INT32:
-            case FieldKind::ENUM:    { int32_t v = 0; std::memcpy(&v, src, sizeof(v)); return static_cast<OutT>(v); }
-            case FieldKind::UINT32:  { uint32_t v = 0; std::memcpy(&v, src, sizeof(v)); return static_cast<OutT>(v); }
-            case FieldKind::INT64:   { int64_t v = 0; std::memcpy(&v, src, sizeof(v)); return static_cast<OutT>(v); }
-            case FieldKind::UINT64:  { uint64_t v = 0; std::memcpy(&v, src, sizeof(v)); return static_cast<OutT>(v); }
-            case FieldKind::FLOAT32: { float v = 0.0f; std::memcpy(&v, src, sizeof(v)); return static_cast<OutT>(v); }
-            case FieldKind::FLOAT64: { double v = 0.0; std::memcpy(&v, src, sizeof(v)); return static_cast<OutT>(v); }
-            default:                 { uint8_t v = 0; std::memcpy(&v, src, 1); return static_cast<OutT>(v); }
+            case FieldKind::ENUM:    return static_cast<OutT>(read_primitive<int32_t>(src));
+            case FieldKind::UINT32:  return static_cast<OutT>(read_primitive<uint32_t>(src));
+            case FieldKind::INT64:   return static_cast<OutT>(read_primitive<int64_t>(src));
+            case FieldKind::UINT64:  return static_cast<OutT>(read_primitive<uint64_t>(src));
+            case FieldKind::FLOAT32: return decode_number<OutT>(read_primitive<float>(src));
+            case FieldKind::FLOAT64: return decode_number<OutT>(read_primitive<double>(src));
+            default:                 return static_cast<OutT>(read_primitive<uint8_t>(src));
         }
     }
 
@@ -476,7 +496,7 @@ struct CDynamicInstance::Impl {
                     uint8_t v = 0;
                     if (!token.empty()) {
                         if (resolved.kind == FieldKind::CHAR8 && token.size() == 1 &&
-                            !std::isdigit(static_cast<unsigned char>(token[0]))) {
+                            !::DSS::text::digit(token[0])) {
                             // Single non-digit character literal for CHAR8 (e.g. "A", "-", "+")
                             v = static_cast<uint8_t>(token[0]);
                         } else {
@@ -1065,7 +1085,7 @@ struct CDynamicInstance::Impl {
             {
                 const size_t first = str_val.find_first_not_of(" \t\r\n");
                 if (first != std::string::npos &&
-                    (std::isdigit(static_cast<unsigned char>(str_val[first])) ||
+                    (::DSS::text::digit(str_val[first]) ||
                      str_val[first] == '-' || str_val[first] == '+')) {
                     long long raw = 0;
                     try {
@@ -1096,7 +1116,7 @@ struct CDynamicInstance::Impl {
             }
 
             MemberDescriptor resolved;
-            get_field_info(arr_name, resolved);
+            if (!get_field_info(arr_name, resolved)) { return false; }
 
             ResolvedIndexSlice slice;
             if (!resolve_nd_slice(resolved, seg.indices, path, slice, true)) { return false; }
@@ -1293,7 +1313,7 @@ struct CDynamicInstance::Impl {
             }
 
             MemberDescriptor resolved;
-            get_field_info(arr_name, resolved);
+            if (!get_field_info(arr_name, resolved)) { return false; }
 
             ResolvedIndexSlice slice;
             if (!resolve_nd_slice(resolved, seg.indices, path, slice, true)) { return false; }
@@ -1409,7 +1429,7 @@ struct CDynamicInstance::Impl {
         }
         if (auto* target_vec = std::get_if<std::vector<uint8_t>>(slot_value)) {
             MemberDescriptor resolved;
-            get_field_info(seg.field_name, resolved);
+            if (!get_field_info(seg.field_name, resolved)) { return false; }
             std::vector<uint8_t> copy_bytes;
             if (len > 0) { copy_bytes.assign(data, data + len); }
             if (!validate_and_apply_byte_buffer(*target_vec, resolved, std::move(copy_bytes), path)) {
@@ -1533,7 +1553,7 @@ struct CDynamicInstance::Impl {
                         bool parsed = false;
                         if constexpr (std::is_same_v<TargetT, uint8_t>) {
                             if (resolved.kind == FieldKind::CHAR8 && str_val.size() == 1 &&
-                                !std::isdigit(static_cast<unsigned char>(str_val[0]))) {
+                                !::DSS::text::digit(str_val[0])) {
                                 raw = static_cast<unsigned char>(str_val[0]);
                                 parsed = true;
                             }
@@ -1629,7 +1649,7 @@ struct CDynamicInstance::Impl {
             }
 
             MemberDescriptor resolved;
-            get_field_info(arr_name, resolved);
+            if (!get_field_info(arr_name, resolved)) { return false; }
 
             ResolvedIndexSlice slice;
             if (!resolve_nd_slice(resolved, seg.indices, path, slice, true)) { return false; }
@@ -1729,7 +1749,8 @@ struct CDynamicInstance::Impl {
                     static_cast<void>(std::memset(slice_ptr, 0, slice_bytes));
                     size_t k = 0;
                     for (const auto& item : val) {
-                        encode_primitive_element(resolved.kind, slice_ptr + (k++) * prim_size, item);
+                        encode_primitive_element(resolved.kind, slice_ptr + k * prim_size, item);
+                        ++k;
                     }
                     mark_field_active(arr_name);
                     return true;
@@ -1840,10 +1861,10 @@ struct CDynamicInstance::Impl {
                         arith_ok = false;
                         return;
                     }
-                    target_val = static_cast<TargetT>(val);
+                    target_val = encode_number<TargetT>(val);
                 } else if constexpr (std::is_same_v<TargetT, std::vector<uint8_t>>) {
                     MemberDescriptor resolved;
-                    get_field_info(head, resolved);
+                    if (!get_field_info(head, resolved)) { arith_ok = false; return; }
                     if (!value_fits_kind(resolved.kind, val)) {
                         log_range_error(path, resolved.kind);
                         arith_ok = false;
@@ -1859,7 +1880,7 @@ struct CDynamicInstance::Impl {
                     if constexpr (std::is_arithmetic_v<DecayedT>) {
                         std::string s = std::to_string(val);
                         MemberDescriptor resolved;
-                        get_field_info(head, resolved);
+                        if (!get_field_info(head, resolved)) { arith_ok = false; return; }
                         if (resolved.string_max_length > 0 &&
                             s.size() > static_cast<size_t>(resolved.string_max_length)) {
                             std::cerr << "  [DSS ERROR] String length (" << s.size()
@@ -1879,7 +1900,7 @@ struct CDynamicInstance::Impl {
             // (octet/byte/char8/bool/NumericGUID). For multi-byte types, call set_raw_bytes() or pass a typed vector.
             if (auto* target_vec = std::get_if<std::vector<uint8_t>>(slot_value)) {
                 MemberDescriptor resolved;
-                get_field_info(head, resolved);
+                if (!get_field_info(head, resolved)) { return false; }
                 if (primitive_byte_size(resolved.kind) > 1) {
                     std::cerr << "  [DSS ERROR] Ambiguous std::vector<uint8_t> for multi-byte field '" << path
                               << "' (kind=" << to_string(resolved.kind)
@@ -1897,7 +1918,7 @@ struct CDynamicInstance::Impl {
         } else if constexpr (detail::is_arithmetic_container_v<DecayedT>) {
             if (auto* target_vec = std::get_if<std::vector<uint8_t>>(slot_value)) {
                 MemberDescriptor resolved;
-                get_field_info(head, resolved);
+                if (!get_field_info(head, resolved)) { return false; }
                 size_t prim_size = primitive_byte_size(resolved.kind);
                 if (prim_size == 0) { prim_size = 1; }
                 for (const auto& elem : val) {
@@ -1906,10 +1927,12 @@ struct CDynamicInstance::Impl {
                         return false;
                     }
                 }
+                if (val.size() > (target_vec->max_size() / prim_size)) { return false; }
                 std::vector<uint8_t> new_bytes(val.size() * prim_size);
                 size_t idx_k = 0;
                 for (const auto& elem : val) {
-                    encode_primitive_element(resolved.kind, new_bytes.data() + (idx_k++) * prim_size, elem);
+                    encode_primitive_element(resolved.kind, new_bytes.data() + idx_k * prim_size, elem);
+                    ++idx_k;
                 }
                 if (!validate_and_apply_byte_buffer(*target_vec, resolved, std::move(new_bytes), path)) {
                     return false;
@@ -1926,7 +1949,7 @@ struct CDynamicInstance::Impl {
             if constexpr (std::is_arithmetic_v<BaseElemT>) {
                 if (auto* target_vec = std::get_if<std::vector<uint8_t>>(slot_value)) {
                     MemberDescriptor resolved;
-                    get_field_info(head, resolved);
+                    if (!get_field_info(head, resolved)) { return false; }
                     size_t prim_size = primitive_byte_size(resolved.kind);
                     if (prim_size == 0) { prim_size = 1; }
                     if ((N > (target_vec->max_size() / prim_size)) ||
@@ -1949,7 +1972,7 @@ struct CDynamicInstance::Impl {
             if (!val) { return false; }
             if (auto* target_vec = std::get_if<std::vector<uint8_t>>(slot_value)) {
                 MemberDescriptor resolved;
-                get_field_info(head, resolved);
+                if (!get_field_info(head, resolved)) { return false; }
                 size_t fixed_len = (!resolved.is_sequence() && !target_vec->empty()) ? target_vec->size() : 0;
                 if (fixed_len == 0 && !resolved.is_sequence() && resolved.is_array()) {
                     fixed_len = resolved.total_array_elements();
@@ -1972,7 +1995,7 @@ struct CDynamicInstance::Impl {
         } else if constexpr (std::is_same_v<DecayedT, std::vector<std::shared_ptr<CDynamicInstance>>>) {
             if (auto* target_seq = std::get_if<std::vector<std::shared_ptr<CDynamicInstance>>>(slot_value)) {
                 MemberDescriptor resolved;
-                get_field_info(head, resolved);
+                if (!get_field_info(head, resolved)) { return false; }
                 if (resolved.sequence_max_length > 0 &&
                     val.size() > static_cast<size_t>(resolved.sequence_max_length)) {
                     std::cerr << "  [DSS ERROR] Sequence length (" << val.size()
@@ -2224,7 +2247,7 @@ struct CDynamicInstance::Impl {
             }
 
             MemberDescriptor resolved;
-            get_field_info(arr_name, resolved);
+            if (!get_field_info(arr_name, resolved)) { return false; }
 
             ResolvedIndexSlice slice;
             if (!resolve_nd_slice(resolved, seg.indices, path, slice, true)) { return false; }
@@ -2313,7 +2336,7 @@ struct CDynamicInstance::Impl {
         std::visit([&](const auto& arg) {
             using ArgT = std::decay_t<decltype(arg)>;
             if constexpr (std::is_arithmetic_v<ArgT>) {
-                result = static_cast<T>(arg);
+                result = decode_number<T>(arg);
             } else if constexpr (std::is_same_v<ArgT, std::string>) {
                 try {
                     if constexpr (std::is_floating_point_v<T>) { result = static_cast<T>(std::stod(arg)); }
@@ -2377,7 +2400,7 @@ struct CDynamicInstance::Impl {
             }
         }
         MemberDescriptor resolved;
-        get_field_info(path, resolved);
+        if (!get_field_info(path, resolved)) { return {}; }
         if (auto* s = std::get_if<std::string>(fv)) { return *s; }
         if (resolved.kind == FieldKind::CHAR8) {
             if (auto* b = std::get_if<std::vector<uint8_t>>(fv)) {
@@ -2712,7 +2735,7 @@ struct CDynamicInstance::Impl {
                         if (resolved.kind == FieldKind::CHAR8) { fits = value_fits_kind(FieldKind::CHAR8, val); }
                     }
                     if (!fits) { ok = false; return; }
-                    target_val = static_cast<TargetT>(val);
+                    target_val = encode_number<TargetT>(val);
                 } else if constexpr (std::is_same_v<TargetT, std::vector<uint8_t>>) {
                     if (!value_fits_kind(resolved.kind, val)) { ok = false; return; }
                     size_t prim_size = primitive_byte_size(resolved.kind);
@@ -2754,10 +2777,12 @@ struct CDynamicInstance::Impl {
                     if (!value_fits_kind(resolved.kind, elem)) { all_fit = false; break; }
                 }
                 if (!all_fit) { return {}; }
+                if (val.size() > (target_vec->max_size() / prim_size)) { return {}; }
                 std::vector<uint8_t> new_bytes(val.size() * prim_size);
                 size_t idx_k = 0;
                 for (const auto& elem : val) {
-                    encode_primitive_element(resolved.kind, new_bytes.data() + (idx_k++) * prim_size, elem);
+                    encode_primitive_element(resolved.kind, new_bytes.data() + idx_k * prim_size, elem);
+                    ++idx_k;
                 }
                 ok = validate_and_apply_byte_buffer(*target_vec, resolved, std::move(new_bytes), raw_mem.name);
             }
@@ -2801,7 +2826,7 @@ struct CDynamicInstance::Impl {
         }
         if (!set(field_path, val)) { return {}; }
         MemberDescriptor resolved;
-        get_field_info(field_path, resolved);
+        if (!get_field_info(field_path, resolved)) { return {}; }
         const FieldValue* fv = nullptr;
         if (!try_get_raw_value(field_path, fv) || !fv) { return {}; }
         std::vector<uint8_t> out;
@@ -3525,14 +3550,15 @@ public:
     bool equals_typed_array(const std::string& path, const ElemT* data, size_t count) const {
         std::vector<uint8_t> cur = get_as_bytes(path);
         MemberDescriptor resolved;
-        size_t prim_size = get_field_info(path, resolved)
-                               ? primitive_byte_size(resolved.kind)
-                               : 1;
-        if (prim_size == 0) { prim_size = 1; }
+        if (!get_field_info(path, resolved)) { return false; }
+        const size_t prim_size = primitive_byte_size(resolved.kind);
+        if (((data == nullptr) && (count != 0U)) || (count > (cur.size() / prim_size))) {
+            return false;
+        }
         const size_t req_bytes = count * prim_size;
-        if (cur.size() < req_bytes) { return false; }
         uint8_t tmp[8]{};
         for (size_t i = 0; i < count; ++i) {
+            if (!value_fits_kind(resolved.kind, data[i])) { return false; }
             encode_primitive_element(resolved.kind, tmp, data[i]);
             if (std::memcmp(cur.data() + i * prim_size, tmp, prim_size) != 0) { return false; }
         }
@@ -3658,6 +3684,12 @@ bool CDynamicInstance::set_int64(const std::string& path, int64_t val) { return 
 bool CDynamicInstance::set_uint64(const std::string& path, uint64_t val) { return impl_ ? impl_->set(path, val) : false; }
 bool CDynamicInstance::set_double(const std::string& path, double val) { return impl_ ? impl_->set(path, val) : false; }
 bool CDynamicInstance::set_uint8_vector(const std::string& path, const std::vector<uint8_t>& bytes) { return impl_ ? impl_->set(path, bytes) : false; }
+
+template <typename T>
+static bool valid_array_input(const T* const data, const size_t count) noexcept {
+    return (count == 0U) || ((data != nullptr) && (count <= std::vector<T>{}.max_size()));
+}
+
 struct RawBoolArrayView {
     using value_type = bool;
     std::unique_ptr<bool[]> buf;
@@ -3672,22 +3704,22 @@ struct RawBoolArrayView {
 };
 
 bool CDynamicInstance::set_bool_array(const std::string& path, const uint8_t* data, size_t count) {
-    if (!impl_) { return false; }
+    if (!impl_ || !valid_array_input(data, count)) { return false; }
     RawBoolArrayView view(data, count);
     return impl_->set(path, view);
 }
 bool CDynamicInstance::set_int64_array(const std::string& path, const int64_t* data, size_t count) {
-    if (!impl_) { return false; }
+    if (!impl_ || !valid_array_input(data, count)) { return false; }
     std::vector<int64_t> vec(data, data + count);
     return impl_->set(path, vec);
 }
 bool CDynamicInstance::set_uint64_array(const std::string& path, const uint64_t* data, size_t count) {
-    if (!impl_) { return false; }
+    if (!impl_ || !valid_array_input(data, count)) { return false; }
     std::vector<uint64_t> vec(data, data + count);
     return impl_->set(path, vec);
 }
 bool CDynamicInstance::set_double_array(const std::string& path, const double* data, size_t count) {
-    if (!impl_) { return false; }
+    if (!impl_ || !valid_array_input(data, count)) { return false; }
     std::vector<double> vec(data, data + count);
     return impl_->set(path, vec);
 }
@@ -3712,10 +3744,13 @@ bool CDynamicInstance::equals_bool_array(const std::string& path, const uint8_t*
     if (!impl_) { return false; }
     std::vector<uint8_t> cur = impl_->get_as_bytes(path);
     MemberDescriptor resolved;
-    size_t prim_size = impl_->get_field_info(path, resolved) ? Impl::primitive_byte_size(resolved.kind) : 1;
-    if (prim_size == 0) { prim_size = 1; }
+    if (!impl_->get_field_info(path, resolved)) { return false; }
+    const size_t prim_size = Impl::primitive_byte_size(resolved.kind);
+    if (!Impl::value_fits_kind(resolved.kind, false) ||
+        ((data == nullptr) && (count != 0U)) || (count > (cur.size() / prim_size))) {
+        return false;
+    }
     const size_t req_bytes = count * prim_size;
-    if (cur.size() < req_bytes) { return false; }
     uint8_t tmp[8]{};
     for (size_t i = 0; i < count; ++i) {
         Impl::encode_primitive_element(resolved.kind, tmp, data[i] != 0);
@@ -3845,18 +3880,22 @@ std::vector<uint8_t> CDynamicInstance::make_cond_search_key_uint64(const CTypeRe
 std::vector<uint8_t> CDynamicInstance::make_cond_search_key_double(const CTypeRegistry& reg, const TypeDescriptor& td, int cond_slot, double val) { return Impl::make_cond_search_key_static(reg, td, cond_slot, val); }
 std::vector<uint8_t> CDynamicInstance::make_cond_search_key_uint8_vector(const CTypeRegistry& reg, const TypeDescriptor& td, int cond_slot, const std::vector<uint8_t>& val) { return Impl::make_cond_search_key_static(reg, td, cond_slot, val); }
 std::vector<uint8_t> CDynamicInstance::make_cond_search_key_bool_array(const CTypeRegistry& reg, const TypeDescriptor& td, int cond_slot, const uint8_t* data, size_t count) {
+    if (!valid_array_input(data, count)) { return {}; }
     RawBoolArrayView view(data, count);
     return Impl::make_cond_search_key_static(reg, td, cond_slot, view);
 }
 std::vector<uint8_t> CDynamicInstance::make_cond_search_key_int64_array(const CTypeRegistry& reg, const TypeDescriptor& td, int cond_slot, const int64_t* data, size_t count) {
+    if (!valid_array_input(data, count)) { return {}; }
     std::vector<int64_t> vec(data, data + count);
     return Impl::make_cond_search_key_static(reg, td, cond_slot, vec);
 }
 std::vector<uint8_t> CDynamicInstance::make_cond_search_key_uint64_array(const CTypeRegistry& reg, const TypeDescriptor& td, int cond_slot, const uint64_t* data, size_t count) {
+    if (!valid_array_input(data, count)) { return {}; }
     std::vector<uint64_t> vec(data, data + count);
     return Impl::make_cond_search_key_static(reg, td, cond_slot, vec);
 }
 std::vector<uint8_t> CDynamicInstance::make_cond_search_key_double_array(const CTypeRegistry& reg, const TypeDescriptor& td, int cond_slot, const double* data, size_t count) {
+    if (!valid_array_input(data, count)) { return {}; }
     std::vector<double> vec(data, data + count);
     return Impl::make_cond_search_key_static(reg, td, cond_slot, vec);
 }
@@ -3865,7 +3904,7 @@ const CTypeRegistry* CDynamicInstance::get_registry_ptr() const noexcept { retur
 std::vector<uint8_t> CDynamicInstance::serialize_field_for_search_key(const std::string& field_path) const {
     if (!impl_) { return {}; }
     MemberDescriptor resolved;
-    impl_->get_field_info(field_path, resolved);
+    if (!impl_->get_field_info(field_path, resolved)) { return {}; }
     const FieldValue* fv = nullptr;
     if (!impl_->try_get_raw_value(field_path, fv) || !fv) { return {}; }
     std::vector<uint8_t> out;

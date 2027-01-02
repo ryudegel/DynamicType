@@ -1,4 +1,5 @@
-#pragma once
+#ifndef DSS_PUBLIC_CDYNAMICINSTANCE_H
+#define DSS_PUBLIC_CDYNAMICINSTANCE_H
 
 #include "DssExport.h"
 #include "CTypeRegistry.h"
@@ -601,3 +602,5 @@ private:
 } // namespace DSS
 
 DSS_POP_DLL_WARNINGS
+
+#endif // DSS_PUBLIC_CDYNAMICINSTANCE_H

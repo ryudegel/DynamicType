@@ -1,4 +1,5 @@
-#pragma once
+#ifndef DSS_PUBLIC_DSSEXPORT_H
+#define DSS_PUBLIC_DSSEXPORT_H
 
 // Shared library symbol export/import macro for Linux (.so) & Windows (.dll).
 // Build library with -DDSS_CORE_EXPORTS (set automatically by CMake target dss_core).
@@ -29,3 +30,5 @@
     #define DSS_PUSH_DLL_WARNINGS
     #define DSS_POP_DLL_WARNINGS
 #endif
+
+#endif // DSS_PUBLIC_DSSEXPORT_H

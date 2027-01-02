@@ -93,7 +93,14 @@ struct CShmRobustMutex::Impl {
         if (sanitized_name.empty()) {
             throw std::invalid_argument("CShmRobustMutex: mutex name must not be empty");
         }
-        open_or_create();
+        try {
+            open_or_create();
+        } catch (...) {
+            // A failed constructor has no destructor. Closing the descriptor
+            // also releases the POSIX initialization lock on every failure.
+            close_res();
+            throw;
+        }
     }
 
     ~Impl() noexcept {
@@ -182,8 +189,6 @@ struct CShmRobustMutex::Impl {
         while (::flock(fd, LOCK_EX) != 0) {
             if (errno != EINTR) {
                 const int err = errno;
-                static_cast<void>(::close(fd));
-                fd = -1;
                 throw std::runtime_error("CShmRobustMutex: flock(LOCK_EX) failed (errno=" +
                                          std::to_string(err) + ")");
             }
@@ -192,77 +197,81 @@ struct CShmRobustMutex::Impl {
         struct stat st{};
         if (::fstat(fd, &st) != 0) {
             const int err = errno;
-            static_cast<void>(::flock(fd, LOCK_UN));
-            static_cast<void>(::close(fd));
-            fd = -1;
             throw std::runtime_error("CShmRobustMutex: fstat failed (errno=" + std::to_string(err) + ")");
         }
 
         constexpr size_t map_size = sizeof(ShmRobustMutexBlock);
-        if (static_cast<size_t>(st.st_size) < map_size) {
+        if (st.st_size == 0) {
             if (::ftruncate(fd, static_cast<off_t>(map_size)) != 0) {
                 const int err = errno;
-                static_cast<void>(::flock(fd, LOCK_UN));
-                static_cast<void>(::close(fd));
-                fd = -1;
                 throw std::runtime_error("CShmRobustMutex: ftruncate failed (errno=" + std::to_string(err) + ")");
             }
+        } else if (st.st_size < static_cast<off_t>(map_size)) {
+            // A surviving ready flag cannot validate a truncated pthread_mutex_t.
+            throw std::runtime_error("CShmRobustMutex: truncated shared mutex");
         }
 
         // Reserve the backing page before the first access, even after interrupted creation.
         if (::posix_fallocate(fd, 0, static_cast<off_t>(map_size)) != 0) {
-            static_cast<void>(::flock(fd, LOCK_UN));
-            close_res();
             throw std::runtime_error("CShmRobustMutex: cannot reserve shared memory");
         }
         void* mapped = ::mmap(nullptr, map_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         if (mapped == MAP_FAILED) {
             const int err = errno;
-            static_cast<void>(::flock(fd, LOCK_UN));
-            static_cast<void>(::close(fd));
-            fd = -1;
             throw std::runtime_error("CShmRobustMutex: mmap failed (errno=" + std::to_string(err) + ")");
         }
+        if (mapped == nullptr) {
+            static_cast<void>(::munmap(mapped, map_size));
+            throw std::runtime_error("CShmRobustMutex: unusable null mapping");
+        }
         block = static_cast<ShmRobustMutexBlock*>(mapped);
-
-        if ((block->magic != SHM_ROBUST_MTX_MAGIC) && (block->magic != 0U)) {
-            static_cast<void>(::flock(fd, LOCK_UN));
-            close_res();
+        const auto state = block->init_state.load(std::memory_order_acquire);
+        const bool ready = (state == 2U) && (block->magic == SHM_ROBUST_MTX_MAGIC);
+        const bool interrupted = (state == 0U) &&
+            ((block->magic == 0U) || (block->magic == SHM_ROBUST_MTX_MAGIC));
+        if (!ready && !interrupted) {
             throw std::runtime_error("CShmRobustMutex: incompatible shared mutex");
         }
-        if (block->magic != SHM_ROBUST_MTX_MAGIC || block->init_state.load(std::memory_order_acquire) != 2u) {
+        if (interrupted) {
             // The mapping owns this storage before and after construction.
             static_cast<void>(::new (mapped) ShmRobustMutexBlock{});
             block = std::launder(block);
-            pthread_mutexattr_t attr;
+            pthread_mutexattr_t attr{};
             if (::pthread_mutexattr_init(&attr) != 0) {
-                static_cast<void>(::munmap(block, map_size));
-                block = nullptr;
-                static_cast<void>(::flock(fd, LOCK_UN));
-                static_cast<void>(::close(fd));
-                fd = -1;
                 throw std::runtime_error("CShmRobustMutex: pthread_mutexattr_init failed");
             }
-            int rc1 = ::pthread_mutexattr_setpshared(&attr, PTHREAD_PROCESS_SHARED);
-            int rc2 = ::pthread_mutexattr_setrobust(&attr, PTHREAD_MUTEX_ROBUST);
-            int rc3 = (rc1 == 0 && rc2 == 0) ? ::pthread_mutex_init(&block->mtx, &attr) : -1;
-            static_cast<void>(::pthread_mutexattr_destroy(&attr));
-
-            if (rc1 != 0 || rc2 != 0 || rc3 != 0) {
-                static_cast<void>(::munmap(block, map_size));
-                block = nullptr;
-                static_cast<void>(::flock(fd, LOCK_UN));
-                static_cast<void>(::close(fd));
-                fd = -1;
-                throw std::runtime_error("CShmRobustMutex: failed to initialize robust shared pthread_mutex");
+            int result = ::pthread_mutexattr_setpshared(&attr, PTHREAD_PROCESS_SHARED);
+            if (result == 0) {
+                result = ::pthread_mutexattr_setrobust(&attr, PTHREAD_MUTEX_ROBUST);
+            }
+            if (result == 0) {
+                result = ::pthread_mutex_init(&block->mtx, &attr);
+            }
+            const int destroy_result = ::pthread_mutexattr_destroy(&attr);
+            if (result != 0) {
+                throw std::runtime_error("CShmRobustMutex: initialization failed (errno=" +
+                                         std::to_string(result) + ")");
             }
             block->owner_pid.store(0, std::memory_order_relaxed);
             block->recovery_count.store(0, std::memory_order_relaxed);
             block->magic = SHM_ROBUST_MTX_MAGIC;
             block->init_state.store(2u, std::memory_order_release);
+            // A valid initialized mutex must remain published even on cleanup failure.
+            if (destroy_result != 0) {
+                throw std::runtime_error("CShmRobustMutex: pthread_mutexattr_destroy failed");
+            }
         }
 
-        static_cast<void>(::flock(fd, LOCK_UN));
+        while (::flock(fd, LOCK_UN) != 0) {
+            if (errno != EINTR) {
+                throw std::runtime_error("CShmRobustMutex: failed to release initialization lock");
+            }
+        }
+        // The mapping owns its lifetime independently of the descriptor.
+        const int descriptor = std::exchange(fd, -1);
+        if (::close(descriptor) != 0) {
+            throw std::runtime_error("CShmRobustMutex: close failed");
+        }
 #endif
     }
 

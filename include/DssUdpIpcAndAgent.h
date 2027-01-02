@@ -1,4 +1,5 @@
-#pragma once
+#ifndef DSS_PUBLIC_DSSUDPIPCANDAGENT_H
+#define DSS_PUBLIC_DSSUDPIPCANDAGENT_H
 
 #include "DssExport.h"
 #include "DssShmDataStore.h"
@@ -65,3 +66,5 @@ private:
 } // namespace DSS
 
 DSS_POP_DLL_WARNINGS
+
+#endif // DSS_PUBLIC_DSSUDPIPCANDAGENT_H

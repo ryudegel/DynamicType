@@ -25,6 +25,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 import re
 import sys
@@ -205,6 +206,10 @@ class MemberDesc:
 class EnumItem:
     name: str
     value: int
+
+    def __post_init__(self) -> None:
+        if not -(1 << 31) <= self.value < (1 << 31):
+            raise ValueError(f"{self.name}: enumerator outside int32 range")
 
 
 @dataclass
@@ -682,7 +687,10 @@ class SchemaRegistry:
                             while p[0] < n and tok[p[0]] not in (",", "}"):
                                 expr_parts.append(tok[p[0]])
                                 p[0] += 1
-                            val = self.parse_length("".join(expr_parts), scope)
+                            expression = "".join(
+                                token if i == 0 or expr_parts[i - 1] in ("+", "-") else " " + token
+                                for i, token in enumerate(expr_parts))
+                            val = self.parse_length(expression, scope, enumerator=True)
                         auto_v = val + 1
                         td.enumerators.append(EnumItem(name=item_name, value=val))
                         self.enum_value_map[item_name] = val
@@ -1089,7 +1097,7 @@ class SchemaRegistry:
                     if self._strip_ns(ech.tag) == "enumerator":
                         iname = ech.attrib.get("name", "")
                         vstr = ech.attrib.get("value", "")
-                        val = self.parse_length(vstr, scope) if vstr else auto_v
+                        val = self.parse_length(vstr, scope, enumerator=True) if "value" in ech.attrib else auto_v
                         auto_v = val + 1
                         td.enumerators.append(EnumItem(name=iname, value=val))
                         self.enum_value_map[iname] = val
@@ -1136,26 +1144,39 @@ class SchemaRegistry:
     # -------------------------------------------------------------------------
     # Resolution (Constants, Bounds, Type FQNs, Typedefs, Inheritance)
     # -------------------------------------------------------------------------
-    def parse_length(self, raw_val: str, scope: str, depth: int = 0) -> int:
+    def parse_length(self, raw_val: str, scope: str, depth: int = 0, *,
+                     enumerator: bool = False) -> int:
         if depth > 8:
+            if enumerator:
+                raise ValueError("cyclic or unresolved enumerator")
             return -1
         val = strip_parens_and_quotes(raw_val)
-        if not val or val in ("-1", "UNBOUNDED"):
+        if not val or val == "UNBOUNDED":
+            if enumerator:
+                raise ValueError("invalid enumerator")
             return -1
         if not (val[0].isdigit() or val[0] == "-"):
             norm = normalize_fqn(val)
             if norm in self.const_values:
-                return self.parse_length(self.const_values[norm], scope, depth + 1)
+                return self.parse_length(self.const_values[norm], scope, depth + 1, enumerator=enumerator)
             cur = scope
             while cur:
                 cand = f"{cur}::{norm}"
                 if cand in self.const_values:
-                    return self.parse_length(self.const_values[cand], cur, depth + 1)
+                    return self.parse_length(self.const_values[cand], cur, depth + 1, enumerator=enumerator)
                 idx = cur.rfind("::")
                 cur = cur[:idx] if idx >= 0 else ""
             short_c = norm.split("::")[-1]
             if short_c in self.short_const_values:
-                return self.parse_length(self.short_const_values[short_c], scope, depth + 1)
+                return self.parse_length(self.short_const_values[short_c], scope, depth + 1, enumerator=enumerator)
+        if enumerator:
+            # Match the runtime IDL and XML readers. Preserve -1 as a valid
+            # enumerator and reject partial conversions before code generation.
+            if not re.fullmatch(r"[+-]?(?:0[xX][0-9A-Fa-f]+|0[0-7]*|[1-9][0-9]*)", val):
+                raise ValueError(f"invalid enumerator {val}")
+            digits = val.lstrip("+-")
+            base = 16 if digits.lower().startswith("0x") else (8 if digits.startswith("0") else 10)
+            return int(val, base)
         try:
             return int(val, 0)
         except ValueError:
@@ -1332,22 +1353,34 @@ inline bool verify_and_skip_header(const uint8_t* data, size_t size, size_t& off
     return true;
 }
 
+// Preserve the noexcept size API. An unrepresentable size remains at the
+// maximum, so reserve() rejects it and a read cannot resume at byte zero.
+inline void add_size(size_t& offset, size_t count) noexcept {
+    constexpr size_t limit{(std::numeric_limits<size_t>::max)()};
+    offset = (count > (limit - offset)) ? limit : offset + count;
+}
+
 inline void align_size(size_t& offset, size_t alignment, size_t base_offset) noexcept {
-    if (alignment <= 1) { return; }
-    const size_t rem = (offset - base_offset) % alignment;
-    if (rem != 0) { offset += (alignment - rem); }
+    if (offset < base_offset) {
+        offset = (std::numeric_limits<size_t>::max)();
+        return;
+    }
+    if (alignment > 1U) {
+        const size_t rem{(offset - base_offset) % alignment};
+        if (rem != 0U) { add_size(offset, alignment - rem); }
+    }
 }
 
 inline void align_write(std::vector<uint8_t>& buf, size_t alignment, size_t base_offset) {
-    if (alignment <= 1) { return; }
-    const size_t rem = (buf.size() - base_offset) % alignment;
-    if (rem != 0) { buf.insert(buf.end(), alignment - rem, 0x00); }
+    if (buf.size() < base_offset) { throw std::length_error{"invalid CDR origin"}; }
+    if (alignment > 1U) {
+        const size_t rem{(buf.size() - base_offset) % alignment};
+        if (rem != 0U) { buf.insert(buf.end(), alignment - rem, 0x00); }
+    }
 }
 
 inline void align_read(size_t& offset, size_t alignment, size_t base_offset) noexcept {
-    if (alignment <= 1) { return; }
-    const size_t rem = (offset - base_offset) % alignment;
-    if (rem != 0) { offset += (alignment - rem); }
+    align_size(offset, alignment, base_offset);
 }
 
 // Copy the object representation of non-overlapping primitive samples.
@@ -1370,7 +1403,7 @@ inline uint32_t checked_length(size_t count) {
 }
 
 // --- Primitive Scalar Codecs ---
-inline void size_bool(size_t& off, size_t) noexcept { off += 1; }
+inline void size_bool(size_t& off, size_t) noexcept { add_size(off, 1U); }
 inline void write_bool(std::vector<uint8_t>& buf, bool v, size_t) { buf.push_back(v ? 1 : 0); }
 inline bool read_bool(const uint8_t* data, size_t size, size_t& off, bool& out, size_t) noexcept {
     if ((data == nullptr) || (off >= size) || (data[off] > 1U)) { return false; }
@@ -1381,7 +1414,7 @@ inline bool read_bool(const uint8_t* data, size_t size, size_t& off, bool& out, 
 template <typename T>
 inline void size_prim(size_t& off, size_t base) noexcept {
     align_size(off, sizeof(T), base);
-    off += sizeof(T);
+    add_size(off, sizeof(T));
 }
 
 template <typename T>
@@ -1420,7 +1453,8 @@ inline bool read_enum(const uint8_t* data, size_t size, size_t& off, EnumT& out,
 // --- String Codecs ---
 inline void size_string(const std::string& s, size_t& off, size_t base) noexcept {
     align_size(off, sizeof(uint32_t), base);
-    off += sizeof(uint32_t) + s.size() + 1;
+    add_size(off, sizeof(uint32_t) + 1U);
+    add_size(off, s.size());
 }
 
 inline void write_string(std::vector<uint8_t>& buf, const std::string& s, size_t base) {
@@ -1740,13 +1774,13 @@ class CppCodeGenerator:
             prim_sz = KIND_BYTE_SIZE.get(res.kind, 1)
             total_bytes = d0 * prim_sz
             if op == "size":
-                lines.append(f"{indent}offset += {total_bytes}u;")
+                lines.append(f"{indent}::DSS::StaticCdr::add_size(offset, {total_bytes}u);")
                 return lines
             elif op == "write":
                 lines.append(f"{indent}::DSS::StaticCdr::append_bytes(buf, ({expr}).data(), {total_bytes}u);")
                 return lines
             else:
-                lines.append(f"{indent}if (offset > size || {total_bytes}u > size - offset) {{ return false; }}")
+                lines.append(f"{indent}if ((data == nullptr) || (offset > size) || ({total_bytes}u > size - offset)) {{ return false; }}")
                 lines.append(f"{indent}static_cast<void>(std::memcpy(({expr}).data(), &data[offset], {total_bytes}u)); offset += {total_bytes}u;")
                 return lines
 
@@ -1820,7 +1854,8 @@ class CppCodeGenerator:
             if op == "size":
                 lines.extend([
                     f"{indent}    ::DSS::StaticCdr::align_size(offset, 4U, base_offset);",
-                    f"{indent}    offset += ::DSS::StaticCdr::optional_header_size({ident}, dss_length) + dss_length;",
+                    f"{indent}    ::DSS::StaticCdr::add_size(offset, ::DSS::StaticCdr::optional_header_size({ident}, dss_length));",
+                    f"{indent}    ::DSS::StaticCdr::add_size(offset, dss_length);",
                 ])
             else:
                 lines.extend([
@@ -1849,7 +1884,7 @@ class CppCodeGenerator:
             if self.xcdr1_optional:
                 return self._emit_optional_cdr(m, expr, op, indent)
             if op == "size":
-                lines.append(f"{indent}offset += 1u;")
+                lines.append(f"{indent}::DSS::StaticCdr::add_size(offset, 1U);")
                 lines.append(f"{indent}if (({expr}).has_value()) {{")
                 lines.extend(self._emit_field_cdr(m, f"*({expr})", op, indent + "    ", False))
                 lines.append(f"{indent}}}")
@@ -1861,7 +1896,7 @@ class CppCodeGenerator:
                 lines.append(f"{indent}}}")
                 return lines
             else:
-                lines.append(f"{indent}if ((offset >= size) || (data[offset] > 1U)) {{ return false; }}")
+                lines.append(f"{indent}if ((data == nullptr) || (offset >= size) || (data[offset] > 1U)) {{ return false; }}")
                 lines.append(f"{indent}if (data[offset++] != 0u) {{")
                 lines.append(f"{indent}    ({expr}).emplace();")
                 lines.extend(self._emit_field_cdr(m, f"*({expr})", op, indent + "    ", False))
@@ -1882,7 +1917,7 @@ class CppCodeGenerator:
                     if elem_align > 1:
                         lines.append(f"{indent}    ::DSS::StaticCdr::align_size(offset, {elem_align}u, base_offset);")
                     per_elem_bytes = (res.total_array_elements() if res.is_array() else 1) * elem_align
-                    lines.append(f"{indent}    offset += ({expr}).size() * {per_elem_bytes}u;")
+                    lines.append(f"{indent}    ::DSS::StaticCdr::add_size(offset, ({expr}).size() * {per_elem_bytes}u);")
                 else:
                     lines.append(f"{indent}    for (const auto& _el : ({expr})) {{")
                     if res.is_array():
@@ -2392,11 +2427,8 @@ class CppCodeGenerator:
 
     def generate_header(self, guard_name: str = "") -> str:
         out: List[str] = []
-        if guard_name:
-            out.append(f"#ifndef {guard_name}")
-            out.append(f"#define {guard_name}")
-        else:
-            out.append("#pragma once")
+        if guard_name and not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", guard_name):
+            raise ValueError("invalid header guard")
 
         out.extend([
             "",
@@ -2451,11 +2483,12 @@ class CppCodeGenerator:
                 out.append("")
             cur_ns = self._switch_namespace(cur_ns, [], out)
 
-        if guard_name:
-            out.append("")
-            out.append(f"#endif // {guard_name}")
-
-        return "\n".join(out).rstrip() + "\n"
+        body = "\n".join(out).rstrip()
+        if not guard_name:
+            # Stable across checkout paths and equivalent IDL/XML inputs.
+            tag = hashlib.sha256(body.encode("utf-8")).hexdigest()[:24].upper()
+            guard_name = f"DSS_GENERATED_{tag}_HPP"
+        return f"#ifndef {guard_name}\n#define {guard_name}\n{body}\n\n#endif // {guard_name}\n"
 
 
 # =============================================================================
@@ -2493,7 +2526,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument(
         "--guard",
         default="",
-        help="Optional traditional #ifndef header guard instead of #pragma once.",
+        help="Override the content-based C++ header guard identifier.",
     )
     parser.add_argument(
         "--xcdr1-optional",

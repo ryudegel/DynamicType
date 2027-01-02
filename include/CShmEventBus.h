@@ -1,4 +1,5 @@
-#pragma once
+#ifndef DSS_PUBLIC_CSHMEVENTBUS_H
+#define DSS_PUBLIC_CSHMEVENTBUS_H
 
 #include "DssExport.h"
 #include "CShmRobustMutex.h"
@@ -136,3 +137,5 @@ private:
 } // namespace DSS
 
 DSS_POP_DLL_WARNINGS
+
+#endif // DSS_PUBLIC_CSHMEVENTBUS_H

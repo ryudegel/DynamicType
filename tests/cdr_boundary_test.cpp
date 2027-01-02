@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -32,6 +33,49 @@ void reject_at(Instance& reader, Bytes input, std::size_t offset, std::uint8_t r
     input.at(offset) = replacement;
     require(!reader.from_cdr_buffer(input, xcdr1), "accepted corrupt XCDR1 packet");
     require(reader.to_cdr_buffer(xcdr1) == before, "failed read changed sample");
+}
+
+void check_numeric_limits() {
+    DSS::CTypeRegistry registry;
+    require(registry.load_idl_string(
+        "struct Numeric { double d; float f[2]; char c; char codes[2]; long a[1]; };"),
+        "numeric schema");
+    const auto writer = Instance::create(registry, "Numeric");
+    const auto reader = Instance::create(registry, "Numeric");
+    require(writer && reader, "numeric instances");
+    require(writer->set("d", 0x1p63), "set signed upper bound");
+    require(writer->set("f", {std::numeric_limits<float>::infinity(), -7.5F}), "set float array");
+    require(writer->set("c", -1.0), "set signed char");
+    require(writer->set("codes", {-128.0, 255.0}), "set char array");
+    require(reader->from_cdr_buffer(writer->to_cdr_buffer(xcdr1), xcdr1), "numeric round trip");
+    require(reader->get_as_int64("d") == 0, "signed out-of-range read");
+    require(reader->get_as_uint64("d") == (std::uint64_t{1U} << 63U), "unsigned high bit");
+    require(reader->get_as_int64("f[0]") == 0, "infinity read");
+    require(reader->get_as_uint64("f[1]") == 0U, "negative unsigned read");
+    require(reader->get_as_int64("f[1]") == -7, "fractional truncation");
+    require(reader->get_as_uint64("c") == 255U, "signed char encoding");
+    require(reader->get_as_bytes("codes") == Bytes{128U, 255U}, "char array encoding");
+    const double invalid = std::numeric_limits<double>::quiet_NaN();
+    require(!reader->equals_double_array("a", &invalid, 1U), "NaN compared as integer");
+    const auto overflow = (std::numeric_limits<std::size_t>::max() / 4U) + 1U;
+    const std::uint8_t zero{0U};
+    require(!reader->equals_bool_array("a", &zero, overflow), "array byte count overflow");
+    require(!reader->equals_int64_array("a", nullptr, 1U), "null comparison");
+    require(!reader->set_bool_array("a", nullptr, 1U), "null bool input");
+    require(!reader->set_double_array("a", nullptr, 1U), "null floating input");
+    require(!reader->set_double_array("a", &invalid, overflow), "oversize floating input");
+    require(Instance::make_cond_search_key_int64_array(registry, *reader->schema, 0, nullptr, 1U).empty(),
+            "null search key input");
+
+    // A non-numeric array may internally use byte storage. That does not
+    // authorize a conversion from floating point to an octet.
+    require(registry.load_idl_string("struct Text { string labels[1]; };"), "string array schema");
+    const auto text = Instance::create(registry, "Text");
+    require(text && text->get_as_bytes("labels") == Bytes{0U}, "string array storage");
+    require(!text->equals_double_array("labels", &invalid, 1U), "NaN compared as octet");
+    require(!text->set_double_array("labels", &invalid, 1U), "NaN stored as octet");
+    require(!text->set_double("labels[0]", 1.0), "numeric write to string element");
+    require(text->get_as_bytes("labels") == Bytes{0U}, "invalid write changed string array");
 }
 
 void check_options() {
@@ -146,6 +190,7 @@ void check_nested() {
 } // namespace
 
 int main() try {
+    check_numeric_limits();
     check_options();
     check_extended_id();
     check_nested();

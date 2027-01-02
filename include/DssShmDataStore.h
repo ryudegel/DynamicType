@@ -415,8 +415,8 @@ public:
                         const bool split{(i < headers.size()) && !headers.at(i).empty()};
                         if (split ? reusable.dss_take_indexed(headers.at(i), bytes)
                                   : reusable.dss_read_indexed(bytes.data(), bytes.size())) {
-                            cb(reusable);
                             ++matched;
+                            cb(reusable);
                             if (split) {
                                 // Return only the buffer still owned by the cursor.
                                 reusable.dss_octets().swap(bytes);
@@ -424,16 +424,16 @@ public:
                         }
                     }
                 });
-            return matched;
+        } else {
+            static_cast<void>(for_each_raw_cdr_by_cond_slot(
+                topic_name, cond_slot, cond_key_bytes,
+                [&reusable, &cb, &matched](const uint8_t* data, size_t len) {
+                    if (reusable.from_cdr_buffer(data, len)) {
+                        ++matched;
+                        cb(reusable);
+                    }
+                }));
         }
-        static_cast<void>(for_each_raw_cdr_by_cond_slot(
-            topic_name, cond_slot, cond_key_bytes,
-            [&reusable, &cb, &matched](const uint8_t* data, size_t len) {
-                if (reusable.from_cdr_buffer(data, len)) {
-                    cb(reusable);
-                    ++matched;
-                }
-            }));
         return matched;
     }
 

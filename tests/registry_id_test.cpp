@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -48,6 +49,48 @@ void check_derived(const Registry& reg) {
             (t->find_member_index_by_id(1U) < 0), "ID miss");
     require((t->key_member_indices == std::vector<std::size_t>{0U}) &&
             (t->get_cond_slot("zone") == 0), "index metadata");
+}
+
+void test_enum_limits() {
+    Registry registry;
+    require(registry.load_idl_string(
+        "enum Limits { Last = 2147483647, Reset = -2147483648, Next, End = 0x7fffffff };"),
+        "valid enum limits");
+    const auto* const limits = registry.get_type("Limits");
+    require((limits != nullptr) && (limits->enumerators.size() == 4U) &&
+            (limits->enumerators.at(2U).value == (std::numeric_limits<std::int32_t>::lowest() + 1)) &&
+            (limits->enumerators.at(3U).value == std::numeric_limits<std::int32_t>::max()),
+            "enum reset and maximum");
+    require(registry.load_idl_string(
+        "module Ref { const long Base = 010; }; "
+        "enum Values { First = (Ref::Base), Second = (- 1), Third, Fourth = + 2 };"),
+        "enum constants and signed literals");
+    const auto* const values = registry.get_type("Values");
+    require((values != nullptr) && (values->enumerators.size() == 4U) &&
+            (values->enumerators.at(0U).value == 8) && (values->enumerators.at(1U).value == -1) &&
+            (values->enumerators.at(2U).value == 0) && (values->enumerators.at(3U).value == 2),
+            "enum explicit and implicit values");
+    for (const auto* source : {
+            "enum Bad { A = 2147483647, B };", "enum Bad { A = 2147483648 };",
+            "enum Bad { A = -2147483649 };", "enum Bad { A = 1oops };",
+            "enum Bad { A = 1 2 };", "enum Bad { A = };", "enum Bad { A = Missing };",
+            "const long Invalid = 3bad; enum Bad { A = Invalid };"}) {
+        require(!registry.load_idl_string(source), "invalid enum value");
+        require((registry.get_type("Bad") == nullptr) && (registry.get_type("Limits") == limits),
+                "failed enum changed registry");
+    }
+    require(!registry.load_xml_string(R"(
+        <types><enum name="Bad"><enumerator name="A" value="2147483647"/>
+        <enumerator name="B"/></enum></types>)"), "XML implicit enum overflow");
+    require(!registry.load_xml_string(R"(
+        <types><enum name="Bad"><enumerator name="A" value=""/></enum></types>)"),
+        "XML empty explicit enum value");
+    require(!registry.load_xml_string(R"(
+        <types><enum name="Bad"><enumerator name="A" value="0xAxyz"/></enum></types>)"),
+        "XML trailing characters in enum value");
+    require(registry.load_xml_string(R"(
+        <types><enum name="Good"><enumerator name="A" value="2147483647"/>
+        <enumerator name="B" value="-1"/></enum></types>)"), "XML enum reset");
 }
 
 void test_sources(Registry& reg) {
@@ -188,6 +231,7 @@ void test_cache(Registry& reg) {
 
 int main() {
     Registry registry;
+    test_enum_limits();
     test_sources(registry);
     test_failures(registry);
     test_runtime(registry);

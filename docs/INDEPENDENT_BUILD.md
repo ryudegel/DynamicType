@@ -24,6 +24,12 @@ ctest --test-dir build -C Release --output-on-failure
 
 `build_windows_dll.bat`는 x64 Native Tools 환경에서 DLL과 예제 실행 파일을 만듭니다. 기존 `verify_all_rules`는 고정된 도메인과 캐시 파일을 사용하므로 격리된 시험 장비에서 실행합니다.
 
+## MISRA C++:2023 관련 검사
+
+위 빌드의 `misra_source_checks` 시험이 코어와 생성된 Sensor·Reading 헤더의 선정 코드 패턴을 검사합니다. 수동 검토가 필요한 표기는 `build/misra-review.csv`에 남습니다. 별도 스키마는 `python tools/check_misra.py --review-csv build/review.csv build/MyType.hpp`처럼 확인할 수 있습니다. 검사는 주석과 문자열을 제외한 소스 표기를 대상으로 하며, 규칙 전체의 준수 판정에는 별도 분석과 검토가 필요합니다. MSVC 엄격 빌드에서는 두 정적 방문기 시험의 C4702를 오류로 처리합니다. Linux의 `DSS_SANITIZE=ON`은 ASan, UBSan과 부동소수점에서 정수로 변환할 때의 범위 검사를 켭니다.
+
+P10부터 열거자 값과 암시적 다음 값은 부호 있는 32비트 정수 범위여야 합니다. 생성기의 기본 포함 방지 매크로 이름은 헤더 내용에 따라 정해집니다. 사용자 지정 이름은 `--guard DSS_CUSTOM_HPP`처럼 지정합니다. 새 검사와 코드 생성 결과를 사용하려면 기존 정적 헤더를 다시 생성합니다. 유효한 데이터의 인코딩과 SHM 형식은 유지했습니다.
+
 ## 필드 이름과 ID
 
 `tests/Reading.idl`은 구조체의 명시적 ID와 순차 ID를 함께 사용합니다. IDL의 `@id(7)`, XML 멤버의 `id="7"`, C++의 `MemberDescriptor::member_id`가 같은 필드를 지칭할 수 있습니다. 생략한 첫 ID는 0이고 이후에는 앞 필드의 ID에 1을 더합니다. 이 구현에서 허용하는 범위는 0부터 `0x0FFFBFFF`까지입니다. 중복 ID와 이름, `@key`와 `@optional`의 동시 지정, 지원하지 않는 해시 기반 ID는 거부합니다. `@cond`는 DSS의 독립 검색 인덱스로 최대 4개까지 사용합니다. 조건 슬롯 번호는 선언 순서를 따르며 멤버 ID와 별개입니다.
