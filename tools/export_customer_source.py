@@ -9,6 +9,7 @@ ROOT = Path(__file__).resolve().parents[1]
 # cached schemas and in-tree build products out of the source distribution.
 FILES = """
 CMakeLists.txt
+cmake/DssRelease.cmake
 build_windows_dll.bat
 main.cpp
 bench.cpp

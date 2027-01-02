@@ -14,7 +14,9 @@ C++17 프로젝트에 맞춰 MISRA C++:2023을 목표로 정했습니다. 이 �
 
 엄격한 경고 적용 대상은 NativeMapping, NativeTable, DssShmDataStore, CShmRobustMutex, CShmEventBus, DssUdpIpcAndAgent, dss_c_api, CDynamicInstance, CTypeRegistry의 cpp 파일입니다. MSVC에는 `/W4 /WX`를 적용합니다. GCC에서는 `-Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Wshadow -Wcast-qual -Wold-style-cast -Werror`를 사용했습니다. `tools/analyze_native.sh`에 clang-tidy 검사명과 헤더 필터가 들어 있습니다. Linux에서 활성화된 코드에 대한 선정 검사에서 보고된 진단은 0건입니다. 이 검사기는 MISRA 전체 규칙을 판정하지 않습니다.
 
-P5의 `NativeTable.cpp`는 프로세스 내부에 기록한 페이지 번호의 범위를 확인한 뒤 CPU에 미리 읽기를 요청합니다. MSVC x64의 `_mm_prefetch`가 요구하는 `const char*` 변환은 `prefetchRead`에 한정하고 `const void*`를 거칩니다. GCC와 Clang은 `__builtin_prefetch`를 사용합니다. 지원하지 않는 컴파일러에서는 요청을 생략합니다. 컴파일러 확장과 포인터 변환은 정식 편차 검토 대상입니다.
+P8에서 P5의 컴파일러별 미리 읽기 함수와 관련 포인터 변환을 제거했습니다. 조건 검색에서 이전에 관측한 페이지 번호는 범위를 검사한 뒤 현재 잠금 구간에서 연결을 읽는 용도로만 사용합니다. 후보와 실제 방문 페이지가 다르면 이후 후보를 무시합니다. 인접 행의 연결 한 개를 수정할 때는 행과 연결 구조체의 표준 레이아웃 및 배열 크기를 컴파일 시 검사하고 열 범위를 확인한 뒤 `offsetof`와 `memcpy`를 사용합니다. 새 행의 헤더를 기록하기 전 프로세스 종료를 복구 시험에 추가했습니다.
+
+정적 키의 분할 읽기는 기존의 256바이트 상한과 잠금 구간을 유지합니다. 고정 부분의 길이와 데이터 형식 검사가 성공해야 결과 객체가 본문을 인수합니다. 이전 클라이언트의 진입점은 유지하고 새 비공개 멤버 함수 한 개를 내보냅니다. Windows 경고 검사와 Linux clang-tidy는 별도 확인이 필요합니다.
 
 [P5 Linux Release 검사](https://github.com/ryudegel/DynamicType/actions/runs/53234120659)의 두 진단에 대해 P6에서 `Table::Split::length`에 기본값을 지정하고, 동적 조건 조회의 원본 포인터는 `std::exchange`로 소유권 이전과 동시에 비웁니다. 검사 항목과 오류 처리 설정은 유지했습니다. 새 대형 갱신은 두 연속 영역의 경계와 겹침을 검사하고 게시 전에 새 본문을 완성합니다. 동적 결과 해제 시에는 약한 참조로 프로세스 내부 버퍼의 유효성을 확인합니다. 빌드에 사용한 GCC의 엄격한 경고 검사와 별도로 Linux Release의 clang-tidy 결과를 확인해야 합니다.
 

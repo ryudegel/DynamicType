@@ -10,7 +10,7 @@
 
 namespace {
 using namespace typed_bench;
-constexpr std::size_t rows{32U};
+constexpr std::size_t sampleCount{32U};
 #if !defined(DSS_P0)
 constexpr std::size_t batches{8U};
 
@@ -27,10 +27,10 @@ void sweep(const DSS::CTypeRegistry& registry, std::ostream& out, std::size_t ro
     Domain domain;
     Store store{domain.id, 128U * mib, registry};
     require(store.register_topic_type(topic, Row::dss_type_name()), "key topic");
-    Samples<Row> samples{store, registry, bytes, rows, true, key_rows::makeRow<Row>};
+    Samples<Row> samples{store, registry, bytes, sampleCount, true, key_rows::makeRow<Row>};
     samples.prepareQueries();
     samples.queries(false, true);
-    const auto cycles = (std::min)(std::size_t{16384U}, 64U * mib / bytes) / rows;
+    const auto cycles = (std::min)(std::size_t{16384U}, 64U * mib / bytes) / sampleCount;
 #if defined(DSS_P0)
     p0::stats = {};
 #endif
@@ -38,17 +38,17 @@ void sweep(const DSS::CTypeRegistry& registry, std::ostream& out, std::size_t ro
         for (std::size_t i{0U}; i < cycles; ++i) { samples.queries(false, false); }
     });
 #if defined(DSS_P0)
-    const auto calls = cycles * rows;
+    const auto calls = cycles * sampleCount;
     const auto wall = ns / static_cast<double>(calls);
-    out << "dynamic,key," << Row::KEY_COUNT << ',' << bytes << ',' << rows << ','
+    out << "dynamic,key," << Row::KEY_COUNT << ',' << bytes << ',' << sampleCount << ','
         << round << ',' << cycles << ',' << calls << ',' << wall;
     p0::write(out, calls, wall, false, true);
     out << '\n';
 #else
-    report(out, "key", Row::KEY_COUNT, bytes, rows, round, cycles, cycles * rows, ns);
+    report(out, "key", Row::KEY_COUNT, bytes, sampleCount, round, cycles, cycles * sampleCount, ns);
 #endif
     samples.queries(false, true);
-    require(store.count(topic) == rows, "key sweep count");
+    require(store.count(topic) == sampleCount, "key sweep count");
 }
 
 #if !defined(DSS_P0)

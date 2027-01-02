@@ -27,6 +27,9 @@ def client_header(text):
                 lambda s: timed(s, Encode="build_cond_key_for_type(fq_type_name, cond_field_name, target_value, slot)"))
     fast = "detail::decode_record(" in text
     if fast:
+        if "bool read_split_key(" in text:
+            text = part(text, "bool find_by_key_static(", "bool erase_by_key_static(",
+                        lambda s: timed(s, Decode="out_obj.dss_take_indexed(header, bytes)"))
         text = part(text, "bool find_by_key_static(", "bool erase_by_key_static(",
                     lambda s: timed(s, Encode="key_probe.dss_key_into(key)",
                                     Decode="out_obj.dss_read_indexed(bytes.data(), bytes.size())"))
@@ -84,6 +87,9 @@ def native_store(text):
                                 Create="CDynamicInstance::create(*registry, type)",
                                 Decode="value->from_cdr_buffer(bytes, profile)",
                                 Append="values.push_back(std::move(value))"))
+    if "bool DssDomainShmStore::read_split_key(" in text:
+        text = part(text, "bool DssDomainShmStore::read_split_key(",
+                    "bool DssDomainShmStore::get_raw_cdr_by_key(", guard)
     text = part(text, "bool DssDomainShmStore::get_raw_cdr_by_key(", "bool DssDomainShmStore::find_by_key(", guard)
 
     def key(s):

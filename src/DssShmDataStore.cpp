@@ -517,6 +517,31 @@ bool DssDomainShmStore::read_indexed_key(const std::string& topic,
     return decode(lease.first());
 }
 
+bool DssDomainShmStore::read_split_key(const std::string& topic, const std::size_t prefix,
+                                     const std::function<void(Bytes&)>& encode,
+                                     const std::function<bool(const Bytes&, Bytes&)>& decode)
+{
+    ReadLease lease{impl_->cache};
+    auto& key{lease.key()};
+    auto& bytes{lease.first()};
+    auto& head{lease.prefix()};
+    encode(key);
+    head.length = prefix;
+    {
+        const CShmRobustLockGuard guard{impl_->mutex};
+        if (impl_->table.select(topic, Table::primary, key, nullptr, &bytes, &head) == 0U) {
+            return false;
+        }
+    }
+    // Keep the key sized for reuse on whole-frame reads. Only a split
+    // frame needs the key buffer again, to hold its fixed prefix.
+    if (head.length == 0U) {
+        return decode({}, bytes);
+    }
+    key.assign(head.bytes.data(), head.bytes.data() + head.length);
+    return decode(key, bytes);
+}
+
 bool DssDomainShmStore::get_raw_cdr_by_key(const std::string& topic, const Bytes& key, Bytes& out)
 {
     const CShmRobustLockGuard guard{impl_->mutex};

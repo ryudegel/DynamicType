@@ -192,6 +192,9 @@ int main(int argc, char* argv[]) try {
         require(table.upsert("data", Bytes{0U}, oldIndex, 2U, good), "insert");
         require(table.upsert("data", Bytes{1U}, oldIndex, 2U, good), "insert");
     }
+    // The new payload and index links exist but its row header is not ready.
+    interrupt(argv[0], names, "indexed", false);
+    verify(table, mutex, false);
     interrupt(argv[0], names, "redirect", false);
     verify(table, mutex, false);
     interrupt(argv[0], names, "chain", false);
@@ -231,7 +234,7 @@ int main(int argc, char* argv[]) try {
     }
     checkBodyUpdate(argv[0], names, table, mutex, initial);
     checkLargeUpdate(argv[0]);
-    std::cout << "PASS  22 interrupted transactions/recoveries, no torn reads or page loss\n";
+    std::cout << "PASS  23 interrupted transactions/recoveries, no torn reads or page loss\n";
 } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';
     return 1;

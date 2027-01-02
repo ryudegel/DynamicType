@@ -1,11 +1,11 @@
-"""Compare Boost, optional P6 and current native builds for every key width."""
+"""Compare Boost, an optional baseline and current native builds for every key width."""
 import csv
 from argparse import ArgumentParser
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import subprocess
 
-from compare_keys import WIDTHS
+from compare_keys import WIDTHS, add_baseline_options, backend_names
 from run_comparison import EXE
 from size_summary import ROUNDS
 
@@ -58,7 +58,7 @@ if __name__ == "__main__":
     parser = ArgumentParser(description=__doc__)
     for arg in ("boost", "native", "output"):
         parser.add_argument(arg, type=Path)
-    parser.add_argument("--p6", type=Path, help="Optional P6 native build")
+    add_baseline_options(parser, "native build")
     args = parser.parse_args()
-    names = ("boost", "p6", "native") if args.p6 else ("boost", "native")
+    names = backend_names(args)
     paired({name: getattr(args, name).resolve() for name in names}, args.output.resolve())

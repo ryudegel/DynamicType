@@ -398,7 +398,7 @@ void check_condition_chain() {
 void check_shared_hint_slot() {
     // Two 13-page chains in distinct buckets alias the same hint slot.
     // Each tail is a match beyond the 12 cached pages. The non-matches
-    // in the middle of each chain enable the lazy prefetch cache.
+    // in the middle of each chain enable the local page directory.
     const Segment segment{segment_name()};
     constexpr std::size_t bytes{16448U};
     Table table;
@@ -536,6 +536,24 @@ void check_versions() {
     split.minimum = data.size() + 1U;
     require(reader.select(topic, 4U, word, &rows, nullptr, nullptr, &split) == 1U &&
             headers.front().empty() && rows.front() == data, "fragmented condition below threshold");
+    // Recover three legacy rows in the same four condition chains. Replacing
+    // and then erasing the middle row must preserve both neighbours.
+    require(reader.upsert(topic, {2U}, fields, 4U, {2U}) &&
+            reader.upsert(topic, {3U}, fields, 4U, {3U}), "legacy neighbours");
+    mapping.data()[0] = 2U; // Phase::Staging
+    Table rebuilt;
+    rebuilt.open(segment.name, size);
+    require(rebuilt.upsert(topic, {2U}, fields, 4U, {9U}) &&
+            rebuilt.select(topic, Table::primary, {2U}, nullptr, &found) == 1U &&
+            found == Bytes{9U} && reader.erase(topic, Table::primary, {2U}) == 1U,
+            "legacy middle replacement");
+    for (std::size_t slot{0U}; slot < fields.size(); ++slot) {
+        require(rebuilt.select(topic, slot + 1U, fields.at(slot), &rows, nullptr) == 2U &&
+                ((rows.at(0U) == data && rows.at(1U) == Bytes{3U}) ||
+                 (rows.at(1U) == data && rows.at(0U) == Bytes{3U})), "legacy neighbour links");
+    }
+    require(reader.erase(topic, 4U, word) == 2U && rebuilt.available() == initial,
+            "legacy rebuilt page reclamation");
 }
 
 void write_row(Table& table, Rows& rows, const std::string& topic, const Bytes& key,

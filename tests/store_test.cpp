@@ -288,13 +288,25 @@ void check_static_snapshots(Store& store) {
     const Sensor large{-1, 0, 7, 3, 9, Bytes(2020U, 0xaaU)};
     Sensor probe{large};
     std::vector<Sensor> rows;
-    for (const auto size : {2048U, 28U, 1023U, 1024U, 65539U, 53U, 2048U}) {
+    for (const auto size : {2048U, 28U, 1023U, 1024U, 4095U, 4096U, 4097U, 65539U, 53U, 2048U}) {
         probe.payload.assign(size - Sensor::dss_prefix_size, 0x12U);
         const auto expected = probe.to_cdr_buffer();
         require(store.upsert_static(topic, probe) == expected, "indexed snapshot seed");
         probe.payload.clear();
         require(store.find_by_key_static(topic, probe, probe) && probe.to_cdr_buffer() == expected,
                 "aliased indexed probe");
+        if (size >= 4096U) {
+            const auto* const owned = probe.payload.data();
+            require(store.find_by_key_static(topic, probe, probe) && probe.payload.data() != owned &&
+                    store.find_by_key_static(topic, probe, probe) && probe.payload.data() == owned &&
+                    probe.to_cdr_buffer() == expected, "static key snapshot ownership");
+            auto invalid = expected;
+            std::fill_n(invalid.begin() + 24, 4U, 0xffU);
+            const Conditions fields{zone, Sensor::make_cond_key_state(probe.state), {}, {}};
+            require(store.upsert_raw(topic, probe.extract_composite_key_bytes(), fields, 2U, invalid) &&
+                    !store.find_by_key_static(topic, probe, probe) && probe.to_cdr_buffer() == expected &&
+                    store.upsert_static(topic, probe) == expected, "invalid split key modified output");
+        }
         require(store.find_by_cond_static(topic, slot, zone, rows) == 1U &&
                 rows.front().to_cdr_buffer() == expected, "stale split header after size change");
     }

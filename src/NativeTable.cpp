@@ -7,10 +7,6 @@
 #include <new>
 #include <stdexcept>
 #include <type_traits>
-#if defined(_MSC_VER) && defined(_M_X64)
-#include <xmmintrin.h>
-#endif
-
 #if defined(DSS_NATIVE_FAULT_TEST)
 #include <cstdlib>
 #include <string_view>
@@ -45,18 +41,6 @@ struct Signature final {
     std::uint32_t granularity;
 };
 static_assert(sizeof(Signature) == 32U, "Unexpected segment header layout");
-
-void prefetchRead(const std::uint8_t* const bytes) noexcept
-{
-#if defined(_MSC_VER) && defined(_M_X64)
-    const void* const address{bytes};
-    _mm_prefetch(static_cast<const char*>(address), _MM_HINT_T0);
-#elif defined(__GNUC__) || defined(__clang__)
-    __builtin_prefetch(bytes);
-#else
-    static_cast<void>(bytes);
-#endif
-}
 
 // Test-only builds exercise both sides of the publication point. No hooks
 // or environment variable checks are compiled into the normal library.
@@ -270,6 +254,17 @@ void Table::writeLinks(const Id page, const Row& row)
     static_cast<void>(std::memcpy(&mapping_.data()[offset], &row.links, sizeof(row.links)));
 }
 
+std::size_t Table::linkAddress(const Id page, const std::size_t column) const
+{
+    // Array elements are contiguous; require the array itself to contain
+    // no extra padding. Change only the affected neighbour's page number.
+    static_assert(std::is_standard_layout_v<Row>, "Row must support offsetof");
+    static_assert(std::is_standard_layout_v<Link>, "Link must support offsetof");
+    static_assert(sizeof(Row::links) == (columns * sizeof(Link)), "Unexpected link array layout");
+    require(column < columns);
+    return payload(page) + offsetof(Row, links) + (column * sizeof(Link));
+}
+
 std::size_t Table::length(const Row& row) noexcept
 {
     std::size_t size{sizeof(Row)};
@@ -332,6 +327,7 @@ void Table::rebuild(const bool published)
             claim(i, row);
             row.links = {};
             addIndexes(i, row);
+            writeLinks(i, row);
         }
     }
 #if defined(DSS_NATIVE_FAULT_TEST)
@@ -510,9 +506,9 @@ void Table::addIndexes(const Id page, Row& row, const Id oldPage)
             const auto location{bucketAddress(i, row.buckets.at(i))};
             const Id head{readId(location)};
             if (head != 0U) {
-                Row next{readRow(head)};
-                next.links.at(i).previous = page;
-                writeLinks(head, next);
+                const Row next{readRow(head)};
+                require(next.links.at(i).previous == 0U);
+                writeId(linkAddress(head, i) + offsetof(Link, previous), page);
             }
             row.links.at(i) = Link{0U, head};
             // Extend learned condition trails on insert. A collision in the
@@ -532,7 +528,6 @@ void Table::addIndexes(const Id page, Row& row, const Id oldPage)
             writeId(location, page);
         }
     }
-    writeLinks(page, row);
 }
 
 void Table::redirect(const Id page, const Row& row, const std::size_t column, const Id replacement)
@@ -546,16 +541,15 @@ void Table::redirect(const Id page, const Row& row, const std::size_t column, co
         require(readId(location) == page);
         writeId(location, forward);
     } else {
-        Row before{readRow(link.previous)};
+        const Row before{readRow(link.previous)};
         require(before.links.at(column).next == page);
-        before.links.at(column).next = forward;
-        writeLinks(link.previous, before);
+        writeId(linkAddress(link.previous, column) + offsetof(Link, next), forward);
     }
     if (link.next != 0U) {
-        Row after{readRow(link.next)};
+        const Row after{readRow(link.next)};
         require(after.links.at(column).previous == page);
-        after.links.at(column).previous = (replacement == 0U) ? link.previous : replacement;
-        writeLinks(link.next, after);
+        writeId(linkAddress(link.next, column) + offsetof(Link, previous),
+                (replacement == 0U) ? link.previous : replacement);
     }
 }
 
@@ -724,7 +718,7 @@ Table::Id Table::stage(const Row& row, const Inputs& input)
     const Id page{allocate(remaining)};
     const auto start{payload(page)};
     auto* const data{mapping_.data()};
-    static_cast<void>(std::memcpy(&data[start], &row, sizeof(row)));
+    // Reserve room for Row. Its final links are known only after addIndexes.
     if (remaining == 0U) {
         // The first extent fits the complete, prevalidated row. Each input
         // span contributes exactly the length used for the reservation.
@@ -742,7 +736,6 @@ Table::Id Table::stage(const Row& row, const Inputs& input)
         }
     }
     require(remaining == 0U);
-    mark(page, State::Adding);
     return page;
 }
 
@@ -795,8 +788,16 @@ bool Table::replace(const Id oldPage, Row& row, const Inputs& input)
         return false;
     }
     phase(Phase::Staging);
+    // A staged extent remains a tail until the header is complete. Recovery
+    // rebuilds indexes from the original heads if any step is interrupted.
     const Id added{stage(row, input)};
     addIndexes(added, row, oldPage);
+#if defined(DSS_NATIVE_FAULT_TEST)
+    interruptAt("indexed");
+#endif
+    // Write the new header once with the complete incoming and outgoing links.
+    static_cast<void>(std::memcpy(&mapping_.data()[payload(added)], &row, sizeof(row)));
+    mark(added, State::Adding);
     commit(added, oldPage);
     return true;
 }
@@ -1091,37 +1092,16 @@ bool Table::upsertInputs(const std::string& topic, Inputs& input, const std::siz
     return replace(old, row, input);
 }
 
-// A different process can modify or rebuild the chain between queries.
-// Hints only warm cache lines in this mapping. The reader must still follow
-// and validate every current link, even when the head page has not changed.
-void Table::prefetch(const Trail& trail) const
-{
-    const auto* const data{mapping_.data()};
-    for (std::size_t i{1U}; i < trail.size(); ++i) {
-        const Id page{trail.at(i)};
-        if ((page == 0U) || (page > pages_)) {
-            break;
-        }
-        const auto start{payload(page)};
-        prefetchRead(&data[address(page)]);
-        prefetchRead(&data[start]);
-        prefetchRead(&data[start + offsetof(Row, links)]);
-        prefetchRead(&data[start + sizeof(Row)]);
-    }
-}
-
 void Table::enableTrails()
 {
-    // Learn only after observing a long chain with non-matches. Shorter
-    // trails spread the prefetch budget over more distinct buckets. Links
-    // beyond these hints are still read and checked under the same lock.
+    // Allocate the bounded page directory only after a long collision chain.
     constexpr std::size_t limit{10U * 1024U};
     constexpr std::size_t width{Trail{}.size()};
     const std::size_t slots{(buckets_ + width - 1U) / width};
     try {
         trails_.resize(std::min(slots, limit));
     } catch (const std::bad_alloc&) {
-        // Prefetch is optional. Return the already collected results.
+        // Remembering candidate pages is optional.
     }
 }
 
@@ -1179,11 +1159,22 @@ std::size_t Table::select(const std::string& topic, const std::size_t column, co
     const bool wordCondition{(many != nullptr) && (first == nullptr) &&
                              (column > primary) && (column < all) && (value.size() == sizeof(Id))};
     Id page{readId(bucketAddress(column, request.bucket))};
+    Trail links{};
+    std::size_t queued{0U};
     Trail* trail{nullptr};
     if (wordCondition && (page != 0U) && !trails_.empty()) {
         trail = &trails_.at(request.bucket % trails_.size());
         if (trail->front() == page) {
-            prefetch(*trail);
+            // Batch current links under this lock. A remembered page may
+            // have been freed, so only consume a link after reaching that
+            // exact page through the current chain and validating its row.
+            for (const Id candidate : *trail) {
+                if ((candidate == 0U) || (candidate > pages_)) {
+                    break;
+                }
+                links.at(queued) = readId(linkAddress(candidate, column) + offsetof(Link, next));
+                ++queued;
+            }
         }
     }
     Id visited{0U};
@@ -1191,6 +1182,9 @@ std::size_t Table::select(const std::string& topic, const std::size_t column, co
     while (page != 0U) {
         require(visited < pages_);
         if ((trail != nullptr) && (visited < trail->size())) {
+            if ((visited < queued) && (trail->at(visited) != page)) {
+                queued = 0U;
+            }
             trail->at(visited) = page;
         }
         const Row row{readRow(page)};
@@ -1243,7 +1237,7 @@ std::size_t Table::select(const std::string& topic, const std::size_t column, co
                 }
             }
         }
-        page = row.links.at(column).next;
+        page = (visited < queued) ? links.at(visited) : row.links.at(column).next;
         ++visited;
     }
     if (trail != nullptr) {

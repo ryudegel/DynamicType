@@ -7,7 +7,7 @@ from pathlib import Path
 from statistics import median
 from tempfile import TemporaryDirectory
 
-from compare_keys import WIDTHS
+from compare_keys import BASELINES, WIDTHS
 from run_comparison import EXE
 from run_keys import IDL, backend_order
 from run_lookup import PHASES
@@ -150,7 +150,7 @@ def lock_markdown(results: dict) -> str:
 
 def markdown(results: dict, baseline: str = "p1") -> str:
     label = baseline.upper()
-    version = "P7" if baseline == "p6" else "P2"
+    version = "P2" if baseline == "p1" else f"{label} 대비"
     lines = [
         f"## {version} 동적 키 검색과 동시 갱신",
         "",
@@ -177,14 +177,15 @@ if __name__ == "__main__":
         parser.add_argument(arg, type=Path)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--trace", action="store_true", help="Also run key_read_trace on each backend")
-    mode.add_argument("--p6-baseline", action="store_true",
-                      help="Use P6 instead of P1 for the second build and write separate P6 results")
+    for name in BASELINES:
+        mode.add_argument(f"--{name}-baseline", dest="revision", action="store_const", const=name,
+                          help=f"Use {name.upper()} instead of P1 for the second build and write separate results")
     args = parser.parse_args()
     args.output.mkdir(exist_ok=True, parents=True)
-    baseline = "p6" if args.p6_baseline else "p1"
+    baseline = args.revision or "p1"
     roots = {"boost": args.boost.resolve(), baseline: args.baseline.resolve(), "native": args.native.resolve()}
     output = args.output.resolve()
-    stem = "p6-key-read" if args.p6_baseline else "key-read"
+    stem = f"{baseline}-key-read" if args.revision else "key-read"
     report = markdown(save(measure(roots, output), output, stem=stem), baseline)
     if args.trace:
         report += lock_markdown(save(measure(roots, output, True), output, True))

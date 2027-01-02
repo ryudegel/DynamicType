@@ -271,6 +271,10 @@ void check_fragmented(const DSS::CTypeRegistry& registry, Profile profile) {
             "fragmented condition read");
     if (profile == Profile::DssLegacy) {
         const auto zone = Sensor::make_cond_key_zone(target.zone);
+        Sensor probe = target;
+        probe.payload.clear();
+        require(store.find_by_key_static(topic, probe, probe) && probe.to_cdr_buffer() == bytes,
+                "fragmented static key");
         std::vector<Sensor> rows;
         const auto read = [&] {
             return store.find_by_cond_static(topic, Sensor::COND_SLOT_zone, zone, rows) == 1U &&

@@ -323,9 +323,12 @@ public:
     bool find_by_key_static(const std::string& topic_name, const StaticT& key_probe, StaticT& out_obj) {
         if (detail::StaticProfile<StaticT>::value != profile()) { return false; }
         if constexpr (detail::SplitFrame<StaticT>::value) {
-            return read_indexed_key(topic_name,
+            return read_split_key(topic_name, StaticT::dss_prefix_size,
                 [&key_probe](std::vector<uint8_t>& key) { key_probe.dss_key_into(key); },
-                [&out_obj](const std::vector<uint8_t>& bytes) {
+                [&out_obj](const std::vector<uint8_t>& header, std::vector<uint8_t>& bytes) {
+                    if (!header.empty()) {
+                        return out_obj.dss_take_indexed(header, bytes);
+                    }
                     return out_obj.dss_read_indexed(bytes.data(), bytes.size());
                 });
         }
@@ -430,9 +433,13 @@ private:
                       std::size_t count);
 
     using RawRows = std::vector<std::vector<uint8_t>>;
+    // Keep the original entry point for clients compiled with older headers.
     bool read_indexed_key(const std::string& topic,
                           const std::function<void(std::vector<uint8_t>&)>& encode,
                           const std::function<bool(const std::vector<uint8_t>&)>& decode);
+    bool read_split_key(const std::string& topic, std::size_t prefix,
+                        const std::function<void(std::vector<uint8_t>&)>& encode,
+                        const std::function<bool(const std::vector<uint8_t>&, std::vector<uint8_t>&)>& decode);
     void visit_static_rows(const std::string& topic, std::size_t slot, const std::vector<uint8_t>& key,
                            std::size_t prefix, const std::function<void(RawRows&, const RawRows&, std::size_t)>& visit);
 

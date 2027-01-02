@@ -118,11 +118,10 @@ private:
     enum class State : std::uint8_t { Free, Tail, Live, Adding, Retiring };
     enum class Phase : std::uint8_t { Uninitialized, Clean, Staging, Published };
 
-    // Optional, process-local prefetch hints for long condition chains.
+    // Optional, process-local page numbers for long condition chains.
     // Only page IDs observed under the domain lock, never mapped pointers.
     using Trail = std::array<Id, 12U>;
     std::vector<Trail> trails_{};
-    void prefetch(const Trail& trail) const;
     void enableTrails();
 
     Mapping mapping_{};
@@ -151,6 +150,7 @@ private:
     void writeId(std::size_t address, Id value);
     Row readRow(Id page) const;
     void writeLinks(Id page, const Row& row);
+    std::size_t linkAddress(Id page, std::size_t column) const;
     Id nextPage(Id page) const;
     State state(Id page) const;
     void mark(Id page, State state);

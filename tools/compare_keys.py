@@ -8,15 +8,31 @@ from size_summary import APIS, COUNTS, ROUNDS
 
 FIELDS = ["sweep", "api", "key_fields", "cdr_bytes", "rows"]
 WIDTHS = (1, 2, 3, 4, 8)
+BASELINES = ("p6", "p7")
 SIZES = [52] + [2**n for n in range(6, 21)]
 SCENARIOS = [("size", size, 32) for size in SIZES] + [("count", 256, n) for n in COUNTS]
 CASES = [(kind, api, width, size, n) for kind, size, n in SCENARIOS
          for api in APIS for width in WIDTHS]
 
 
-def markdown(boost: dict, native: dict, p6: dict | None = None) -> str:
-    reports = (boost, p6, native) if p6 is not None else (boost, native)
-    order = "기존 Boost → P6 → 현재 독립형" if p6 is not None else "기존 Boost → 현재 독립형"
+def add_baseline_options(parser: ArgumentParser, kind: str) -> None:
+    group = parser.add_mutually_exclusive_group()
+    for name in BASELINES:
+        group.add_argument(f"--{name}", type=Path, help=f"Optional {name.upper()} {kind}")
+
+
+def backend_names(args) -> tuple:
+    return ("boost", *(name for name in BASELINES if getattr(args, name)), "native")
+
+
+def markdown(boost: dict, native: dict, p6: dict | None = None, p7: dict | None = None) -> str:
+    reports = tuple(report for report in (boost, p6, p7, native) if report is not None)
+    labels = ["기존 Boost"]
+    if p6 is not None:
+        labels.append("P6")
+    if p7 is not None:
+        labels.append("P7")
+    order = " → ".join([*labels, "현재 독립형"])
     lines = [
         "## 데이터 크기와 복합키 필드 수에 따른 성능",
         "",
@@ -49,9 +65,9 @@ def main() -> None:
     parser = ArgumentParser(description=__doc__)
     for name in ("boost", "native", "comparison", "markdown"):
         parser.add_argument(name, type=Path)
-    parser.add_argument("--p6", type=Path, help="Optional P6 raw key samples")
+    add_baseline_options(parser, "raw key samples")
     args = parser.parse_args()
-    names = ("boost", "p6", "native") if args.p6 else ("boost", "native")
+    names = backend_names(args)
     try:
         reports = {name: summarize_cases(getattr(args, name), name, FIELDS, CASES)
                    for name in names}
